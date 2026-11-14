@@ -311,6 +311,28 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
 #define SPEC_PRIOR_W 2.0
 static const double SPEC_PRIOR_P[SPEC_NBUCKET] = {0.35, 0.45, 0.55, 0.70, 0.85, 0.92};
 
+// Qwen-MoE DFlash profitability policy (no CLI flags or environment switches by design). It compares the measured
+// full-step cost of the ordinary forward with the measured full-step cost of one exact DFlash verification step
+// (draft + verify + commit + rollback), both in seconds per emitted token, and bypasses verification when it does
+// not pay. Only full-capacity DFlash steps are timing samples: a shortened final draft or a step without output/
+// context room to use the whole configured cap is never folded into an estimate.
+#define QWEN_CAL_SINGLE_STEPS 4     // initial calibration: ordinary single-token steps
+#define QWEN_CAL_SPEC_STEPS   4     // initial calibration: full-capacity speculative steps
+#define QWEN_WINDOW_STEPS     4     // enabled mode: disjoint speculative timing window
+#define QWEN_PROBE_SINGLE     2     // enabled mode: ordinary probe steps per 128 emitted tokens
+#define QWEN_PROBE_SPEC       4     // bypass mode: speculative probe steps per 128 emitted tokens
+#define QWEN_PROBE_TOKENS   128     // emitted tokens outside a probe that trigger the next probe
+#define QWEN_EMA_WINDOW    0.25     // EMA weight of a folded 4-step window (speculative estimate)
+#define QWEN_EMA_SINGLE    0.05     // EMA weight of one bypassed ordinary step (single estimate)
+#define QWEN_CAL_MARGIN    0.03     // calibration enables only if spec seconds/token is >= 3% lower
+#define QWEN_DISABLE_RATIO 1.02     // enabled mode disables above this x single seconds/token
+#define QWEN_ENABLE_RATIO  0.97     // bypass mode re-enables below this x single seconds/token
+#define QWEN_PHASE_CAL_SINGLE  1    // 4 ordinary steps
+#define QWEN_PHASE_CAL_SPEC    2    // 4 full-capacity speculative steps
+#define QWEN_PHASE_READY       3    // calibrated: steady-state enable/bypass decision
+#define QWEN_PHASE_PROBE_SINGLE 4   // enabled-mode probe: 2 ordinary steps
+#define QWEN_PHASE_PROBE_SPEC   5   // bypass-mode probe: 4 full-capacity speculative steps
+
 static double g_spec_cost[SPEC_KMAX + 2];   // [1] = graphed single token, [n] = forward_batch(n), seconds
 static int    g_spec_cost_measured = 0;
 
@@ -330,6 +352,25 @@ typedef struct {
     int copy_sticky_hold;
     int k_long;
     int k_cap;   // hard cap on k from the engine (-1 none): Qwen's lossless verify is two tokens
+    // Qwen-MoE DFlash profitability policy. Scoped to TUFF_ARCH_QWEN35MOE with the DFlash drafter active, exact
+    // verify available and k_fixed == 0; every other architecture/branch keeps its existing policy untouched.
+    int qwen_arch;                     // 1 = spec_set_engine_cap identified TUFF_ARCH_QWEN35MOE
+    int qwen_adaptive;                 // 1 = the adaptive DFlash policy drives this run's steps
+    int qwen_phase;                    // calibration / probe phase (QWEN_PHASE_*)
+    int qwen_probe_left;               // samples the current calibration/probe phase still owes
+    int qwen_enabled;                  // policy decision: 1 = speculative steps, 0 = bypass verification
+    int qwen_single_valid;             // a single-token estimate exists
+    int qwen_spec_valid;               // a speculative estimate exists (calibration supplied one)
+    double qwen_single_spt;            // single-step mean elapsed seconds per emitted token
+    double qwen_spec_spt;              // speculative mean seconds per emitted token = accumulated elapsed / emitted
+    double qwen_cal_t;                 // single-sample accumulator: elapsed seconds
+    unsigned long long qwen_cal_n;     // single-sample accumulator: emitted tokens
+    double qwen_win_t;                 // bounded window: speculative seconds
+    unsigned long long qwen_win_n;     // bounded window: emitted tokens
+    int qwen_win_steps;                // bounded window: speculative steps
+    int qwen_since_probe;              // emitted tokens outside a probe since the last probe started
+    unsigned long long qwen_bypass;    // ordinary steps taken by the policy while a full-capacity draft existed
+    unsigned long long qwen_switches;  // enable/disable transitions of the policy decision
 } spec_t;
 
 static int spec_cmp_double(const void *a, const void *b) {
@@ -442,6 +483,23 @@ static void spec_init(spec_t *s, const engine_vtable_t *vt, int ctx, int nmax, i
     s->k_long = (env_kl && env_kl[0]) ? atoi(env_kl) : SPEC_KMAX;
     if (s->k_long < 1 || s->k_long > SPEC_KMAX) s->k_long = SPEC_KMAX;
     s->k_cap = -1;
+    s->qwen_arch = 0;
+    s->qwen_adaptive = 0;
+    s->qwen_phase = QWEN_PHASE_CAL_SINGLE;
+    s->qwen_probe_left = QWEN_CAL_SINGLE_STEPS;
+    s->qwen_enabled = 0;
+    s->qwen_single_valid = 0;
+    s->qwen_spec_valid = 0;
+    s->qwen_single_spt = 0.0;
+    s->qwen_spec_spt = 0.0;
+    s->qwen_cal_t = 0.0;
+    s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0;
+    s->qwen_win_n = 0;
+    s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+    s->qwen_bypass = 0;
+    s->qwen_switches = 0;
 }
 
 // Qwen: speculation is lossless only through the engine's exact two-token verify. Without it
@@ -449,9 +507,16 @@ static void spec_init(spec_t *s, const engine_vtable_t *vt, int ctx, int nmax, i
 // numerics differ from plain decode, so speculation is switched off rather than run lossy.
 static void spec_set_engine_cap(spec_t *s, tuff_arch_t arch, void *eng) {
     if (arch != TUFF_ARCH_QWEN35MOE) return;
+    s->qwen_arch = 1;
     static int warned = 0;
-    if (engine_exact_verify_available((const engine_t*)eng)) { s->k_cap = dflash_active() ? 3 : 1; return; }
+    if (engine_exact_verify_available((const engine_t*)eng)) {
+        s->k_cap = dflash_active() ? 3 : 1;
+        // Adaptive DFlash profitability policy: only Qwen-MoE with the DFlash drafter, exact verify and free k.
+        s->qwen_adaptive = (s->qwen_arch && s->k_cap > 0 && dflash_active() && s->k_fixed == 0);
+        return;
+    }
     s->k_cap = 0;
+    s->qwen_adaptive = 0;
     if (!warned) {
         fprintf(stderr, "[Tuff] spec: exact verify unavailable in this configuration; speculation disabled (output stays lossless)\n");
         warned = 1;
@@ -471,6 +536,23 @@ static void spec_begin_run(spec_t *s, void *eng) {
     const char *env_kl = getenv("TUFF_LONG_BLOCK");
     s->k_long = (env_kl && env_kl[0]) ? atoi(env_kl) : SPEC_KMAX;
     if (s->k_long < 1 || s->k_long > SPEC_KMAX) s->k_long = SPEC_KMAX;
+    // Fresh timing evidence for every run: a previous prompt/engine never calibrates this one. The architecture
+    // marker and the adaptive-policy scope come from spec_set_engine_cap (which runs after this reset).
+    s->qwen_phase = QWEN_PHASE_CAL_SINGLE;
+    s->qwen_probe_left = QWEN_CAL_SINGLE_STEPS;
+    s->qwen_enabled = 0;
+    s->qwen_single_valid = 0;
+    s->qwen_spec_valid = 0;
+    s->qwen_single_spt = 0.0;
+    s->qwen_spec_spt = 0.0;
+    s->qwen_cal_t = 0.0;
+    s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0;
+    s->qwen_win_n = 0;
+    s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+    s->qwen_bypass = 0;
+    s->qwen_switches = 0;
 }
 
 static void spec_push(spec_t *s, int32_t t) {
@@ -563,6 +645,167 @@ static int spec_choose_k(const spec_t *s, int dl, int b) {
     return best;
 }
 
+// --- Qwen-MoE DFlash profitability policy ---------------------------------------------------------------------
+// The policy measures both schedules end to end in seconds per emitted token: one ordinary forward_token step
+// (including the DFlash tap collection and single-position commit it already performs) versus one full-capacity
+// DFlash step (draft + exact verify + accepted-stage commit + rollback). It is the only thing that decides whether
+// a step drafts; the drafter itself stays loaded and its tap/commit state stays consistent in both schedules.
+
+// Start a calibration/probe phase: the per-phase accumulators and the probe cadence start empty, and a partially
+// filled speculative window never straddles a probe.
+static void spec_qwen_start_phase(spec_t *s, int phase, int samples) {
+    s->qwen_phase = phase;
+    s->qwen_probe_left = samples;
+    s->qwen_cal_t = 0.0; s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+}
+
+// Record a policy decision; every transition counts as a switch (including the initial calibration verdict).
+static void spec_qwen_decide(spec_t *s, int on) {
+    on = on ? 1 : 0;
+    if (s->qwen_enabled != on) { s->qwen_enabled = on; s->qwen_switches++; }
+}
+
+// Gate, evaluated BEFORE drafting: returns 1 when this step runs the speculative verify path, 0 when it runs the
+// ordinary forward instead (adaptive bypass). *sample = the step's full-step duration feeds a policy timing sample;
+// *full = the whole configured verify capacity fits in the remaining output/context room (the only shape used as a
+// speculative timing sample).
+static int spec_qwen_gate(spec_t *s, int kcap, int *sample, int *full) {
+    *sample = 0;
+    *full = s->k_cap > 0 && kcap >= s->k_cap;
+    switch (s->qwen_phase) {
+    case QWEN_PHASE_CAL_SINGLE:
+    case QWEN_PHASE_PROBE_SINGLE:
+        *sample = 1;
+        s->qwen_probe_left--;
+        return 0;
+    case QWEN_PHASE_CAL_SPEC:
+    case QWEN_PHASE_PROBE_SPEC:
+        if (!*full) {   // no room left for a full-capacity sample: finish through ordinary decode, never extend
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_probe_left = 0;
+            s->qwen_since_probe = 0;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+            return 0;
+        }
+        *sample = 1;
+        s->qwen_probe_left--;
+        return 1;
+    default:   // QWEN_PHASE_READY
+        if (s->qwen_enabled) {
+            if (s->qwen_since_probe >= QWEN_PROBE_TOKENS) {   // periodic single-token probe
+                spec_qwen_start_phase(s, QWEN_PHASE_PROBE_SINGLE, QWEN_PROBE_SINGLE);
+                s->qwen_probe_left--;
+                *sample = 1;
+                return 0;
+            }
+            *sample = *full;
+            return (*full || kcap > 0) ? 1 : 0;   // a tail-shortened draft is allowed but is not a timing sample
+        }
+        if (s->qwen_since_probe >= QWEN_PROBE_TOKENS) {   // bypass mode: periodic speculative probe
+            if (*full) {
+                spec_qwen_start_phase(s, QWEN_PHASE_PROBE_SPEC, QWEN_PROBE_SPEC);
+                s->qwen_probe_left--;   // this step is the probe's first speculative sample
+                *sample = 1;
+                return 1;
+            }
+            s->qwen_since_probe = 0;   // no room to probe: stay bypassed
+            return 0;
+        }
+        *sample = 1;   // bypassed ordinary step: feeds the single-token estimate
+        if (*full) s->qwen_bypass++;
+        return 0;
+    }
+}
+
+// Fold a finished adaptive step into the policy state: timing accumulation, phase transitions and the enable/disable
+// verdicts. `spec` = the step ran the verify path, `sample` = its duration is a policy timing sample, `emitted` = the
+// tokens actually committed (m + 1 for a speculative step) and `sec` = the dedicated full-step duration.
+static void spec_qwen_fold(spec_t *s, int spec, int sample, int emitted, double sec) {
+    if (emitted < 1) emitted = 1;
+    const double spt = sec > 0.0 ? sec / (double)emitted : 0.0;
+    switch (s->qwen_phase) {
+    case QWEN_PHASE_CAL_SINGLE:
+        if (sample && !spec) { s->qwen_cal_t += sec; s->qwen_cal_n += (unsigned long long)emitted; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_cal_t > 0.0 && s->qwen_cal_n > 0) {
+                s->qwen_single_spt = s->qwen_cal_t / (double)s->qwen_cal_n;
+                s->qwen_single_valid = 1;
+            }
+            spec_qwen_start_phase(s, QWEN_PHASE_CAL_SPEC, QWEN_CAL_SPEC_STEPS);
+        }
+        break;
+    case QWEN_PHASE_CAL_SPEC:
+        if (sample && spec) { s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                s->qwen_spec_spt = s->qwen_win_t / (double)s->qwen_win_n;
+                s->qwen_spec_valid = 1;
+            }
+            spec_qwen_decide(s, s->qwen_single_valid && s->qwen_spec_valid &&
+                                s->qwen_spec_spt <= (1.0 - QWEN_CAL_MARGIN) * s->qwen_single_spt);
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+            s->qwen_since_probe = 0;
+        }
+        break;
+    case QWEN_PHASE_PROBE_SINGLE:
+        if (sample && !spec) { s->qwen_cal_t += sec; s->qwen_cal_n += (unsigned long long)emitted; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_cal_t > 0.0 && s->qwen_cal_n > 0) {
+                const double x = s->qwen_cal_t / (double)s->qwen_cal_n;
+                if (s->qwen_single_valid) s->qwen_single_spt += QWEN_EMA_WINDOW * (x - s->qwen_single_spt);
+                else { s->qwen_single_spt = x; s->qwen_single_valid = 1; }
+            }
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_cal_t = 0.0; s->qwen_cal_n = 0;
+        }
+        break;
+    case QWEN_PHASE_PROBE_SPEC:
+        if (sample && spec) { s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                const double x = s->qwen_win_t / (double)s->qwen_win_n;
+                if (s->qwen_spec_valid) s->qwen_spec_spt += QWEN_EMA_WINDOW * (x - s->qwen_spec_spt);
+                else { s->qwen_spec_spt = x; s->qwen_spec_valid = 1; }
+            }
+            spec_qwen_decide(s, s->qwen_single_valid && s->qwen_spec_valid &&
+                                s->qwen_spec_spt < QWEN_ENABLE_RATIO * s->qwen_single_spt);
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+        }
+        break;
+    default:   // QWEN_PHASE_READY
+        if (spec) {
+            if (sample) {
+                s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++;
+                if (s->qwen_win_steps >= QWEN_WINDOW_STEPS) {
+                    if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                        const double x = s->qwen_win_t / (double)s->qwen_win_n;
+                        if (s->qwen_spec_valid) s->qwen_spec_spt += QWEN_EMA_WINDOW * (x - s->qwen_spec_spt);
+                        else { s->qwen_spec_spt = x; s->qwen_spec_valid = 1; }
+                    }
+                    s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+                    if (s->qwen_enabled && s->qwen_single_valid && s->qwen_spec_valid &&
+                        s->qwen_spec_spt > QWEN_DISABLE_RATIO * s->qwen_single_spt) {
+                        spec_qwen_decide(s, 0);   // verification stopped paying
+                        s->qwen_since_probe = 0;
+                    }
+                }
+            }
+            if (s->qwen_enabled) s->qwen_since_probe += emitted;
+        } else if (s->qwen_enabled) {
+            s->qwen_since_probe += emitted;   // tail ordinary step while enabled: not a probe
+        } else {
+            if (s->qwen_single_valid) s->qwen_single_spt += QWEN_EMA_SINGLE * (spt - s->qwen_single_spt);
+            else { s->qwen_single_spt = spt; s->qwen_single_valid = 1; }
+            s->qwen_since_probe += emitted;
+        }
+        break;
+    }
+}
+
 // One decoding step from token t at position pos with rem >= 1 tokens still wanted. Writes 1..rem tokens to out
 // (out[0] follows t); the state afterwards is "t and out[0..n-2] processed", out[n-1] is the next input token.
 static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
@@ -590,7 +833,25 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     if (kcap > s->ctx - 1 - pos) kcap = s->ctx - 1 - pos;
     int32_t d[SPEC_KMAX];
     int ml = 0, dl = 0, k = 0, b = 0;
-    if (kcap > 0 && (dflash_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
+    // Qwen-MoE adaptive DFlash policy: pick ordinary vs speculative BEFORE the draft branch and start the dedicated
+    // full-step timer here, so a speculative sample covers draft + verify + accepted-stage commit + rollback.
+    const int qwen_adaptive = s->qwen_adaptive;
+    int qwen_spec = 0, qwen_sample = 0, qwen_full = 0;
+    double qwen_t0 = 0.0;
+    if (qwen_adaptive) {
+        qwen_spec = spec_qwen_gate(s, kcap, &qwen_sample, &qwen_full);
+        qwen_t0 = omp_get_wtime();
+    }
+    if (qwen_adaptive) {
+        if (qwen_spec) {   // DFlash2 drafter + exact verifier; the downstream path below is unchanged
+            dl = dflash_draft(t, pos, kcap, d);
+            k = dl;
+            ml = 6;
+            // Only a draft that used the whole configured capacity may time the policy; a shortened or empty draft
+            // still runs (losslessly) but is dropped from the estimate instead of corrupting it.
+            if (qwen_sample && (dl <= 0 || (qwen_full && dl != kcap))) qwen_sample = 0;
+        }
+    } else if (kcap > 0 && (dflash_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
         if (dflash_active()) {   // DFlash2 block drafter (Qwen): always has a draft
             const int k_req = (s->k_fixed && s->k_fixed < kcap) ? s->k_fixed : kcap;
             dl = dflash_draft(t, pos, k_req, d);
@@ -629,13 +890,14 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
             job_exit(3);
         }
         spec_push(s, out[0]);
-        if (!s->k_fixed) {
+        if (!s->k_fixed && !qwen_adaptive) {
             const double x = (omp_get_wtime() - t0) / g_spec_cost[1];
             if (!g_spec_cost_measured && s->n_single == 0) s->m1 = x;   // static table is in nominal units: adopt the first reading
             else { const double a = s->n_single < 19 ? 1.0 / (double)(s->n_single + 1) : 0.05; s->m1 += a * (x - s->m1); }
             if (s->m1 < 1e-9) s->m1 = 1e-9;   // the policy divides by it
             s->n_single++;
         }
+        if (qwen_adaptive) spec_qwen_fold(s, 0, qwen_sample, 1, omp_get_wtime() - qwen_t0);
         return 1;
     }
     int32_t toks[SPEC_KMAX + 1], am[SPEC_KMAX + 1];
@@ -659,7 +921,7 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     } else {
         s->copy_full_accept_streak = 0;
     }
-    if (!s->k_fixed) {
+    if (!s->k_fixed && !qwen_adaptive) {
         const double dt = omp_get_wtime() - t0;
         s->mb = 0.8 * s->mb + 0.2 * (dt / (g_spec_cost[k + 1] * s->m1));
         s->gain += (double)(m + 1) * g_spec_cost[1] * s->m1 - dt;
@@ -668,6 +930,8 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     s->accepted += (unsigned)m;
     s->acc[b] = s->acc[b] * SPEC_DECAY + m;
     s->att[b] = s->att[b] * SPEC_DECAY + m + (m < k ? 1 : 0);
+    // Adaptive policy: m + 1 is the token count actually emitted; the sample is the whole draft+verify+commit step.
+    if (qwen_adaptive) spec_qwen_fold(s, 1, qwen_sample, m + 1, omp_get_wtime() - qwen_t0);
     return m + 1;
 }
 
@@ -677,7 +941,17 @@ static void spec_print_stats(const spec_t *s, unsigned long long tokens) {
             s->steps, s->drafted, s->accepted, s->drafted ? 100.0 * (double)s->accepted / (double)s->drafted : 0.0,
             s->steps ? (double)tokens / (double)s->steps : 0.0, s->no_spec_with_draft);
     for (int k = 0; k <= s->kmax; ++k) fprintf(stderr, " k%d=%llu", k, s->hist_k[k]);
-    if (!s->k_fixed) fprintf(stderr, " | live cost scale single=%.3f batch/single=%.2f, net gain %.1f ms, loss-guard skips %llu", s->m1, s->mb, s->gain * 1e3, s->guarded);
+    if (s->qwen_adaptive) {
+        char single[80], spec[80];
+        if (s->qwen_single_valid) snprintf(single, sizeof(single), "%.2f ms/emitted token", s->qwen_single_spt * 1e3);
+        else snprintf(single, sizeof(single), "unavailable (calibration incomplete)");
+        if (s->qwen_spec_valid) snprintf(spec, sizeof(spec), "%.2f ms/emitted token", s->qwen_spec_spt * 1e3);
+        else snprintf(spec, sizeof(spec), "unavailable (calibration incomplete)");
+        fprintf(stderr, " | adaptive DFlash policy: %s, measured single %s, speculative %s, adaptive bypasses %llu, policy switches %llu",
+                s->qwen_enabled ? "ENABLED" : "BYPASSED", single, spec, s->qwen_bypass, s->qwen_switches);
+    } else if (!s->k_fixed) {
+        fprintf(stderr, " | live cost scale single=%.3f batch/single=%.2f, net gain %.1f ms, loss-guard skips %llu", s->m1, s->mb, s->gain * 1e3, s->guarded);
+    }
     fprintf(stderr, "\n");
 }
 
