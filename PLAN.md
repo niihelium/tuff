@@ -13,6 +13,12 @@ landed iteration).
 roofline). The GPU idle is ~10 ms of a ~17 ms step, split between the CPU-miss wait (~4 ms) and
 the host tail (~3.7 ms), both already attacked (H10, H12) and now near their floor.
 
+**Next model under consideration:** Inkling 2 Mini (`inkling2_loop`) — a new engine, gated on NVFP4 kernels
+we do not have. Its loop (36 of 48 layer applications over 12 layers' weights) is the first model whose
+architecture rewards our expert cache by construction, and its KV is ~17 KB/token against our 45. Both claims
+are unmeasured: `INKLING2_ROADMAP.md` holds the requirements, the borrow map from mainline llama.cpp, and
+H70–H72, which must be settled in llama.cpp before any tuf code is written.
+
 ## Open levers, ranked by measured expected value
 
 | # | lever | size | status |

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+extern const engine_vtable_t inkling2_engine_vtable;
+
 // -----------------------------------------------------------------------------
 // Qwen3.5 dense (qwen35) VTable Adapters
 // -----------------------------------------------------------------------------
@@ -165,6 +167,8 @@ const engine_vtable_t* tuff_get_vtable(tuff_arch_t arch) {
         case TUFF_ARCH_LFM2:
         case TUFF_ARCH_LFM2MOE:
             return &lfm25_engine_vtable;
+        case TUFF_ARCH_INKLING2_LOOP:
+            return &inkling2_engine_vtable;
         default:
             return NULL;
     }

@@ -17,6 +17,8 @@ tuff_arch_t tuff_detect_arch(const char *gguf_filepath) {
             arch = TUFF_ARCH_LFM2;
         } else if (strcmp(kv->val.str, "lfm2moe") == 0) {
             arch = TUFF_ARCH_LFM2MOE;
+        } else if (strcmp(kv->val.str, "inkling2_loop") == 0) {
+            arch = TUFF_ARCH_INKLING2_LOOP;
         }
     }
     tuff_gguf_free(gguf);
@@ -25,10 +27,11 @@ tuff_arch_t tuff_detect_arch(const char *gguf_filepath) {
 
 const char* tuff_arch_to_string(tuff_arch_t arch) {
     switch (arch) {
-        case TUFF_ARCH_QWEN35MOE: return "qwen35moe";
-        case TUFF_ARCH_LFM2:      return "lfm2";
-        case TUFF_ARCH_LFM2MOE:   return "lfm2moe";
-        default:                  return "unknown";
+        case TUFF_ARCH_QWEN35MOE:     return "qwen35moe";
+        case TUFF_ARCH_LFM2:          return "lfm2";
+        case TUFF_ARCH_LFM2MOE:       return "lfm2moe";
+        case TUFF_ARCH_INKLING2_LOOP: return "inkling2_loop";
+        default:                      return "unknown";
     }
 }
 

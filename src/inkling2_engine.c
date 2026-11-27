@@ -1,0 +1,1816 @@
+#include "inkling2_engine.h"
+#include "inkling2_gpu.h"
+#include "inkling2_expert_cache.h"
+#include "inkling2_cpu_expert.h"
+#include "inkling2_dspark.h"
+#include "tuff_exact.h"
+#include "cuda_check.h"
+#include <cuda_runtime.h>
+#include <immintrin.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef INKLING2_CPU_ADMIT_DEFAULT
+#define INKLING2_CPU_ADMIT_DEFAULT 4
+#endif
+
+// main.c owns the logit-capture sink and is not linked into tuff-server, so resolve weakly.
+extern int  tuff_logit_capture_is_enabled(void) __attribute__((weak));
+extern void tuff_logit_capture(const float *logits, uint32_t n) __attribute__((weak));
+
+static int resolve_global_ctx_len(int requested) {
+    int cap = 4096;
+    const char *env = getenv("INKLING2_MAX_GLOBAL_CTX");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v > 0) cap = v;
+    }
+    if (requested <= 0) return cap;
+    return requested < cap ? requested : cap;
+}
+
+inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context_len) {
+    if (!model || !model->gpu_prepared) {
+        fprintf(stderr, "[INKLING2] ERROR: engine_init called before gpu_prepare\n");
+        return NULL;
+    }
+    if (model->n_slots == 0 || model->n_slots > INKLING2_MAX_SLOTS) {
+        fprintf(stderr, "[INKLING2] ERROR: invalid n_slots=%u\n", model->n_slots);
+        return NULL;
+    }
+    if (model->expert_used_count == 0 || model->expert_used_count > 8) {
+        fprintf(stderr, "[INKLING2] ERROR: expert_used_count=%u unsupported (expected <= 8)\n",
+                model->expert_used_count);
+        return NULL;
+    }
+
+    inkling2_gpu_init_luts();
+
+    inkling2_engine_t *eng = (inkling2_engine_t *)calloc(1, sizeof(inkling2_engine_t));
+    if (!eng) return NULL;
+    eng->model = model;
+    eng->max_context_len = resolve_global_ctx_len(max_context_len);
+
+    const uint32_t n_embd   = model->embedding_length;
+    const uint32_t n_head   = model->head_count;
+    const uint32_t n_kv     = model->head_count_kv;
+    const uint32_t head_dim = model->head_dim;
+    const uint32_t n_rel    = model->relative_length;
+    const uint32_t n_conv   = model->shortconv_l_cache;
+    const uint32_t n_exp_u  = model->expert_used_count;
+    const uint32_t ffn_dim  = model->expert_ffn_length;
+    const uint32_t rank     = model->loop_gate_rank;
+    const uint32_t vocab_u  = model->vocab_size_unpadded;
+
+    // 1. 48-slot F16 KV cache (40 SWA slots @ sliding_window + 8 global slots @ max_context_len)
+    size_t total_kv_bytes = 0;
+    size_t k_off[INKLING2_MAX_SLOTS];
+    size_t v_off[INKLING2_MAX_SLOTS];
+    for (uint32_t il = 0; il < model->n_slots; ++il) {
+        int phys = inkling2_layer_phys(model, (int)il);
+        int cap  = model->layers[phys].is_swa ? (int)model->sliding_window : eng->max_context_len;
+        eng->kv_cap[il] = cap;
+        size_t slot_bytes = ALIGN256((size_t)n_kv * (size_t)cap * (size_t)head_dim * sizeof(uint16_t));
+        k_off[il] = total_kv_bytes;
+        total_kv_bytes += slot_bytes;
+        v_off[il] = total_kv_bytes;
+        total_kv_bytes += slot_bytes;
+    }
+    CUDA_CHECK(cudaMalloc(&eng->d_kv_pool, total_kv_bytes));
+    CUDA_CHECK(cudaMemset(eng->d_kv_pool, 0, total_kv_bytes));
+    for (uint32_t il = 0; il < model->n_slots; ++il) {
+        eng->d_k_slots[il] = (char *)eng->d_kv_pool + k_off[il];
+        eng->d_v_slots[il] = (char *)eng->d_kv_pool + v_off[il];
+    }
+
+    // 2. 48-slot F32 shortconv history [n_slots, sconv_channels, n_conv - 1]
+    size_t conv_bytes = (size_t)model->n_slots * model->sconv_channels * (n_conv - 1) * sizeof(float);
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_conv_state, conv_bytes));
+    CUDA_CHECK(cudaMemset(eng->d_conv_state, 0, conv_bytes));
+
+    // 3. Device scratch buffers
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_cur,          (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_inpSA,        (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_ffn_inp,      (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_prelude,      (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_bank_out,     (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_blocks,       (size_t)INKLING2_MAX_BLOCKS_HIST * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_bank,         (size_t)INKLING2_MAX_BLOCKS_HIST * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_messages,     (size_t)4 * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_mixed,        (size_t)4 * n_embd * sizeof(float)));
+    for (int j = 0; j < 3; ++j) {
+        CUDA_CHECK(cudaMalloc((void **)&eng->d_inp[j],   (size_t)n_embd * sizeof(float)));
+    }
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_norm_x,       (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_q,            (size_t)n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_k,            (size_t)n_kv   * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_v,            (size_t)n_kv   * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_r,            (size_t)n_head * n_rel    * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_k_dyn,        (size_t)n_conv * n_kv     * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_v_dyn,        (size_t)n_conv * n_kv     * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_sinks,        (size_t)n_head * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_gate,         (size_t)n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_attn_out,     (size_t)n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_tmp,          (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_ctrl_scratch, ((size_t)2 * n_embd + rank) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_mix_scratch,  (size_t)(32 + 4 * 32) * sizeof(float)));
+
+    // MoE scratch
+    const size_t q_dim_max = (size_t)n_head * head_dim;
+    const size_t xq8_dim   = q_dim_max > n_embd ? q_dim_max : n_embd;
+    const size_t max_exp   = n_exp_u > 8 ? n_exp_u : 8;
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_topk_ids, (size_t)n_exp_u * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_topk_w,   (size_t)n_exp_u * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_moe_act,  (size_t)n_exp_u * ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&eng->d_moe_act_q8,        (max_exp * ffn_dim / 32) * 36));
+    CUDA_CHECK(cudaMalloc(&eng->d_xq8,               (xq8_dim / 32) * 36));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_moe_out,  (size_t)n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_cpu_out,  (size_t)n_embd * sizeof(float)));
+
+    // Output & argmax scratch
+    size_t grid_blocks = ((size_t)vocab_u + 255) / 256;
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_logits,     (size_t)vocab_u * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_block_max,  grid_blocks * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_block_idx,  grid_blocks * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_best_token, sizeof(int)));
+
+    // Device scalar params (updated per token before layer graphs)
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_pos, sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_tau, sizeof(float)));
+
+    // Pinned host buffers
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_pos,      sizeof(int)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_tau,      sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_topk_ids, (size_t)n_exp_u * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_topk_w,   (size_t)n_exp_u * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_slots,    (size_t)n_exp_u * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_embd,     (size_t)n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_norm_x,   (size_t)n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_cpu_out,  (size_t)n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_logits,   (size_t)vocab_u * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_best,     sizeof(int)));
+
+    // 3b. Lockstep batch scratch buffers (up to INKLING2_MAX_BATCH = 8 columns)
+    const size_t B = (size_t)INKLING2_MAX_BATCH;
+    const size_t batch_exp = B * max_exp;
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_cur,          B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_inpSA,        B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_ffn_inp,      B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_prelude,      B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_bank_out,     B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_blocks,       (size_t)INKLING2_MAX_BLOCKS_HIST * B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_bank,         (size_t)INKLING2_MAX_BLOCKS_HIST * B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_messages,     (size_t)4 * B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_mixed,        (size_t)4 * B * n_embd * sizeof(float)));
+    for (int j = 0; j < 3; ++j) {
+        CUDA_CHECK(cudaMalloc((void **)&eng->d_b_inp[j],   B * n_embd * sizeof(float)));
+    }
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_norm_x,       B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_q,            B * n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_k,            B * n_kv   * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_v,            B * n_kv   * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_r,            B * n_head * n_rel    * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_k_dyn,        B * n_conv * n_kv     * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_v_dyn,        B * n_conv * n_kv     * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_sinks,        B * n_head * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_gate,         B * n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_attn_out,     B * n_head * head_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_tmp,          B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_ctrl_scratch, B * ((size_t)2 * n_embd + rank) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_mix_scratch,  B * (size_t)(32 + 4 * 32) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_tau,          B * sizeof(float)));
+
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_topk_ids,     B * n_exp_u * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_topk_w,       B * n_exp_u * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_moe_act,      batch_exp * ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&eng->d_b_moe_act_q8,            (batch_exp * ffn_dim / 32) * 36));
+    CUDA_CHECK(cudaMalloc(&eng->d_b_xq8,                   B * (xq8_dim / 32) * 36));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_moe_out,      B * n_embd * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_cpu_out,      B * n_embd * sizeof(float)));
+
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_logits,       B * vocab_u * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_block_max,    B * grid_blocks * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_block_idx,    B * grid_blocks * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_b_best,         B * sizeof(int)));
+
+    CUDA_CHECK(cudaMalloc((void **)&eng->d_conv_snap,      B * conv_bytes));
+
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_embd,     B * n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_tau,      B * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_topk_ids, B * n_exp_u * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_topk_w,   B * n_exp_u * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_norm_x,   B * n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_cpu_out,  B * n_embd  * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_best,     B * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost((void **)&eng->h_b_logits,   B * vocab_u * sizeof(float)));
+
+    CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
+    const char *no_graphs = getenv("INKLING2_NO_GRAPHS");
+    eng->use_graphs = (!tuff_exact() && !(no_graphs && *no_graphs && strcmp(no_graphs, "0") != 0)) ? 1 : 0;
+
+    // Sampler defaults
+    eng->sampler_params = sampler_params_default();
+    sampler_init(&eng->sampler, &eng->sampler_params, (int32_t)vocab_u);
+
+    // Initialize optional DSpark drafter BEFORE expert_cache_create so it reserves VRAM first
+    const char *dspark_path = getenv("TUFF_DSPARK");
+    if (!dspark_path || !*dspark_path) dspark_path = getenv("TUFF_DFLASH");
+    if (dspark_path && *dspark_path && strcmp(dspark_path, "none") != 0 && !tuff_exact()) {
+        if (inkling2_dspark_init(dspark_path, model, eng->max_context_len, eng->stream) != 0) {
+            fprintf(stderr, "[INKLING2] WARNING: DSpark init failed for '%s'\n", dspark_path);
+        }
+    }
+
+    // 4. Create CPU expert evaluator & VRAM expert cache LAST so cache claims remaining VRAM
+    const char *ad = getenv("INKLING2_CPU_MISS_ADMIT");
+    eng->cpu_admit = (ad && *ad) ? atoi(ad) : INKLING2_CPU_ADMIT_DEFAULT;
+    if (eng->cpu_admit < 0) eng->cpu_admit = 0;
+
+    eng->cpu_expert = inkling2_cpu_expert_create(0, (int)n_embd, (int)ffn_dim);
+    if (!eng->cpu_expert) {
+        inkling2_engine_free(eng);
+        return NULL;
+    }
+
+    eng->expert_cache = inkling2_expert_cache_create(model);
+    if (!eng->expert_cache) {
+        inkling2_engine_free(eng);
+        return NULL;
+    }
+
+    CUDA_CHECK(cudaDeviceSynchronize());
+    fprintf(stderr,
+            "[INKLING2] Engine ready: global_ctx=%d, KV=%.1f MiB, conv=%.1f MiB, cpu_threads=%d, "
+            "cache_slots=(nvfp4=%d, q8=%d)\n",
+            eng->max_context_len,
+            (double)total_kv_bytes / (1024.0 * 1024.0),
+            (double)conv_bytes / (1024.0 * 1024.0),
+            inkling2_cpu_expert_threads(eng->cpu_expert),
+            inkling2_expert_cache_nvfp4_slots(eng->expert_cache),
+            inkling2_expert_cache_q8_slots(eng->expert_cache));
+    return eng;
+}
+
+void inkling2_engine_free(inkling2_engine_t *eng) {
+    if (!eng) return;
+    if (eng->stream) {
+        cudaStreamSynchronize(eng->stream);
+        inkling2_gpu_set_stream(0);
+    }
+
+    for (int i = 0; i < INKLING2_MAX_SLOTS; ++i) {
+        if (eng->pre_moe_captured[i] && eng->pre_moe_graphs[i]) {
+            cudaGraphExecDestroy(eng->pre_moe_graphs[i]);
+        }
+        if (eng->post_moe_captured[i] && eng->post_moe_graphs[i]) {
+            cudaGraphExecDestroy(eng->post_moe_graphs[i]);
+        }
+    }
+
+    inkling2_expert_cache_free(eng->expert_cache);
+    inkling2_cpu_expert_free(eng->cpu_expert);
+    inkling2_dspark_free();
+    sampler_free(&eng->sampler);
+
+    if (eng->d_kv_pool)      cudaFree(eng->d_kv_pool);
+    if (eng->d_conv_state)   cudaFree(eng->d_conv_state);
+    if (eng->d_cur)          cudaFree(eng->d_cur);
+    if (eng->d_inpSA)        cudaFree(eng->d_inpSA);
+    if (eng->d_ffn_inp)      cudaFree(eng->d_ffn_inp);
+    if (eng->d_prelude)      cudaFree(eng->d_prelude);
+    if (eng->d_bank_out)     cudaFree(eng->d_bank_out);
+    if (eng->d_blocks)       cudaFree(eng->d_blocks);
+    if (eng->d_bank)         cudaFree(eng->d_bank);
+    if (eng->d_messages)     cudaFree(eng->d_messages);
+    if (eng->d_mixed)        cudaFree(eng->d_mixed);
+    for (int j = 0; j < 3; ++j) {
+        if (eng->d_inp[j])   cudaFree(eng->d_inp[j]);
+    }
+    if (eng->d_norm_x)       cudaFree(eng->d_norm_x);
+    if (eng->d_q)            cudaFree(eng->d_q);
+    if (eng->d_k)            cudaFree(eng->d_k);
+    if (eng->d_v)            cudaFree(eng->d_v);
+    if (eng->d_r)            cudaFree(eng->d_r);
+    if (eng->d_k_dyn)        cudaFree(eng->d_k_dyn);
+    if (eng->d_v_dyn)        cudaFree(eng->d_v_dyn);
+    if (eng->d_sinks)        cudaFree(eng->d_sinks);
+    if (eng->d_gate)         cudaFree(eng->d_gate);
+    if (eng->d_attn_out)     cudaFree(eng->d_attn_out);
+    if (eng->d_tmp)          cudaFree(eng->d_tmp);
+    if (eng->d_ctrl_scratch) cudaFree(eng->d_ctrl_scratch);
+    if (eng->d_mix_scratch)  cudaFree(eng->d_mix_scratch);
+
+    if (eng->d_topk_ids)     cudaFree(eng->d_topk_ids);
+    if (eng->d_topk_w)       cudaFree(eng->d_topk_w);
+    if (eng->d_moe_act)      cudaFree(eng->d_moe_act);
+    if (eng->d_moe_act_q8)   cudaFree(eng->d_moe_act_q8);
+    if (eng->d_xq8)          cudaFree(eng->d_xq8);
+    if (eng->d_moe_out)      cudaFree(eng->d_moe_out);
+    if (eng->d_cpu_out)      cudaFree(eng->d_cpu_out);
+
+    if (eng->d_logits)       cudaFree(eng->d_logits);
+    if (eng->d_block_max)    cudaFree(eng->d_block_max);
+    if (eng->d_block_idx)    cudaFree(eng->d_block_idx);
+    if (eng->d_best_token)   cudaFree(eng->d_best_token);
+
+    if (eng->d_pos)          cudaFree(eng->d_pos);
+    if (eng->d_tau)          cudaFree(eng->d_tau);
+
+    if (eng->h_pos)          cudaFreeHost(eng->h_pos);
+    if (eng->h_tau)          cudaFreeHost(eng->h_tau);
+    if (eng->h_topk_ids)     cudaFreeHost(eng->h_topk_ids);
+    if (eng->h_topk_w)       cudaFreeHost(eng->h_topk_w);
+    if (eng->h_slots)        cudaFreeHost(eng->h_slots);
+    if (eng->h_embd)         cudaFreeHost(eng->h_embd);
+    if (eng->h_norm_x)       cudaFreeHost(eng->h_norm_x);
+    if (eng->h_cpu_out)      cudaFreeHost(eng->h_cpu_out);
+    if (eng->h_logits)       cudaFreeHost(eng->h_logits);
+    if (eng->h_best)         cudaFreeHost(eng->h_best);
+
+    if (eng->d_b_cur)          cudaFree(eng->d_b_cur);
+    if (eng->d_b_inpSA)        cudaFree(eng->d_b_inpSA);
+    if (eng->d_b_ffn_inp)      cudaFree(eng->d_b_ffn_inp);
+    if (eng->d_b_prelude)      cudaFree(eng->d_b_prelude);
+    if (eng->d_b_bank_out)     cudaFree(eng->d_b_bank_out);
+    if (eng->d_b_blocks)       cudaFree(eng->d_b_blocks);
+    if (eng->d_b_bank)         cudaFree(eng->d_b_bank);
+    if (eng->d_b_messages)     cudaFree(eng->d_b_messages);
+    if (eng->d_b_mixed)        cudaFree(eng->d_b_mixed);
+    for (int j = 0; j < 3; ++j) {
+        if (eng->d_b_inp[j])   cudaFree(eng->d_b_inp[j]);
+    }
+    if (eng->d_b_norm_x)       cudaFree(eng->d_b_norm_x);
+    if (eng->d_b_q)            cudaFree(eng->d_b_q);
+    if (eng->d_b_k)            cudaFree(eng->d_b_k);
+    if (eng->d_b_v)            cudaFree(eng->d_b_v);
+    if (eng->d_b_r)            cudaFree(eng->d_b_r);
+    if (eng->d_b_k_dyn)        cudaFree(eng->d_b_k_dyn);
+    if (eng->d_b_v_dyn)        cudaFree(eng->d_b_v_dyn);
+    if (eng->d_b_sinks)        cudaFree(eng->d_b_sinks);
+    if (eng->d_b_gate)         cudaFree(eng->d_b_gate);
+    if (eng->d_b_attn_out)     cudaFree(eng->d_b_attn_out);
+    if (eng->d_b_tmp)          cudaFree(eng->d_b_tmp);
+    if (eng->d_b_ctrl_scratch) cudaFree(eng->d_b_ctrl_scratch);
+    if (eng->d_b_mix_scratch)  cudaFree(eng->d_b_mix_scratch);
+    if (eng->d_b_tau)          cudaFree(eng->d_b_tau);
+
+    if (eng->d_b_topk_ids)     cudaFree(eng->d_b_topk_ids);
+    if (eng->d_b_topk_w)       cudaFree(eng->d_b_topk_w);
+    if (eng->d_b_moe_act)      cudaFree(eng->d_b_moe_act);
+    if (eng->d_b_moe_act_q8)   cudaFree(eng->d_b_moe_act_q8);
+    if (eng->d_b_xq8)          cudaFree(eng->d_b_xq8);
+    if (eng->d_b_moe_out)      cudaFree(eng->d_b_moe_out);
+    if (eng->d_b_cpu_out)      cudaFree(eng->d_b_cpu_out);
+
+    if (eng->d_b_logits)       cudaFree(eng->d_b_logits);
+    if (eng->d_b_block_max)    cudaFree(eng->d_b_block_max);
+    if (eng->d_b_block_idx)    cudaFree(eng->d_b_block_idx);
+    if (eng->d_b_best)         cudaFree(eng->d_b_best);
+    if (eng->d_conv_snap)      cudaFree(eng->d_conv_snap);
+
+    if (eng->h_b_embd)         cudaFreeHost(eng->h_b_embd);
+    if (eng->h_b_tau)          cudaFreeHost(eng->h_b_tau);
+    if (eng->h_b_topk_ids)     cudaFreeHost(eng->h_b_topk_ids);
+    if (eng->h_b_topk_w)       cudaFreeHost(eng->h_b_topk_w);
+    if (eng->h_b_norm_x)       cudaFreeHost(eng->h_b_norm_x);
+    if (eng->h_b_cpu_out)      cudaFreeHost(eng->h_b_cpu_out);
+    if (eng->h_b_best)         cudaFreeHost(eng->h_b_best);
+    if (eng->h_b_logits)       cudaFreeHost(eng->h_b_logits);
+
+    if (eng->stream)         cudaStreamDestroy(eng->stream);
+    free(eng);
+}
+
+void inkling2_engine_set_sampler(inkling2_engine_t *eng, const sampler_params_t *params) {
+    if (!eng || !params) return;
+    eng->sampler_params = *params;
+    sampler_free(&eng->sampler);
+    sampler_init(&eng->sampler, &eng->sampler_params, (int32_t)eng->model->vocab_size_unpadded);
+}
+
+// Helper: mix(d_blocks[0..n_blocks-1], d_cur, d_query) -> d_out
+static void run_mix_blocks(
+        inkling2_engine_t *eng,
+        const float       *d_base_blocks,
+        int                n_blocks,
+        const float       *d_cur,
+        const float       *d_query,
+        float             *d_out,
+        int                n_queries) {
+    const int n_embd = (int)eng->model->embedding_length;
+    const float *ptrs[INKLING2_MAX_BLOCKS_HIST + 1];
+    for (int i = 0; i < n_blocks; ++i) {
+        ptrs[i] = d_base_blocks + (size_t)i * n_embd;
+    }
+    ptrs[n_blocks] = d_cur;
+    inkling2_mix_blocks_f32(ptrs, n_blocks + 1, d_query, d_out, eng->d_mix_scratch,
+                            n_embd, n_queries, eng->model->rms_eps);
+}
+
+static void run_moe_ffn_exec(inkling2_engine_t *eng, int phys_layer) {
+    const inkling2_model_t *m = eng->model;
+    const inkling2_layer_t *L = &m->layers[phys_layer];
+    const int n_embd  = (int)m->embedding_length;
+    const int ffn_dim = (int)m->expert_ffn_length;
+    const int k_used  = (int)m->expert_used_count;
+    cudaStream_t stream = eng->stream;
+
+    // 1. Cache lookup (makes `stream` wait on pending upload events for hit slots)
+    inkling2_expert_cache_t *ec = eng->expert_cache;
+    unsigned miss_mask = inkling2_expert_cache_lookup_cpu(
+        ec, phys_layer, eng->h_topk_ids, k_used, eng->h_slots, stream);
+
+    const float *scale_gu_arr   = (const float *)L->ffn_gate_up_exps_scale.data;
+    const float *scale_down_arr = (const float *)L->ffn_down_exps_scale.data;
+
+    const void *hit_gu[8], *hit_dn[8];
+    float       hit_s_gu[8], hit_s_dn[8], hit_w[8];
+    int         n_hits = 0;
+
+    const void *miss_gu[8], *miss_dn[8];
+    float       miss_s_gu[8], miss_s_dn[8], miss_w[8];
+    int         miss_ids[8];
+    int         n_miss = 0;
+
+    for (int k = 0; k < k_used; ++k) {
+        const int eid = eng->h_topk_ids[k];
+        const float s_gu = scale_gu_arr   ? scale_gu_arr[eid]   : 1.0f;
+        const float s_dn = scale_down_arr ? scale_down_arr[eid] : 1.0f;
+        const float w    = eng->h_topk_w[k];
+
+        if (eng->h_slots[k] >= 0) {
+            void *d_gu = NULL, *d_dn = NULL;
+            inkling2_expert_cache_slot_ptrs(ec, phys_layer, eng->h_slots[k], &d_gu, &d_dn);
+            hit_gu[n_hits]   = d_gu;
+            hit_dn[n_hits]   = d_dn;
+            hit_s_gu[n_hits] = s_gu;
+            hit_s_dn[n_hits] = s_dn;
+            hit_w[n_hits]    = w;
+            n_hits++;
+        } else {
+            const void *h_gu = NULL, *h_dn = NULL;
+            inkling2_expert_cache_host_ptrs(ec, phys_layer, eid, &h_gu, &h_dn);
+            miss_gu[n_miss]   = h_gu;
+            miss_dn[n_miss]   = h_dn;
+            miss_s_gu[n_miss] = s_gu;
+            miss_s_dn[n_miss] = s_dn;
+            miss_w[n_miss]    = w;
+            miss_ids[n_miss]  = eid;
+            n_miss++;
+        }
+    }
+
+    // 2. Launch GPU hit experts asynchronously on `stream` (d_xq8 already quantized in pre-MoE graph)
+    const ggml_type_t exps_type = (ggml_type_t)L->ffn_gate_up_exps.info.type;
+    if (tuff_exact()) {
+        inkling2_hit_experts_eval(
+            (int)exps_type,
+            eng->d_norm_x,
+            n_hits,
+            hit_gu,
+            hit_dn,
+            hit_s_gu,
+            hit_s_dn,
+            hit_w,
+            eng->d_moe_act,
+            eng->d_moe_out,
+            n_embd,
+            ffn_dim,
+            m->situ_beta,
+            m->situ_linear_beta);
+    } else {
+        inkling2_hit_experts_eval_q8_1(
+            (int)exps_type,
+            eng->d_norm_x,
+            eng->d_xq8,
+            n_hits,
+            hit_gu,
+            hit_dn,
+            hit_s_gu,
+            hit_s_dn,
+            hit_w,
+            eng->d_moe_act,
+            eng->d_moe_act_q8,
+            eng->d_moe_out,
+            n_embd,
+            ffn_dim,
+            m->situ_beta,
+            m->situ_linear_beta);
+    }
+
+    // 3. Concurrently evaluate CPU miss experts and merge onto `d_moe_out`
+    if (miss_mask != 0 && n_miss > 0) {
+        inkling2_cpu_expert_eval(
+            eng->cpu_expert,
+            exps_type,
+            n_embd,
+            ffn_dim,
+            m->situ_beta,
+            m->situ_linear_beta,
+            eng->h_norm_x,
+            n_miss,
+            miss_gu,
+            miss_dn,
+            miss_s_gu,
+            miss_s_dn,
+            miss_w,
+            eng->h_cpu_out);
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_cpu_out, eng->h_cpu_out, (size_t)n_embd * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        inkling2_add_vec_f32(eng->d_moe_out, eng->d_cpu_out, eng->d_moe_out, n_embd);
+
+        // 4. Admit missed experts asynchronously on copy_stream
+        inkling2_expert_cache_admit(ec, phys_layer, miss_ids, n_miss, eng->cpu_admit);
+    }
+}
+
+static void run_layer_pre_moe(
+        inkling2_engine_t           *eng,
+        int                          il,
+        int                          ip,
+        int                          n_blocks,
+        int                          n_bank,
+        const inkling2_loop_layer_t *loop) {
+    const inkling2_model_t *m = eng->model;
+    const int phys = inkling2_layer_phys(m, il);
+    const inkling2_layer_t *L = &m->layers[phys];
+
+    const bool  is_swa   = L->is_swa;
+    const int   n_embd   = (int)m->embedding_length;
+    const int   n_head   = (int)m->head_count;
+    const int   n_kv     = (int)m->head_count_kv;
+    const int   head_dim = (int)m->head_dim;
+    const int   q_dim    = n_head * head_dim;
+    const int   kv_dim   = n_kv * head_dim;
+    const int   n_rel    = (int)m->relative_length;
+    const int   n_conv   = (int)m->shortconv_l_cache;
+    const int   n_extent = is_swa ? (int)m->sliding_window : (int)m->relative_extent;
+    const int   n_past   = n_conv - 1;
+    const int   k_used   = (int)m->expert_used_count;
+    const float eps      = m->rms_eps;
+    cudaStream_t stream  = eng->stream;
+
+    float *conv_slot = eng->d_conv_state + (size_t)il * m->sconv_channels * n_past;
+    float *k_conv_st = conv_slot;
+    float *v_conv_st = conv_slot + (size_t)kv_dim * n_past;
+    float *a_conv_st = conv_slot + (size_t)(2 * kv_dim) * n_past;
+
+    const float *d_messages = NULL;
+    if (loop) {
+        run_mix_blocks(eng, eng->d_bank, n_bank, eng->d_bank_out,
+                       (const float *)loop->msg_query.dev, eng->d_messages, INKLING2_LOOP_CTRL_COUNT);
+        d_messages = eng->d_messages;
+    }
+
+    // Save layer input residual stream
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_inpSA, eng->d_cur, (size_t)n_embd * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+
+    // Attention inputs
+    const float *raw_in[3] = { eng->d_inpSA, eng->d_inpSA, eng->d_inpSA };
+    if (L->attn_res_query.dev != NULL) {
+        const int n_q = is_swa ? 1 : 3;
+        run_mix_blocks(eng, eng->d_blocks, n_blocks, eng->d_inpSA,
+                       (const float *)L->attn_res_query.dev, eng->d_mixed, n_q);
+        if (is_swa) {
+            raw_in[0] = raw_in[1] = raw_in[2] = eng->d_mixed;
+        } else {
+            raw_in[0] = eng->d_mixed + 0 * n_embd;
+            raw_in[1] = eng->d_mixed + 1 * n_embd;
+            raw_in[2] = eng->d_mixed + 2 * n_embd;
+        }
+    }
+
+    const float *norm_in[3];
+    if (d_messages && loop) {
+        for (int j = 0; j < 3; ++j) {
+            inkling2_loop_control_f32(
+                raw_in[j],
+                d_messages + (size_t)j * n_embd,
+                (const float *)loop->ctrl_down[j].dev,
+                (const float *)loop->ctrl_gain[j].dev,
+                (const float *)loop->ctrl_forget[j].dev,
+                eng->d_inp[j],
+                eng->d_ctrl_scratch,
+                n_embd,
+                (int)m->loop_gate_rank,
+                eps);
+        }
+        if (is_swa) {
+            for (int j = 0; j < 3; ++j) {
+                inkling2_rmsnorm_f32(eng->d_inp[j], (const float *)L->attn_norm.dev,
+                                     eng->d_inp[j], n_embd, 1, eps);
+                norm_in[j] = eng->d_inp[j];
+            }
+        } else {
+            inkling2_rmsnorm_f32(eng->d_inp[0], (const float *)L->attn_q_inp_norm.dev, eng->d_inp[0], n_embd, 1, eps);
+            inkling2_rmsnorm_f32(eng->d_inp[1], (const float *)L->attn_k_inp_norm.dev, eng->d_inp[1], n_embd, 1, eps);
+            inkling2_rmsnorm_f32(eng->d_inp[2], (const float *)L->attn_v_inp_norm.dev, eng->d_inp[2], n_embd, 1, eps);
+            norm_in[0] = eng->d_inp[0];
+            norm_in[1] = eng->d_inp[1];
+            norm_in[2] = eng->d_inp[2];
+        }
+    } else {
+        if (is_swa) {
+            inkling2_rmsnorm_f32(raw_in[0], (const float *)L->attn_norm.dev, eng->d_inp[0], n_embd, 1, eps);
+            norm_in[0] = norm_in[1] = norm_in[2] = eng->d_inp[0];
+        } else {
+            inkling2_rmsnorm_f32(raw_in[0], (const float *)L->attn_q_inp_norm.dev, eng->d_inp[0], n_embd, 1, eps);
+            inkling2_rmsnorm_f32(raw_in[1], (const float *)L->attn_k_inp_norm.dev, eng->d_inp[1], n_embd, 1, eps);
+            inkling2_rmsnorm_f32(raw_in[2], (const float *)L->attn_v_inp_norm.dev, eng->d_inp[2], n_embd, 1, eps);
+            norm_in[0] = eng->d_inp[0];
+            norm_in[1] = eng->d_inp[1];
+            norm_in[2] = eng->d_inp[2];
+        }
+    }
+
+    // Self-attention projections + shortconvs
+    const int exact = tuff_exact();
+    const float *k_dyn = NULL;
+    const float *v_dyn = NULL;
+
+    if (exact) {
+        inkling2_mat_vec_q8_0_f32(L->wq.dev,        norm_in[0], eng->d_q,    n_embd, q_dim);
+        inkling2_mat_vec_q8_0_f32(L->attn_rel.dev,  norm_in[0], eng->d_r,    n_embd, n_rel * n_head);
+        inkling2_mat_vec_q8_0_f32(L->wqkv_gate.dev, norm_in[0], eng->d_gate, n_embd, q_dim);
+
+        inkling2_mat_vec_q8_0_f32(L->wk.dev, norm_in[1], eng->d_k, n_embd, kv_dim);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32(L->attn_k_conv_proj.dev, norm_in[1], eng->d_k_dyn, n_embd, n_conv * n_kv);
+            k_dyn = eng->d_k_dyn;
+        }
+        inkling2_shortconv_step_f32(eng->d_k, (const float *)L->attn_k_conv.dev, k_dyn,
+                                    k_conv_st, eng->d_k, kv_dim, n_conv, n_kv);
+
+        inkling2_mat_vec_q8_0_f32(L->wv.dev, norm_in[2], eng->d_v, n_embd, kv_dim);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32(L->attn_v_conv_proj.dev, norm_in[2], eng->d_v_dyn, n_embd, n_conv * n_kv);
+            v_dyn = eng->d_v_dyn;
+        }
+        inkling2_shortconv_step_f32(eng->d_v, (const float *)L->attn_v_conv.dev, v_dyn,
+                                    v_conv_st, eng->d_v, kv_dim, n_conv, n_kv);
+    } else {
+        inkling2_quantize_q8_1(norm_in[0], eng->d_xq8, n_embd);
+        inkling2_mat_vec_q8_0_q8_1(L->wq.dev,        eng->d_xq8, eng->d_q,    n_embd, q_dim);
+        inkling2_mat_vec_q8_0_q8_1(L->attn_rel.dev,  eng->d_xq8, eng->d_r,    n_embd, n_rel * n_head);
+        inkling2_mat_vec_q8_0_q8_1(L->wqkv_gate.dev, eng->d_xq8, eng->d_gate, n_embd, q_dim);
+
+        if (norm_in[1] != norm_in[0]) {
+            inkling2_quantize_q8_1(norm_in[1], eng->d_xq8, n_embd);
+        }
+        inkling2_mat_vec_q8_0_q8_1(L->wk.dev, eng->d_xq8, eng->d_k, n_embd, kv_dim);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32(L->attn_k_conv_proj.dev, norm_in[1], eng->d_k_dyn, n_embd, n_conv * n_kv);
+            k_dyn = eng->d_k_dyn;
+        }
+        inkling2_shortconv_step_f32(eng->d_k, (const float *)L->attn_k_conv.dev, k_dyn,
+                                    k_conv_st, eng->d_k, kv_dim, n_conv, n_kv);
+
+        if (norm_in[2] != norm_in[1]) {
+            inkling2_quantize_q8_1(norm_in[2], eng->d_xq8, n_embd);
+        }
+        inkling2_mat_vec_q8_0_q8_1(L->wv.dev, eng->d_xq8, eng->d_v, n_embd, kv_dim);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32(L->attn_v_conv_proj.dev, norm_in[2], eng->d_v_dyn, n_embd, n_conv * n_kv);
+            v_dyn = eng->d_v_dyn;
+        }
+        inkling2_shortconv_step_f32(eng->d_v, (const float *)L->attn_v_conv.dev, v_dyn,
+                                    v_conv_st, eng->d_v, kv_dim, n_conv, n_kv);
+    }
+
+    // Clip, norm V, and apply device-resident log-scale tau on global layers
+    inkling2_l2_clip_heads_f32_dev(eng->d_q, (const float *)L->attn_q_clip.dev, eng->d_q,
+                                    head_dim, n_head, m->qk_clip, eng->d_tau, is_swa ? 0 : 1);
+    inkling2_l2_clip_heads_f32_dev(eng->d_k, NULL, eng->d_k,
+                                    head_dim, n_kv, m->qk_clip, eng->d_tau, 0);
+    inkling2_rmsnorm_f32(eng->d_v, NULL, eng->d_v, head_dim, n_kv, eps);
+    inkling2_l2_clip_heads_f32_dev(eng->d_r, (const float *)L->attn_rel_clip.dev, eng->d_r,
+                                    n_rel, n_head, m->relative_clip, eng->d_tau, is_swa ? 0 : 1);
+
+    // Sinks
+    inkling2_mat_vec_bf16_f32(L->attn_sink_proj.dev, norm_in[0], eng->d_sinks, n_embd, n_head);
+
+    // Attention + KV store + output sigmoid gate (reads device-resident d_pos)
+    inkling2_attn_f32_dev(
+        eng->d_q, eng->d_k, eng->d_v, eng->d_r,
+        (const float *)L->attn_rel_bias.dev, eng->d_sinks, eng->d_gate,
+        eng->d_k_slots[il], eng->d_v_slots[il], eng->d_attn_out,
+        n_head, n_kv, head_dim, n_rel, n_extent, eng->kv_cap[il], is_swa ? 1 : 0, eng->d_pos);
+
+    // Output projection + post-attention shortconv
+    if (exact) {
+        inkling2_mat_vec_q8_0_f32(L->wo.dev, eng->d_attn_out, eng->d_tmp, q_dim, n_embd);
+    } else {
+        inkling2_quantize_q8_1(eng->d_attn_out, eng->d_xq8, q_dim);
+        inkling2_mat_vec_q8_0_q8_1(L->wo.dev, eng->d_xq8, eng->d_tmp, q_dim, n_embd);
+    }
+    inkling2_shortconv_step_f32(eng->d_tmp, (const float *)L->attn_post_conv.dev, NULL,
+                                a_conv_st, eng->d_tmp, n_embd, n_conv, 1);
+
+    // Block boundary: push inpSA into blocks at ip % block_size == 0 (without residual add)
+    int ffn_n_blocks = n_blocks;
+    if (ip % (int)m->attn_res_block_size == 0) {
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_blocks + (size_t)n_blocks * n_embd, eng->d_inpSA,
+                                   (size_t)n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        ffn_n_blocks++;
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_ffn_inp, eng->d_tmp,
+                                   (size_t)n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    } else {
+        inkling2_add_vec_f32(eng->d_inpSA, eng->d_tmp, eng->d_ffn_inp, n_embd);
+    }
+
+    // MoE FFN pre-norm & router
+    run_mix_blocks(eng, eng->d_blocks, ffn_n_blocks, eng->d_ffn_inp,
+                   (const float *)L->ffn_res_query.dev, eng->d_mixed, 1);
+    const float *ffn_pre_norm = eng->d_mixed;
+    if (d_messages && loop) {
+        inkling2_loop_control_f32(
+            eng->d_mixed,
+            d_messages + (size_t)INKLING2_LOOP_CTRL_FFN * n_embd,
+            (const float *)loop->ctrl_down[INKLING2_LOOP_CTRL_FFN].dev,
+            (const float *)loop->ctrl_gain[INKLING2_LOOP_CTRL_FFN].dev,
+            (const float *)loop->ctrl_forget[INKLING2_LOOP_CTRL_FFN].dev,
+            eng->d_inp[0],
+            eng->d_ctrl_scratch,
+            n_embd,
+            (int)m->loop_gate_rank,
+            eps);
+        ffn_pre_norm = eng->d_inp[0];
+    }
+    inkling2_rmsnorm_f32(ffn_pre_norm, (const float *)L->ffn_norm.dev, eng->d_norm_x, n_embd, 1, eps);
+
+    inkling2_router_top8_f32(
+        eng->d_norm_x,
+        (const float *)L->ffn_gate_inp.dev,
+        (const float *)L->ffn_exp_probs_b.dev,
+        eng->d_topk_ids,
+        eng->d_topk_w,
+        n_embd,
+        (int)m->expert_count,
+        k_used,
+        m->expert_weights_scale);
+
+    if (!exact) {
+        inkling2_quantize_q8_1(eng->d_norm_x, eng->d_xq8, n_embd);
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_topk_ids, eng->d_topk_ids, (size_t)k_used * sizeof(int),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_topk_w,   eng->d_topk_w,   (size_t)k_used * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_norm_x,   eng->d_norm_x,   (size_t)n_embd * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+}
+
+static void run_layer_post_moe(inkling2_engine_t *eng, int il) {
+    const inkling2_model_t *m = eng->model;
+    const int phys = inkling2_layer_phys(m, il);
+    const inkling2_layer_t *L = &m->layers[phys];
+
+    const int n_embd   = (int)m->embedding_length;
+    const int n_kv     = (int)m->head_count_kv;
+    const int head_dim = (int)m->head_dim;
+    const int kv_dim   = n_kv * head_dim;
+    const int n_conv   = (int)m->shortconv_l_cache;
+    const int n_past   = n_conv - 1;
+
+    float *conv_slot = eng->d_conv_state + (size_t)il * m->sconv_channels * n_past;
+    float *f_conv_st = conv_slot + (size_t)(2 * kv_dim + n_embd) * n_past;
+
+    inkling2_shortconv_step_f32(eng->d_moe_out, (const float *)L->ffn_post_conv.dev, NULL,
+                                f_conv_st, eng->d_moe_out, n_embd, n_conv, 1);
+    inkling2_add_vec_f32(eng->d_ffn_inp, eng->d_moe_out, eng->d_cur, n_embd);
+}
+
+static inline int dspark_tap_for_visit(int visit) {
+    if (visit == 5)  return 0;
+    if (visit == 23) return 1;
+    if (visit == 41) return 2;
+    return -1;
+}
+
+static void run_layer(
+        inkling2_engine_t           *eng,
+        int                          visit,
+        int                          il,
+        int                          ip,
+        int                         *n_blocks,
+        int                          n_bank,
+        const inkling2_loop_layer_t *loop) {
+    if (visit < 0 || visit >= INKLING2_MAX_SLOTS) {
+        fprintf(stderr, "[INKLING2] ERROR: visit=%d out of range [0, %d)\n", visit, INKLING2_MAX_SLOTS);
+        abort();
+    }
+    const inkling2_model_t *m = eng->model;
+    const int phys = inkling2_layer_phys(m, il);
+    const int is_boundary = (ip % (int)m->attn_res_block_size == 0);
+    if (is_boundary && *n_blocks >= INKLING2_MAX_BLOCKS_HIST) {
+        fprintf(stderr, "[INKLING2] ERROR: block history overflow (%d)\n", *n_blocks);
+        abort();
+    }
+    const int next_n_blocks = *n_blocks + (is_boundary ? 1 : 0);
+    cudaStream_t stream = eng->stream;
+
+    // DSpark taps 0..2 capture d_cur BEFORE visits 5, 23, 41 (outside CUDA graphs).
+    if (inkling2_dspark_active()) {
+        const int tap_idx = dspark_tap_for_visit(visit);
+        if (tap_idx >= 0) {
+            inkling2_dspark_tap_single(tap_idx, eng->d_cur, stream);
+        }
+    }
+
+    // 1. Pre-MoE trunk (CUDA-graphed per visit when enabled)
+    if (eng->use_graphs) {
+        if (!eng->pre_moe_captured[visit]) {
+            cudaGraph_t graph = NULL;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            run_layer_pre_moe(eng, il, ip, *n_blocks, n_bank, loop);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&eng->pre_moe_graphs[visit], graph, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            eng->pre_moe_captured[visit] = 1;
+        }
+        CUDA_CHECK(cudaGraphLaunch(eng->pre_moe_graphs[visit], stream));
+    } else {
+        run_layer_pre_moe(eng, il, ip, *n_blocks, n_bank, loop);
+    }
+    *n_blocks = next_n_blocks;
+
+    // 2. Wait for router ids, weights, and norm_x on pinned host memory, then execute MoE
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    run_moe_ffn_exec(eng, phys);
+
+    // 3. Post-MoE epilogue (CUDA-graphed per visit when enabled)
+    if (eng->use_graphs) {
+        if (!eng->post_moe_captured[visit]) {
+            cudaGraph_t graph = NULL;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            run_layer_post_moe(eng, il);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&eng->post_moe_graphs[visit], graph, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            eng->post_moe_captured[visit] = 1;
+        }
+        CUDA_CHECK(cudaGraphLaunch(eng->post_moe_graphs[visit], stream));
+    } else {
+        run_layer_post_moe(eng, il);
+    }
+}
+
+static void dequant_q8_0_row_f32(const block_q8_0 *row, float *dst, int n_embd) {
+    const int nblk = n_embd / QK8_0;
+    for (int b = 0; b < nblk; ++b) {
+        const float d = _cvtsh_ss(row[b].d);
+        float *out = dst + (size_t)b * QK8_0;
+        const int8_t *qs = row[b].qs;
+        for (int j = 0; j < QK8_0; ++j) {
+            out[j] = d * (float)qs[j];
+        }
+    }
+}
+
+static int32_t forward_token_internal(
+        inkling2_engine_t *eng,
+        int32_t            token,
+        int                pos,
+        int                need_head,
+        int                allow_capture,
+        float             *logits_out_row) {
+    if (!eng || !eng->model) return -1;
+    const inkling2_model_t *m = eng->model;
+    if (pos < 0 || pos >= eng->max_context_len) {
+        fprintf(stderr, "[INKLING2] ERROR: pos=%d outside [0, %d)\n", pos, eng->max_context_len);
+        return -1;
+    }
+    if (token < 0 || (uint32_t)token >= m->vocab_size) {
+        fprintf(stderr, "[INKLING2] ERROR: token=%d outside [0, %u)\n", token, m->vocab_size);
+        return -1;
+    }
+
+    eng->last_batch_n = 0; // single-token step invalidates batch conv rollback snapshots
+
+    const int dspark_on = inkling2_dspark_active();
+    if (pos == 0 && dspark_on) {
+        inkling2_dspark_reset();
+    }
+
+    cudaStream_t stream = eng->stream;
+    inkling2_gpu_set_stream(stream);
+
+    const int   n_embd = (int)m->embedding_length;
+    const float eps    = m->rms_eps;
+    const float tau    = 1.0f + m->log_scale_alpha * logf(fmaxf(1.0f, (float)(pos + 1) / (float)m->log_scale_floor));
+
+    // Update device-resident scalar parameters once per token (keeps layer graphs invariant)
+    *eng->h_pos = pos;
+    *eng->h_tau = tau;
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, eng->h_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_tau, eng->h_tau, sizeof(float), cudaMemcpyHostToDevice, stream));
+
+    // 1. Token embedding (GPU if uploaded, otherwise host-side Q8_0 dequant + H2D) + norm
+    if (m->tok_embd.dev != NULL) {
+        inkling2_embed_q8_0_f32(m->tok_embd.dev, token, eng->d_cur, n_embd);
+    } else {
+        const block_q8_0 *emb_row = (const block_q8_0 *)m->tok_embd.data + (size_t)token * (n_embd / QK8_0);
+        dequant_q8_0_row_f32(emb_row, eng->h_embd, n_embd);
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_cur, eng->h_embd, (size_t)n_embd * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+    inkling2_rmsnorm_f32(eng->d_cur, (const float *)m->tok_norm.dev, eng->d_cur, n_embd, 1, eps);
+
+    int n_blocks = 0;
+    int visit    = 0;
+    const int start  = (int)m->loop_start;
+    const int end    = (int)m->loop_end;
+    const int n_phys = (int)m->block_count;
+
+    // 2. Prelude: physical layers 0 .. loop_start - 1 (visits 0..5)
+    for (int il = 0; il < start; ++il) {
+        run_layer(eng, visit++, il, il, &n_blocks, 0, NULL);
+    }
+
+    // Save prelude state & block count
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_prelude, eng->d_cur, (size_t)n_embd * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+    const int prelude_n_blocks = n_blocks;
+
+    // 3. Looped core passes (visits 6..17, 18..29, 30..41)
+    int n_bank = 0;
+    for (uint32_t pass = 0; pass < m->loop_count; ++pass) {
+        if (pass > 0) {
+            // bank = blocks[prelude_n_blocks + 1 .. n_blocks - 1], bank_out = cur
+            const int bank_start = prelude_n_blocks + 1;
+            n_bank = n_blocks - bank_start;
+            if (n_bank < 0) n_bank = 0;
+            if (n_bank > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_bank, eng->d_blocks + (size_t)bank_start * n_embd,
+                                           (size_t)n_bank * n_embd * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_bank_out, eng->d_cur, (size_t)n_embd * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_cur, eng->d_prelude, (size_t)n_embd * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            n_blocks = prelude_n_blocks;
+        }
+
+        for (int ip = start; ip < end; ++ip) {
+            const int il = (pass == 0) ? ip : (n_phys + (int)(pass - 1) * (end - start) + (ip - start));
+            const inkling2_loop_layer_t *loop = (pass == 0) ? NULL : &m->loop_layers[ip - start];
+            run_layer(eng, visit++, il, ip, &n_blocks, n_bank, loop);
+        }
+    }
+
+    // 4. Postlude: physical layers loop_end .. n_phys - 1 (visits 42..47)
+    for (int il = end; il < n_phys; ++il) {
+        run_layer(eng, visit++, il, il, &n_blocks, 0, NULL);
+    }
+
+    // 5. Output norm + DSpark tap 3 (needed even if need_head == 0 when DSpark is active)
+    if (need_head || dspark_on) {
+        run_mix_blocks(eng, eng->d_blocks, n_blocks, eng->d_cur,
+                       (const float *)m->output_res_query.dev, eng->d_mixed, 1);
+        inkling2_rmsnorm_f32(eng->d_mixed, (const float *)m->output_norm.dev, eng->d_norm_x, n_embd, 1, eps);
+        if (dspark_on) {
+            inkling2_dspark_tap_single(3, eng->d_norm_x, stream);
+            inkling2_dspark_commit_single(pos, stream);
+        }
+    }
+
+    int32_t best_token = 0;
+    if (need_head) {
+        // Output projection + softcap + argmax
+        if (tuff_exact()) {
+            inkling2_mat_vec_q8_0_f32(m->output.dev, eng->d_norm_x, eng->d_logits, n_embd, (int)m->vocab_size_unpadded);
+        } else {
+            inkling2_quantize_q8_1(eng->d_norm_x, eng->d_xq8, n_embd);
+            inkling2_mat_vec_q8_0_q8_1(m->output.dev, eng->d_xq8, eng->d_logits, n_embd, (int)m->vocab_size_unpadded);
+        }
+        inkling2_logit_softcap_argmax_f32(eng->d_logits, eng->d_block_max, eng->d_block_idx, eng->d_best_token,
+                                          (int)m->vocab_size_unpadded, m->final_logit_softcapping);
+
+        const bool capture = allow_capture && tuff_logit_capture_is_enabled && tuff_logit_capture_is_enabled();
+
+        if (logits_out_row != NULL) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_best, eng->d_best_token, sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_logits, eng->d_logits,
+                                       (size_t)m->vocab_size_unpadded * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            memcpy(logits_out_row, eng->h_logits, (size_t)m->vocab_size_unpadded * sizeof(float));
+            best_token = *eng->h_best;
+            sampler_accept_token(&eng->sampler, best_token);
+        } else if (eng->sampler_params.temp > 0.0f) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_logits, eng->d_logits,
+                                       (size_t)m->vocab_size_unpadded * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (capture && tuff_logit_capture) {
+                tuff_logit_capture(eng->h_logits, m->vocab_size_unpadded);
+            }
+            best_token = sampler_sample(&eng->sampler, eng->h_logits, (int32_t)m->vocab_size_unpadded);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_best, eng->d_best_token, sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream));
+            if (capture) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->h_logits, eng->d_logits,
+                                           (size_t)m->vocab_size_unpadded * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (capture && tuff_logit_capture) {
+                tuff_logit_capture(eng->h_logits, m->vocab_size_unpadded);
+            }
+            best_token = *eng->h_best;
+            sampler_accept_token(&eng->sampler, best_token);
+        }
+    }
+
+    inkling2_expert_cache_step(eng->expert_cache);
+    return best_token;
+}
+
+int32_t inkling2_engine_forward_token(inkling2_engine_t *eng, int32_t token, int pos) {
+    return forward_token_internal(eng, token, pos, 1, 1, NULL);
+}
+
+// -----------------------------------------------------------------------------
+// Lockstep ncols batched forward + causal shortconv rollback
+// -----------------------------------------------------------------------------
+static void run_mix_blocks_ncols(
+        inkling2_engine_t *eng,
+        const float       *d_base_blocks,
+        int                n_blocks,
+        const float       *d_cur,
+        const float       *d_query,
+        float             *d_out,
+        int                n_queries,
+        int                ncols) {
+    const int n_embd = (int)eng->model->embedding_length;
+    const float *ptrs[INKLING2_MAX_BLOCKS_HIST + 1];
+    for (int i = 0; i < n_blocks; ++i) {
+        ptrs[i] = d_base_blocks + (size_t)i * ncols * n_embd;
+    }
+    ptrs[n_blocks] = d_cur;
+    inkling2_mix_blocks_f32_ncols(ptrs, n_blocks + 1, d_query, d_out, eng->d_b_mix_scratch,
+                                  n_embd, n_queries, eng->model->rms_eps, ncols);
+}
+
+static void run_batch_moe_ffn_exec(inkling2_engine_t *eng, int phys_layer, int ncols, int exact) {
+    const inkling2_model_t *m = eng->model;
+    const inkling2_layer_t *L = &m->layers[phys_layer];
+    const int n_embd  = (int)m->embedding_length;
+    const int ffn_dim = (int)m->expert_ffn_length;
+    const int k_used  = (int)m->expert_used_count;
+    cudaStream_t stream = eng->stream;
+
+    inkling2_expert_cache_t *ec = eng->expert_cache;
+    int b_slots[INKLING2_MAX_BATCH * 8];
+    inkling2_expert_cache_lookup_cpu(ec, phys_layer, eng->h_b_topk_ids, ncols * k_used, b_slots, stream);
+
+    const float *scale_gu_arr   = (const float *)L->ffn_gate_up_exps_scale.data;
+    const float *scale_down_arr = (const float *)L->ffn_down_exps_scale.data;
+
+    // 1. Deduplicate hit experts across all columns in the batch
+    int         hit_eids[64];
+    const void *hit_gu[64], *hit_dn[64];
+    float       hit_s_gu[64], hit_s_dn[64];
+    uint32_t    h_col_mask[64];
+    float       col_w_tmp[INKLING2_MAX_BATCH][64];
+    float       h_col_w[INKLING2_MAX_BATCH * 64];
+    int         n_unique_hits = 0;
+    memset(col_w_tmp, 0, sizeof(col_w_tmp));
+
+    for (int c = 0; c < ncols; ++c) {
+        for (int k = 0; k < k_used; ++k) {
+            const int idx  = c * k_used + k;
+            const int slot = b_slots[idx];
+            if (slot < 0) continue;
+
+            const int   eid = eng->h_b_topk_ids[idx];
+            const float w   = eng->h_b_topk_w[idx];
+
+            int u = -1;
+            for (int j = 0; j < n_unique_hits; ++j) {
+                if (hit_eids[j] == eid) {
+                    u = j;
+                    break;
+                }
+            }
+            if (u < 0) {
+                u = n_unique_hits++;
+                hit_eids[u] = eid;
+                void *d_gu = NULL, *d_dn = NULL;
+                inkling2_expert_cache_slot_ptrs(ec, phys_layer, slot, &d_gu, &d_dn);
+                hit_gu[u]     = d_gu;
+                hit_dn[u]     = d_dn;
+                hit_s_gu[u]   = scale_gu_arr   ? scale_gu_arr[eid]   : 1.0f;
+                hit_s_dn[u]   = scale_down_arr ? scale_down_arr[eid] : 1.0f;
+                h_col_mask[u] = 0u;
+            }
+            h_col_mask[u]   |= (1u << c);
+            col_w_tmp[c][u] += w;
+        }
+    }
+
+    for (int c = 0; c < ncols; ++c) {
+        for (int u = 0; u < n_unique_hits; ++u) {
+            h_col_w[c * n_unique_hits + u] = col_w_tmp[c][u];
+        }
+    }
+
+    // 2. Launch GPU hit experts asynchronously on `stream`
+    const ggml_type_t exps_type = (ggml_type_t)L->ffn_gate_up_exps.info.type;
+    inkling2_hit_experts_eval_q8_1_ncols(
+        (int)exps_type,
+        eng->d_b_norm_x,
+        exact ? NULL : eng->d_b_xq8,
+        n_unique_hits,
+        hit_gu,
+        hit_dn,
+        hit_s_gu,
+        hit_s_dn,
+        h_col_mask,
+        h_col_w,
+        eng->d_b_moe_act,
+        eng->d_b_moe_act_q8,
+        eng->d_b_moe_out,
+        n_embd,
+        ffn_dim,
+        m->situ_beta,
+        m->situ_linear_beta,
+        ncols);
+
+    // 3. Concurrently evaluate CPU miss experts per column and collect unique missed IDs for admission
+    int uniq_miss_ids[64];
+    int n_uniq_miss = 0;
+
+    for (int c = 0; c < ncols; ++c) {
+        const void *miss_gu[8], *miss_dn[8];
+        float       miss_s_gu[8], miss_s_dn[8], miss_w[8];
+        int         n_miss = 0;
+
+        for (int k = 0; k < k_used; ++k) {
+            const int idx = c * k_used + k;
+            if (b_slots[idx] >= 0) continue;
+
+            const int eid = eng->h_b_topk_ids[idx];
+            const void *h_gu = NULL, *h_dn = NULL;
+            inkling2_expert_cache_host_ptrs(ec, phys_layer, eid, &h_gu, &h_dn);
+            miss_gu[n_miss]   = h_gu;
+            miss_dn[n_miss]   = h_dn;
+            miss_s_gu[n_miss] = scale_gu_arr   ? scale_gu_arr[eid]   : 1.0f;
+            miss_s_dn[n_miss] = scale_down_arr ? scale_down_arr[eid] : 1.0f;
+            miss_w[n_miss]    = eng->h_b_topk_w[idx];
+            n_miss++;
+
+            int seen = 0;
+            for (int j = 0; j < n_uniq_miss; ++j) {
+                if (uniq_miss_ids[j] == eid) { seen = 1; break; }
+            }
+            if (!seen && n_uniq_miss < 64) {
+                uniq_miss_ids[n_uniq_miss++] = eid;
+            }
+        }
+
+        if (n_miss > 0) {
+            float *h_out_c = eng->h_b_cpu_out + (size_t)c * n_embd;
+            float *d_out_c = eng->d_b_cpu_out + (size_t)c * n_embd;
+            float *d_moe_c = eng->d_b_moe_out + (size_t)c * n_embd;
+            inkling2_cpu_expert_eval(
+                eng->cpu_expert,
+                exps_type,
+                n_embd,
+                ffn_dim,
+                m->situ_beta,
+                m->situ_linear_beta,
+                eng->h_b_norm_x + (size_t)c * n_embd,
+                n_miss,
+                miss_gu,
+                miss_dn,
+                miss_s_gu,
+                miss_s_dn,
+                miss_w,
+                h_out_c);
+            CUDA_CHECK(cudaMemcpyAsync(d_out_c, h_out_c, (size_t)n_embd * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+            inkling2_add_vec_f32(d_moe_c, d_out_c, d_moe_c, n_embd);
+        }
+    }
+
+    // 4. Admit unique missed experts asynchronously on copy_stream
+    if (n_uniq_miss > 0) {
+        inkling2_expert_cache_admit(ec, phys_layer, uniq_miss_ids, n_uniq_miss, eng->cpu_admit);
+    }
+}
+
+static void run_batch_layer(
+        inkling2_engine_t           *eng,
+        int                          visit,
+        int                          il,
+        int                          ip,
+        int                         *n_blocks,
+        int                          n_bank,
+        const inkling2_loop_layer_t *loop,
+        int                          pos0,
+        int                          ncols) {
+    const inkling2_model_t *m = eng->model;
+    const int phys = inkling2_layer_phys(m, il);
+    const inkling2_layer_t *L = &m->layers[phys];
+
+    const bool  is_swa   = L->is_swa;
+    const int   n_embd   = (int)m->embedding_length;
+    const int   n_head   = (int)m->head_count;
+    const int   n_kv     = (int)m->head_count_kv;
+    const int   head_dim = (int)m->head_dim;
+    const int   q_dim    = n_head * head_dim;
+    const int   kv_dim   = n_kv * head_dim;
+    const int   n_rel    = (int)m->relative_length;
+    const int   n_conv   = (int)m->shortconv_l_cache;
+    const int   n_extent = is_swa ? (int)m->sliding_window : (int)m->relative_extent;
+    const int   n_past   = n_conv - 1;
+    const int   k_used   = (int)m->expert_used_count;
+    const float eps      = m->rms_eps;
+    const int   exact    = tuff_exact();
+    cudaStream_t stream  = eng->stream;
+
+    const int is_boundary = (ip % (int)m->attn_res_block_size == 0);
+    if (is_boundary && *n_blocks >= INKLING2_MAX_BLOCKS_HIST) {
+        fprintf(stderr, "[INKLING2] ERROR: block history overflow (%d)\n", *n_blocks);
+        abort();
+    }
+
+    // DSpark taps 0..2 capture d_b_cur BEFORE visits 5, 23, 41
+    if (inkling2_dspark_active()) {
+        const int tap_idx = dspark_tap_for_visit(visit);
+        if (tap_idx >= 0) {
+            for (int c = 0; c < ncols; ++c) {
+                inkling2_dspark_stage_tap(c, tap_idx, eng->d_b_cur + (size_t)c * n_embd, stream);
+            }
+        }
+    }
+
+    const size_t slot_floats = (size_t)m->sconv_channels * n_past;
+    const size_t conv_floats = (size_t)m->n_slots * slot_floats;
+    float *conv_slot  = eng->d_conv_state + (size_t)il * slot_floats;
+    float *snap_slot0 = eng->d_conv_snap  + (size_t)il * slot_floats;
+    float *k_conv_st  = conv_slot;
+    float *v_conv_st  = conv_slot  + (size_t)kv_dim * n_past;
+    float *a_conv_st  = conv_slot  + (size_t)(2 * kv_dim) * n_past;
+    float *f_conv_st  = conv_slot  + (size_t)(2 * kv_dim + n_embd) * n_past;
+    float *k_snap_st  = snap_slot0;
+    float *v_snap_st  = snap_slot0 + (size_t)kv_dim * n_past;
+    float *a_snap_st  = snap_slot0 + (size_t)(2 * kv_dim) * n_past;
+    float *f_snap_st  = snap_slot0 + (size_t)(2 * kv_dim + n_embd) * n_past;
+
+    const float *d_messages = NULL;
+    if (loop) {
+        run_mix_blocks_ncols(eng, eng->d_b_bank, n_bank, eng->d_b_bank_out,
+                             (const float *)loop->msg_query.dev, eng->d_b_messages,
+                             INKLING2_LOOP_CTRL_COUNT, ncols);
+        d_messages = eng->d_b_messages;
+    }
+
+    // Save layer input residual stream
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_b_inpSA, eng->d_b_cur, (size_t)ncols * n_embd * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+
+    // Attention inputs
+    const float *raw_in[3] = { eng->d_b_inpSA, eng->d_b_inpSA, eng->d_b_inpSA };
+    if (L->attn_res_query.dev != NULL) {
+        const int n_q = is_swa ? 1 : 3;
+        run_mix_blocks_ncols(eng, eng->d_b_blocks, *n_blocks, eng->d_b_inpSA,
+                             (const float *)L->attn_res_query.dev, eng->d_b_mixed, n_q, ncols);
+        if (is_swa) {
+            raw_in[0] = raw_in[1] = raw_in[2] = eng->d_b_mixed;
+        } else {
+            raw_in[0] = eng->d_b_mixed + (size_t)0 * ncols * n_embd;
+            raw_in[1] = eng->d_b_mixed + (size_t)1 * ncols * n_embd;
+            raw_in[2] = eng->d_b_mixed + (size_t)2 * ncols * n_embd;
+        }
+    }
+
+    const float *norm_in[3];
+    if (d_messages && loop) {
+        for (int j = 0; j < 3; ++j) {
+            inkling2_loop_control_f32_ncols(
+                raw_in[j],
+                d_messages + (size_t)j * ncols * n_embd,
+                (const float *)loop->ctrl_down[j].dev,
+                (const float *)loop->ctrl_gain[j].dev,
+                (const float *)loop->ctrl_forget[j].dev,
+                eng->d_b_inp[j],
+                eng->d_b_ctrl_scratch,
+                n_embd,
+                (int)m->loop_gate_rank,
+                eps,
+                ncols);
+        }
+        if (is_swa) {
+            for (int j = 0; j < 3; ++j) {
+                inkling2_rmsnorm_f32(eng->d_b_inp[j], (const float *)L->attn_norm.dev,
+                                     eng->d_b_inp[j], n_embd, ncols, eps);
+                norm_in[j] = eng->d_b_inp[j];
+            }
+        } else {
+            inkling2_rmsnorm_f32(eng->d_b_inp[0], (const float *)L->attn_q_inp_norm.dev, eng->d_b_inp[0], n_embd, ncols, eps);
+            inkling2_rmsnorm_f32(eng->d_b_inp[1], (const float *)L->attn_k_inp_norm.dev, eng->d_b_inp[1], n_embd, ncols, eps);
+            inkling2_rmsnorm_f32(eng->d_b_inp[2], (const float *)L->attn_v_inp_norm.dev, eng->d_b_inp[2], n_embd, ncols, eps);
+            norm_in[0] = eng->d_b_inp[0];
+            norm_in[1] = eng->d_b_inp[1];
+            norm_in[2] = eng->d_b_inp[2];
+        }
+    } else {
+        if (is_swa) {
+            inkling2_rmsnorm_f32(raw_in[0], (const float *)L->attn_norm.dev, eng->d_b_inp[0], n_embd, ncols, eps);
+            norm_in[0] = norm_in[1] = norm_in[2] = eng->d_b_inp[0];
+        } else {
+            inkling2_rmsnorm_f32(raw_in[0], (const float *)L->attn_q_inp_norm.dev, eng->d_b_inp[0], n_embd, ncols, eps);
+            inkling2_rmsnorm_f32(raw_in[1], (const float *)L->attn_k_inp_norm.dev, eng->d_b_inp[1], n_embd, ncols, eps);
+            inkling2_rmsnorm_f32(raw_in[2], (const float *)L->attn_v_inp_norm.dev, eng->d_b_inp[2], n_embd, ncols, eps);
+            norm_in[0] = eng->d_b_inp[0];
+            norm_in[1] = eng->d_b_inp[1];
+            norm_in[2] = eng->d_b_inp[2];
+        }
+    }
+
+    // Self-attention projections + shortconvs
+    const float *k_dyn = NULL;
+    const float *v_dyn = NULL;
+
+    if (exact) {
+        inkling2_mat_vec_q8_0_f32_ncols(L->wq.dev,        norm_in[0], eng->d_b_q,    n_embd, q_dim, ncols);
+        inkling2_mat_vec_q8_0_f32_ncols(L->attn_rel.dev,  norm_in[0], eng->d_b_r,    n_embd, n_rel * n_head, ncols);
+        inkling2_mat_vec_q8_0_f32_ncols(L->wqkv_gate.dev, norm_in[0], eng->d_b_gate, n_embd, q_dim, ncols);
+
+        inkling2_mat_vec_q8_0_f32_ncols(L->wk.dev, norm_in[1], eng->d_b_k, n_embd, kv_dim, ncols);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32_ncols(L->attn_k_conv_proj.dev, norm_in[1], eng->d_b_k_dyn,
+                                            n_embd, n_conv * n_kv, ncols);
+            k_dyn = eng->d_b_k_dyn;
+        }
+        inkling2_shortconv_step_f32_ncols(eng->d_b_k, (const float *)L->attn_k_conv.dev, k_dyn,
+                                          k_conv_st, k_snap_st, conv_floats,
+                                          eng->d_b_k, kv_dim, n_conv, n_kv, ncols);
+
+        inkling2_mat_vec_q8_0_f32_ncols(L->wv.dev, norm_in[2], eng->d_b_v, n_embd, kv_dim, ncols);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32_ncols(L->attn_v_conv_proj.dev, norm_in[2], eng->d_b_v_dyn,
+                                            n_embd, n_conv * n_kv, ncols);
+            v_dyn = eng->d_b_v_dyn;
+        }
+        inkling2_shortconv_step_f32_ncols(eng->d_b_v, (const float *)L->attn_v_conv.dev, v_dyn,
+                                          v_conv_st, v_snap_st, conv_floats,
+                                          eng->d_b_v, kv_dim, n_conv, n_kv, ncols);
+    } else {
+        inkling2_quantize_q8_1_ncols(norm_in[0], eng->d_b_xq8, n_embd, ncols);
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->wq.dev,        eng->d_b_xq8, eng->d_b_q,    n_embd, q_dim, ncols);
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->attn_rel.dev,  eng->d_b_xq8, eng->d_b_r,    n_embd, n_rel * n_head, ncols);
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->wqkv_gate.dev, eng->d_b_xq8, eng->d_b_gate, n_embd, q_dim, ncols);
+
+        if (norm_in[1] != norm_in[0]) {
+            inkling2_quantize_q8_1_ncols(norm_in[1], eng->d_b_xq8, n_embd, ncols);
+        }
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->wk.dev, eng->d_b_xq8, eng->d_b_k, n_embd, kv_dim, ncols);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32_ncols(L->attn_k_conv_proj.dev, norm_in[1], eng->d_b_k_dyn,
+                                            n_embd, n_conv * n_kv, ncols);
+            k_dyn = eng->d_b_k_dyn;
+        }
+        inkling2_shortconv_step_f32_ncols(eng->d_b_k, (const float *)L->attn_k_conv.dev, k_dyn,
+                                          k_conv_st, k_snap_st, conv_floats,
+                                          eng->d_b_k, kv_dim, n_conv, n_kv, ncols);
+
+        if (norm_in[2] != norm_in[1]) {
+            inkling2_quantize_q8_1_ncols(norm_in[2], eng->d_b_xq8, n_embd, ncols);
+        }
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->wv.dev, eng->d_b_xq8, eng->d_b_v, n_embd, kv_dim, ncols);
+        if (!is_swa) {
+            inkling2_mat_vec_bf16_f32_ncols(L->attn_v_conv_proj.dev, norm_in[2], eng->d_b_v_dyn,
+                                            n_embd, n_conv * n_kv, ncols);
+            v_dyn = eng->d_b_v_dyn;
+        }
+        inkling2_shortconv_step_f32_ncols(eng->d_b_v, (const float *)L->attn_v_conv.dev, v_dyn,
+                                          v_conv_st, v_snap_st, conv_floats,
+                                          eng->d_b_v, kv_dim, n_conv, n_kv, ncols);
+    }
+
+    // Clip, norm V, and apply per-column tau on global layers
+    inkling2_l2_clip_heads_f32_ncols(eng->d_b_q, (const float *)L->attn_q_clip.dev, eng->d_b_q,
+                                     head_dim, n_head, m->qk_clip, eng->d_b_tau, is_swa ? 0 : 1, ncols);
+    inkling2_l2_clip_heads_f32_ncols(eng->d_b_k, NULL, eng->d_b_k,
+                                     head_dim, n_kv, m->qk_clip, eng->d_b_tau, 0, ncols);
+    inkling2_rmsnorm_f32(eng->d_b_v, NULL, eng->d_b_v, head_dim, n_kv * ncols, eps);
+    inkling2_l2_clip_heads_f32_ncols(eng->d_b_r, (const float *)L->attn_rel_clip.dev, eng->d_b_r,
+                                     n_rel, n_head, m->relative_clip, eng->d_b_tau, is_swa ? 0 : 1, ncols);
+
+    // Sinks
+    inkling2_mat_vec_bf16_f32_ncols(L->attn_sink_proj.dev, norm_in[0], eng->d_b_sinks, n_embd, n_head, ncols);
+
+    // Causal attention + KV store + output sigmoid gate across columns pos0..pos0+ncols-1
+    inkling2_attn_f32_ncols(
+        eng->d_b_q, eng->d_b_k, eng->d_b_v, eng->d_b_r,
+        (const float *)L->attn_rel_bias.dev, eng->d_b_sinks, eng->d_b_gate,
+        eng->d_k_slots[il], eng->d_v_slots[il], eng->d_b_attn_out,
+        n_head, n_kv, head_dim, n_rel, n_extent, eng->kv_cap[il], is_swa ? 1 : 0, pos0, ncols);
+
+    // Output projection + post-attention shortconv
+    if (exact) {
+        inkling2_mat_vec_q8_0_f32_ncols(L->wo.dev, eng->d_b_attn_out, eng->d_b_tmp, q_dim, n_embd, ncols);
+    } else {
+        inkling2_quantize_q8_1_ncols(eng->d_b_attn_out, eng->d_b_xq8, q_dim, ncols);
+        inkling2_mat_vec_q8_0_q8_1_ncols(L->wo.dev, eng->d_b_xq8, eng->d_b_tmp, q_dim, n_embd, ncols);
+    }
+    inkling2_shortconv_step_f32_ncols(eng->d_b_tmp, (const float *)L->attn_post_conv.dev, NULL,
+                                      a_conv_st, a_snap_st, conv_floats,
+                                      eng->d_b_tmp, n_embd, n_conv, 1, ncols);
+
+    // Block boundary: push inpSA into blocks at ip % block_size == 0
+    if (is_boundary) {
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_b_blocks + (size_t)(*n_blocks) * ncols * n_embd,
+                                   eng->d_b_inpSA,
+                                   (size_t)ncols * n_embd * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+        (*n_blocks)++;
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_b_ffn_inp, eng->d_b_tmp,
+                                   (size_t)ncols * n_embd * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    } else {
+        inkling2_add_vec_f32(eng->d_b_inpSA, eng->d_b_tmp, eng->d_b_ffn_inp, ncols * n_embd);
+    }
+
+    // MoE FFN pre-norm & router
+    run_mix_blocks_ncols(eng, eng->d_b_blocks, *n_blocks, eng->d_b_ffn_inp,
+                         (const float *)L->ffn_res_query.dev, eng->d_b_mixed, 1, ncols);
+    const float *ffn_pre_norm = eng->d_b_mixed;
+    if (d_messages && loop) {
+        inkling2_loop_control_f32_ncols(
+            eng->d_b_mixed,
+            d_messages + (size_t)INKLING2_LOOP_CTRL_FFN * ncols * n_embd,
+            (const float *)loop->ctrl_down[INKLING2_LOOP_CTRL_FFN].dev,
+            (const float *)loop->ctrl_gain[INKLING2_LOOP_CTRL_FFN].dev,
+            (const float *)loop->ctrl_forget[INKLING2_LOOP_CTRL_FFN].dev,
+            eng->d_b_inp[0],
+            eng->d_b_ctrl_scratch,
+            n_embd,
+            (int)m->loop_gate_rank,
+            eps,
+            ncols);
+        ffn_pre_norm = eng->d_b_inp[0];
+    }
+    inkling2_rmsnorm_f32(ffn_pre_norm, (const float *)L->ffn_norm.dev, eng->d_b_norm_x, n_embd, ncols, eps);
+
+    inkling2_router_top8_f32_ncols(
+        eng->d_b_norm_x,
+        (const float *)L->ffn_gate_inp.dev,
+        (const float *)L->ffn_exp_probs_b.dev,
+        eng->d_b_topk_ids,
+        eng->d_b_topk_w,
+        n_embd,
+        (int)m->expert_count,
+        k_used,
+        m->expert_weights_scale,
+        ncols);
+
+    if (!exact) {
+        inkling2_quantize_q8_1_ncols(eng->d_b_norm_x, eng->d_b_xq8, n_embd, ncols);
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_b_topk_ids, eng->d_b_topk_ids,
+                               (size_t)ncols * k_used * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_b_topk_w, eng->d_b_topk_w,
+                               (size_t)ncols * k_used * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_b_norm_x, eng->d_b_norm_x,
+                               (size_t)ncols * n_embd * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    run_batch_moe_ffn_exec(eng, phys, ncols, exact);
+
+    // Post-MoE shortconv + residual
+    inkling2_shortconv_step_f32_ncols(eng->d_b_moe_out, (const float *)L->ffn_post_conv.dev, NULL,
+                                      f_conv_st, f_snap_st, conv_floats,
+                                      eng->d_b_moe_out, n_embd, n_conv, 1, ncols);
+    inkling2_add_vec_f32(eng->d_b_ffn_inp, eng->d_b_moe_out, eng->d_b_cur, ncols * n_embd);
+}
+
+static int run_batch_chunk(
+        inkling2_engine_t *eng,
+        const int32_t     *tokens,
+        int                ncols,
+        int                pos0,
+        int                need_head,
+        int                is_spec_verify,
+        int32_t           *argmax_out,
+        float             *logits_out) {
+    const inkling2_model_t *m = eng->model;
+    const int   n_embd = (int)m->embedding_length;
+    const float eps    = m->rms_eps;
+    const size_t vocab_u = (size_t)m->vocab_size_unpadded;
+    cudaStream_t stream = eng->stream;
+    inkling2_gpu_set_stream(stream);
+
+    for (int c = 0; c < ncols; ++c) {
+        const int pos = pos0 + c;
+        eng->h_b_tau[c] = 1.0f + m->log_scale_alpha * logf(fmaxf(1.0f, (float)(pos + 1) / (float)m->log_scale_floor));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_b_tau, eng->h_b_tau, (size_t)ncols * sizeof(float),
+                               cudaMemcpyHostToDevice, stream));
+
+    // 1. Token embeddings + tok_norm
+    if (m->tok_embd.dev != NULL) {
+        for (int c = 0; c < ncols; ++c) {
+            inkling2_embed_q8_0_f32(m->tok_embd.dev, tokens[c], eng->d_b_cur + (size_t)c * n_embd, n_embd);
+        }
+    } else {
+        for (int c = 0; c < ncols; ++c) {
+            const block_q8_0 *emb_row = (const block_q8_0 *)m->tok_embd.data + (size_t)tokens[c] * (n_embd / QK8_0);
+            dequant_q8_0_row_f32(emb_row, eng->h_b_embd + (size_t)c * n_embd, n_embd);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_b_cur, eng->h_b_embd, (size_t)ncols * n_embd * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+    inkling2_rmsnorm_f32(eng->d_b_cur, (const float *)m->tok_norm.dev, eng->d_b_cur, n_embd, ncols, eps);
+
+    int n_blocks = 0;
+    int visit    = 0;
+    const int start  = (int)m->loop_start;
+    const int end    = (int)m->loop_end;
+    const int n_phys = (int)m->block_count;
+
+    // 2. Prelude (visits 0..5)
+    for (int il = 0; il < start; ++il) {
+        run_batch_layer(eng, visit++, il, il, &n_blocks, 0, NULL, pos0, ncols);
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_b_prelude, eng->d_b_cur, (size_t)ncols * n_embd * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+    const int prelude_n_blocks = n_blocks;
+
+    // 3. Looped core passes (visits 6..17, 18..29, 30..41)
+    int n_bank = 0;
+    for (uint32_t pass = 0; pass < m->loop_count; ++pass) {
+        if (pass > 0) {
+            const int bank_start = prelude_n_blocks + 1;
+            n_bank = n_blocks - bank_start;
+            if (n_bank < 0) n_bank = 0;
+            if (n_bank > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_b_bank,
+                                           eng->d_b_blocks + (size_t)bank_start * ncols * n_embd,
+                                           (size_t)n_bank * ncols * n_embd * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_b_bank_out, eng->d_b_cur, (size_t)ncols * n_embd * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_b_cur, eng->d_b_prelude, (size_t)ncols * n_embd * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            n_blocks = prelude_n_blocks;
+        }
+
+        for (int ip = start; ip < end; ++ip) {
+            const int il = (pass == 0) ? ip : (n_phys + (int)(pass - 1) * (end - start) + (ip - start));
+            const inkling2_loop_layer_t *loop = (pass == 0) ? NULL : &m->loop_layers[ip - start];
+            run_batch_layer(eng, visit++, il, ip, &n_blocks, n_bank, loop, pos0, ncols);
+        }
+    }
+
+    // 4. Postlude (visits 42..47)
+    for (int il = end; il < n_phys; ++il) {
+        run_batch_layer(eng, visit++, il, il, &n_blocks, 0, NULL, pos0, ncols);
+    }
+
+    // 5. Output norm + DSpark tap 3
+    const int dspark_on = inkling2_dspark_active();
+    if (need_head || dspark_on) {
+        run_mix_blocks_ncols(eng, eng->d_b_blocks, n_blocks, eng->d_b_cur,
+                             (const float *)m->output_res_query.dev, eng->d_b_mixed, 1, ncols);
+        inkling2_rmsnorm_f32(eng->d_b_mixed, (const float *)m->output_norm.dev, eng->d_b_norm_x, n_embd, ncols, eps);
+        if (dspark_on) {
+            for (int c = 0; c < ncols; ++c) {
+                inkling2_dspark_stage_tap(c, 3, eng->d_b_norm_x + (size_t)c * n_embd, stream);
+            }
+            if (!is_spec_verify) {
+                inkling2_dspark_commit_stage(ncols, pos0, stream);
+            }
+        }
+    }
+
+    // 6. LM head + softcap + argmax
+    if (need_head) {
+        if (tuff_exact()) {
+            inkling2_mat_vec_q8_0_f32_ncols(m->output.dev, eng->d_b_norm_x, eng->d_b_logits,
+                                            n_embd, (int)vocab_u, ncols);
+        } else {
+            inkling2_quantize_q8_1_ncols(eng->d_b_norm_x, eng->d_b_xq8, n_embd, ncols);
+            inkling2_mat_vec_q8_0_q8_1_ncols(m->output.dev, eng->d_b_xq8, eng->d_b_logits,
+                                             n_embd, (int)vocab_u, ncols);
+        }
+        inkling2_logit_softcap_argmax_f32_ncols(eng->d_b_logits, eng->d_b_block_max, eng->d_b_block_idx,
+                                                eng->d_b_best, (int)vocab_u, m->final_logit_softcapping, ncols);
+
+        if (argmax_out) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_b_best, eng->d_b_best, (size_t)ncols * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        if (logits_out) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->h_b_logits, eng->d_b_logits,
+                                       (size_t)ncols * vocab_u * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (logits_out) {
+            memcpy(logits_out, eng->h_b_logits, (size_t)ncols * vocab_u * sizeof(float));
+        }
+        if (argmax_out) {
+            for (int c = 0; c < ncols; ++c) {
+                argmax_out[c] = eng->h_b_best[c];
+            }
+        }
+    }
+
+    for (int c = 0; c < ncols; ++c) {
+        inkling2_expert_cache_step(eng->expert_cache);
+    }
+    return 0;
+}
+
+int inkling2_engine_forward_batch(
+        inkling2_engine_t *eng,
+        const int32_t     *tokens,
+        int                n,
+        int                pos0,
+        int32_t           *argmax_out,
+        float             *logits_out) {
+    if (!eng || !eng->model || !tokens || n < 1) return -1;
+    const inkling2_model_t *m = eng->model;
+    if (pos0 < 0 || pos0 + n > eng->max_context_len) {
+        fprintf(stderr, "[INKLING2] ERROR: batch positions [%d, %d) outside [0, %d)\n",
+                pos0, pos0 + n, eng->max_context_len);
+        return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || (uint32_t)tokens[i] >= m->vocab_size) {
+            fprintf(stderr, "[INKLING2] ERROR: token=%d outside [0, %u)\n", tokens[i], m->vocab_size);
+            return -1;
+        }
+    }
+
+    if (pos0 == 0 && inkling2_dspark_active()) {
+        inkling2_dspark_reset();
+    }
+
+    const int need_all_heads = (logits_out != NULL || argmax_out != NULL) ? 1 : 0;
+    if (n == 1) {
+        int32_t tok = forward_token_internal(eng, tokens[0], pos0, need_all_heads, 0, logits_out);
+        if (tok < 0) return -1;
+        if (argmax_out) argmax_out[0] = tok;
+        eng->last_batch_n = 1;
+        return 0;
+    }
+
+    const size_t vocab_u = (size_t)m->vocab_size_unpadded;
+    const int is_spec_verify = (argmax_out != NULL && n <= INKLING2_MAX_BATCH) ? 1 : 0;
+
+    for (int off = 0; off < n; ) {
+        int chunk = n - off;
+        if (chunk > INKLING2_MAX_BATCH) chunk = INKLING2_MAX_BATCH;
+
+        if (chunk == 1) {
+            float *row = logits_out ? (logits_out + (size_t)off * vocab_u) : NULL;
+            int32_t tok = forward_token_internal(eng, tokens[off], pos0 + off, need_all_heads, 0, row);
+            if (tok < 0) {
+                eng->last_batch_n = 0;
+                return -1;
+            }
+            if (argmax_out) argmax_out[off] = tok;
+        } else {
+            int rc = run_batch_chunk(
+                eng,
+                tokens + off,
+                chunk,
+                pos0 + off,
+                need_all_heads,
+                is_spec_verify,
+                argmax_out ? (argmax_out + off) : NULL,
+                logits_out ? (logits_out + (size_t)off * vocab_u) : NULL);
+            if (rc != 0) {
+                eng->last_batch_n = 0;
+                return -1;
+            }
+        }
+        off += chunk;
+    }
+
+    eng->last_batch_n = (n <= INKLING2_MAX_BATCH) ? n : 0;
+    return 0;
+}
+
+int inkling2_engine_rollback(inkling2_engine_t *eng, int n_keep) {
+    if (!eng || !eng->model || n_keep < 1 || n_keep > eng->last_batch_n) return -1;
+    if (n_keep < eng->last_batch_n) {
+        const inkling2_model_t *m = eng->model;
+        const size_t n_past = (size_t)(m->shortconv_l_cache - 1);
+        const size_t conv_floats = (size_t)m->n_slots * m->sconv_channels * n_past;
+        cudaStream_t stream = eng->stream;
+        CUDA_CHECK(cudaMemcpyAsync(
+            eng->d_conv_state,
+            eng->d_conv_snap + (size_t)(n_keep - 1) * conv_floats,
+            conv_floats * sizeof(float),
+            cudaMemcpyDeviceToDevice,
+            stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    eng->last_batch_n = n_keep;
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// VTable adapter functions
+// -----------------------------------------------------------------------------
+static void* vt_inkling2_model_load(const char *path) {
+    return inkling2_model_load(path);
+}
+
+static void vt_inkling2_model_free(void *model) {
+    inkling2_model_free((inkling2_model_t *)model);
+}
+
+static void vt_inkling2_model_print_inspection(const void *model) {
+    inkling2_model_print_inspection((const inkling2_model_t *)model);
+}
+
+static gguf_context_t* vt_inkling2_model_get_gguf(void *model) {
+    return ((inkling2_model_t *)model)->gguf;
+}
+
+static int32_t vt_inkling2_model_get_bos(void *model) {
+    return ((const inkling2_model_t *)model)->bos_token_id;
+}
+
+static int32_t vt_inkling2_model_get_eos(void *model) {
+    return ((const inkling2_model_t *)model)->eos_token_id;
+}
+
+static uint32_t vt_inkling2_model_get_vocab_size(void *model) {
+    return ((const inkling2_model_t *)model)->vocab_size_unpadded;
+}
+
+static int vt_inkling2_gpu_prepare(void *model, int *max_context_len, int fill_ram) {
+    return inkling2_gpu_prepare((inkling2_model_t *)model, max_context_len, fill_ram);
+}
+
+static void vt_inkling2_gpu_shutdown(void *model) {
+    inkling2_gpu_shutdown((inkling2_model_t *)model);
+}
+
+static void* vt_inkling2_engine_init(void *model, int max_context_len) {
+    return inkling2_engine_init((inkling2_model_t *)model, max_context_len);
+}
+
+static void vt_inkling2_engine_free(void *engine) {
+    inkling2_engine_free((inkling2_engine_t *)engine);
+}
+
+static void vt_inkling2_engine_set_sampler(void *engine, const sampler_params_t *params) {
+    inkling2_engine_set_sampler((inkling2_engine_t *)engine, params);
+}
+
+static int32_t vt_inkling2_engine_forward_token(void *engine, int32_t token, int pos) {
+    return inkling2_engine_forward_token((inkling2_engine_t *)engine, token, pos);
+}
+
+static int vt_inkling2_engine_forward_batch(
+        void          *engine,
+        const int32_t *tokens,
+        int            n,
+        int            pos0,
+        int32_t       *argmax_out,
+        float         *logits_out) {
+    return inkling2_engine_forward_batch((inkling2_engine_t *)engine, tokens, n, pos0, argmax_out, logits_out);
+}
+
+static int vt_inkling2_engine_rollback(void *engine, int n_keep) {
+    return inkling2_engine_rollback((inkling2_engine_t *)engine, n_keep);
+}
+
+const engine_vtable_t inkling2_engine_vtable = {
+    .arch                   = TUFF_ARCH_INKLING2_LOOP,
+    .name                   = "inkling2",
+    .model_load             = vt_inkling2_model_load,
+    .model_free             = vt_inkling2_model_free,
+    .model_print_inspection = vt_inkling2_model_print_inspection,
+    .model_get_gguf         = vt_inkling2_model_get_gguf,
+    .model_get_bos          = vt_inkling2_model_get_bos,
+    .model_get_eos          = vt_inkling2_model_get_eos,
+    .model_get_vocab_size   = vt_inkling2_model_get_vocab_size,
+    .gpu_prepare            = vt_inkling2_gpu_prepare,
+    .gpu_shutdown           = vt_inkling2_gpu_shutdown,
+    .engine_init            = vt_inkling2_engine_init,
+    .engine_free            = vt_inkling2_engine_free,
+    .engine_set_sampler     = vt_inkling2_engine_set_sampler,
+    .engine_forward_token   = vt_inkling2_engine_forward_token,
+    .engine_forward_batch   = vt_inkling2_engine_forward_batch,
+    .engine_rollback        = vt_inkling2_engine_rollback,
+};

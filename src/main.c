@@ -21,6 +21,7 @@
 #include <limits.h>
 #include "lfm25_model.h"
 #include "dflash.h"
+#include "inkling2_dspark.h"
 #include "qwen35.h"
 
 #define TF_MAX_BATCH 8   // == LFM25_MAX_BATCH
@@ -502,10 +503,37 @@ static void spec_init(spec_t *s, const engine_vtable_t *vt, int ctx, int nmax, i
     s->qwen_switches = 0;
 }
 
+static int spec_drafter_active(void) {
+    return dflash_active() || inkling2_dspark_active();
+}
+
+static int spec_drafter_draft(int32_t t, int pos, int k_req, int32_t *out) {
+    if (inkling2_dspark_active()) return inkling2_dspark_draft(t, pos, k_req, out);
+    return dflash_draft(t, pos, k_req, out);
+}
+
+static void spec_drafter_commit_stage(int n_keep, int pos0) {
+    if (inkling2_dspark_active()) inkling2_dspark_commit_stage(n_keep, pos0, 0);
+    else if (dflash_active()) dflash_commit_stage(n_keep, pos0);
+}
+
 // Qwen: speculation is lossless only through the engine's exact two-token verify. Without it
 // (TUFF_GRAPHS=0, TUFF_EXACT=1, TUFF_GPU_ROUTER=1, TUFF_QWEN_BITID=1, ...) the batch path's
 // numerics differ from plain decode, so speculation is switched off rather than run lossy.
 static void spec_set_engine_cap(spec_t *s, tuff_arch_t arch, void *eng) {
+    if (arch == TUFF_ARCH_INKLING2_LOOP) {
+        if (inkling2_dspark_active()) {
+            int k = 1;
+            const char *ek = getenv("INKLING2_SPEC_K");
+            if (ek && ek[0]) k = atoi(ek);
+            if (k < 1) k = 1;
+            if (k > SPEC_KMAX) k = SPEC_KMAX;
+            s->k_cap = k;
+            s->k_fixed = k;
+            if (ek && ek[0] && s->kmax < k) s->kmax = k;
+        }
+        return;
+    }
     if (arch != TUFF_ARCH_QWEN35MOE) return;
     s->qwen_arch = 1;
     static int warned = 0;
@@ -851,10 +879,10 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
             // still runs (losslessly) but is dropped from the estimate instead of corrupting it.
             if (qwen_sample && (dl <= 0 || (qwen_full && dl != kcap))) qwen_sample = 0;
         }
-    } else if (kcap > 0 && (dflash_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
-        if (dflash_active()) {   // DFlash2 block drafter (Qwen): always has a draft
+    } else if (kcap > 0 && (spec_drafter_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
+        if (spec_drafter_active()) {   // DFlash2 / DSpark block drafter: always has a draft
             const int k_req = (s->k_fixed && s->k_fixed < kcap) ? s->k_fixed : kcap;
-            dl = dflash_draft(t, pos, k_req, d);
+            dl = spec_drafter_draft(t, pos, k_req, d);
             k = dl;
             ml = 6;
         } else {
@@ -910,7 +938,7 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     int m = 0;
     while (m < k && d[m] == am[m]) m++;
     for (int i = 0; i <= m; ++i) { out[i] = am[i]; spec_push(s, am[i]); }
-    if (dflash_active()) dflash_commit_stage(m + 1, pos);
+    if (spec_drafter_active()) spec_drafter_commit_stage(m + 1, pos);
     if (m < k && vt->engine_rollback(s->eng, m + 1) != 0) {
         fprintf(stderr, "[Tuff] FATAL: speculative engine_rollback(%d) failed at position %d\n", m + 1, pos);
         job_exit(1);
@@ -1074,7 +1102,9 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
         } else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) {
             cfg->n_runs = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dflash") == 0 && i + 1 < argc) {
-            setenv("TUFF_DFLASH", argv[++i], 1);   // read by gpu_prepare (before the expert pool is sized)
+            const char *dfp = argv[++i];
+            setenv("TUFF_DFLASH", dfp, 1);   // read by gpu_prepare (before the expert pool is sized)
+            setenv("TUFF_DSPARK", dfp, 1);
         } else if (strcmp(argv[i], "--spec-draft-model") == 0 && i + 1 < argc) {
             cfg->spec_explicit = true;
             cfg->spec_draft_model = argv[++i];
@@ -1320,6 +1350,26 @@ static int job_prepare(job_cfg_t *cfg) {
         cfg->g_spec_mtp = 1;
         cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
         cfg_apply_globals(cfg);
+    }
+
+    // Inkling2: lossless DSpark speculation is the default for greedy generation when the DSpark
+    // drafter GGUF is present. --no-spec / any --spec-* flag overrides; TUFF_NO_SPEC=1 or --dflash none too.
+    if (cfg->arch == TUFF_ARCH_INKLING2_LOOP && !cfg->spec_explicit && !getenv("TUFF_NO_SPEC") &&
+        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode) {
+        if (!tuff_exact() && !getenv("TUFF_DSPARK") && !getenv("TUFF_DFLASH")) {
+            const char *def_ds = "/run/media/nii/pohjola/models/unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf";
+            if (access(def_ds, R_OK) == 0) setenv("TUFF_DSPARK", def_ds, 0);
+        }
+        const char *ds_env = getenv("TUFF_DSPARK");
+        const char *df_env = getenv("TUFF_DFLASH");
+        if ((ds_env && ds_env[0] && strcmp(ds_env, "none") != 0) ||
+            (df_env && df_env[0] && strcmp(df_env, "none") != 0)) {
+            cfg->spec_ngram_requested = true;
+            cfg->spec_mtp_mode = true;
+            cfg->g_spec_mtp = 1;
+            cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+            cfg_apply_globals(cfg);
+        }
     }
 
     // The LFM2.5 engines decode greedily only (the sampler is stored but never consulted).

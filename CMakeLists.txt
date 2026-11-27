@@ -75,6 +75,12 @@ set(SOURCES
     src/lfm25_engine.c
     src/lfm25_expert_cache.c
     src/lfm25_cpu_expert.c
+    src/inkling2_model.c
+    src/inkling2_cpu_expert.c
+    src/inkling2_expert_cache.c
+    src/inkling2_gpu.cu
+    src/inkling2_engine.c
+    src/inkling2_dspark.cu
     src/qwen_cpu_expert.c
     src/moe_policy.c
     src/chat.c
@@ -104,6 +110,7 @@ target_compile_options(tuff PRIVATE
 set_source_files_properties(src/cpu_ops.c PROPERTIES COMPILE_OPTIONS "-O3")
 # The CPU expert kernels must reproduce the GPU's float operation sequence bit for bit: no compiler-made contractions.
 set_source_files_properties(src/lfm25_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
+set_source_files_properties(src/inkling2_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 
 find_package(CUDAToolkit REQUIRED)
 # --no-as-needed + the executable's DT_RPATH: libllama.so carries RUNPATH $ORIGIN/../lib,
