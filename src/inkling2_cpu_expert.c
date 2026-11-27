@@ -273,6 +273,184 @@ void row_dot_q8_0_q8_0_2rows_avx2(
     *out1 = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
 }
 
+static inline __m256 q8_0_accum_preloaded_avx2(
+        __m256i qx,
+        __m256i ax,
+        float dx,
+        const block_q8_0 *yblk,
+        __m256i ones16,
+        __m256 acc) {
+    const __m256  d   = _mm256_set1_ps(dx * h2f_c(yblk->d));
+    const __m256i qy  = _mm256_loadu_si256((const __m256i *)yblk->qs);
+    const __m256i sy  = _mm256_sign_epi8(qy, qx);
+    const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
+    const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+    const __m256  q   = _mm256_cvtepi32_ps(p32);
+    return _mm256_fmadd_ps(d, q, acc);
+}
+
+static void row_dot_q8_0_q8_0_2cols_avx2(
+        const block_q8_0 *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b + 1 < nblk; b += 2) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        {
+            const float   dx = h2f_c(row[b].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+            acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+        }
+        {
+            const float   dx = h2f_c(row[b + 1].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b + 1].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b + 1, ones16, acc0_1);
+            acc1_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b + 1, ones16, acc1_1);
+        }
+    }
+    if (nblk & 1) {
+        const int b = nblk - 1;
+        const float   dx = h2f_c(row[b].d);
+        const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+        acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+}
+
+static void row_dot_q8_0_q8_0_3cols_avx2(
+        const block_q8_0 *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    const block_q8_0 *x2 = xq8_ptrs[2];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+    __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b + 1 < nblk; b += 2) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        {
+            const float   dx = h2f_c(row[b].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+            acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+            acc2_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b, ones16, acc2_0);
+        }
+        {
+            const float   dx = h2f_c(row[b + 1].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b + 1].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b + 1, ones16, acc0_1);
+            acc1_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b + 1, ones16, acc1_1);
+            acc2_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b + 1, ones16, acc2_1);
+        }
+    }
+    if (nblk & 1) {
+        const int b = nblk - 1;
+        const float   dx = h2f_c(row[b].d);
+        const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+        acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+        acc2_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b, ones16, acc2_0);
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+    outs[2] = hsum_f32_8(_mm256_add_ps(acc2_0, acc2_1));
+}
+
+static void row_dot_q8_0_q8_0_4cols_avx2(
+        const block_q8_0 *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    const block_q8_0 *x2 = xq8_ptrs[2];
+    const block_q8_0 *x3 = xq8_ptrs[3];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+    __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
+    __m256 acc3_0 = _mm256_setzero_ps(), acc3_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b + 1 < nblk; b += 2) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        {
+            const float   dx = h2f_c(row[b].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+            acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+            acc2_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b, ones16, acc2_0);
+            acc3_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x3 + b, ones16, acc3_0);
+        }
+        {
+            const float   dx = h2f_c(row[b + 1].d);
+            const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b + 1].qs);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            acc0_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b + 1, ones16, acc0_1);
+            acc1_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b + 1, ones16, acc1_1);
+            acc2_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b + 1, ones16, acc2_1);
+            acc3_1 = q8_0_accum_preloaded_avx2(qx, ax, dx, x3 + b + 1, ones16, acc3_1);
+        }
+    }
+    if (nblk & 1) {
+        const int b = nblk - 1;
+        const float   dx = h2f_c(row[b].d);
+        const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        acc0_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x0 + b, ones16, acc0_0);
+        acc1_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x1 + b, ones16, acc1_0);
+        acc2_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x2 + b, ones16, acc2_0);
+        acc3_0 = q8_0_accum_preloaded_avx2(qx, ax, dx, x3 + b, ones16, acc3_0);
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+    outs[2] = hsum_f32_8(_mm256_add_ps(acc2_0, acc2_1));
+    outs[3] = hsum_f32_8(_mm256_add_ps(acc3_0, acc3_1));
+}
+
+void row_dot_q8_0_q8_0_mcols_avx2(
+        const block_q8_0 *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int m,
+        int nblk,
+        float *outs) {
+    for (int col_off = 0; col_off < m; col_off += 4) {
+        int chunk = m - col_off;
+        if (chunk > 4) chunk = 4;
+        if (chunk == 4) {
+            row_dot_q8_0_q8_0_4cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else if (chunk == 3) {
+            row_dot_q8_0_q8_0_3cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else if (chunk == 2) {
+            row_dot_q8_0_q8_0_2cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else {
+            outs[col_off] = row_dot_q8_0_q8_0_avx2(row, xq8_ptrs[col_off], nblk);
+        }
+    }
+}
+
 static inline void nvfp4_accum_block_avx2(
         const ink_block_nvfp4_t *blk,
         __m256i q8_01,
@@ -371,6 +549,190 @@ void row_dot_nvfp4_q8_0_2rows_avx2(
     *out1 = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
 }
 
+static inline __m256i nvfp4_unpack_16bytes_avx2(
+        const uint8_t *qs16,
+        __m128i lut16,
+        __m128i m0f) {
+    const __m128i q4bits = _mm_loadu_si128((const __m128i *)qs16);
+    const __m128i lo = _mm_shuffle_epi8(lut16, _mm_and_si128(q4bits, m0f));
+    const __m128i hi = _mm_shuffle_epi8(lut16, _mm_and_si128(_mm_srli_epi16(q4bits, 4), m0f));
+    return _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_unpacklo_epi64(lo, hi)),
+        _mm_unpackhi_epi64(lo, hi), 1);
+}
+
+static inline __m256 nvfp4_d_pair(uint8_t d_lo, uint8_t d_hi) {
+    return _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_set1_ps(g_ue4m3_lut[d_lo])),
+        _mm_set1_ps(g_ue4m3_lut[d_hi]), 1);
+}
+
+static inline __m256 nvfp4_accum_half_avx2(
+        __m256i q4,
+        __m256i aq4,
+        __m256 d_pair,
+        const block_q8_0 *yq,
+        __m256i ones16,
+        __m256 acc) {
+    const __m256i q8  = _mm256_loadu_si256((const __m256i *)yq->qs);
+    const __m256i sy  = _mm256_sign_epi8(q8, q4);
+    const __m256i p16 = _mm256_maddubs_epi16(aq4, sy);
+    const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+    const __m256  qf  = _mm256_cvtepi32_ps(p32);
+    const __m256  sc  = _mm256_mul_ps(d_pair, _mm256_set1_ps(h2f_c(yq->d)));
+    return _mm256_fmadd_ps(sc, qf, acc);
+}
+
+static void row_dot_nvfp4_q8_0_2cols_avx2(
+        const ink_block_nvfp4_t *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
+    const __m128i m0f    = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nblk; ++b) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        const ink_block_nvfp4_t *blk = row + b;
+        const size_t yoff = (size_t)2 * (size_t)b;
+
+        {
+            const __m256i q4_01  = nvfp4_unpack_16bytes_avx2(blk->qs + 0, lut16, m0f);
+            const __m256i aq4_01 = _mm256_sign_epi8(q4_01, q4_01);
+            const __m256  d01    = nvfp4_d_pair(blk->d[0], blk->d[1]);
+            acc0_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x0 + yoff + 0, ones16, acc0_0);
+            acc1_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x1 + yoff + 0, ones16, acc1_0);
+        }
+        {
+            const __m256i q4_23  = nvfp4_unpack_16bytes_avx2(blk->qs + 16, lut16, m0f);
+            const __m256i aq4_23 = _mm256_sign_epi8(q4_23, q4_23);
+            const __m256  d23    = nvfp4_d_pair(blk->d[2], blk->d[3]);
+            acc0_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x0 + yoff + 1, ones16, acc0_1);
+            acc1_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x1 + yoff + 1, ones16, acc1_1);
+        }
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+}
+
+static void row_dot_nvfp4_q8_0_3cols_avx2(
+        const ink_block_nvfp4_t *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
+    const __m128i m0f    = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    const block_q8_0 *x2 = xq8_ptrs[2];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+    __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nblk; ++b) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        const ink_block_nvfp4_t *blk = row + b;
+        const size_t yoff = (size_t)2 * (size_t)b;
+
+        {
+            const __m256i q4_01  = nvfp4_unpack_16bytes_avx2(blk->qs + 0, lut16, m0f);
+            const __m256i aq4_01 = _mm256_sign_epi8(q4_01, q4_01);
+            const __m256  d01    = nvfp4_d_pair(blk->d[0], blk->d[1]);
+            acc0_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x0 + yoff + 0, ones16, acc0_0);
+            acc1_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x1 + yoff + 0, ones16, acc1_0);
+            acc2_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x2 + yoff + 0, ones16, acc2_0);
+        }
+        {
+            const __m256i q4_23  = nvfp4_unpack_16bytes_avx2(blk->qs + 16, lut16, m0f);
+            const __m256i aq4_23 = _mm256_sign_epi8(q4_23, q4_23);
+            const __m256  d23    = nvfp4_d_pair(blk->d[2], blk->d[3]);
+            acc0_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x0 + yoff + 1, ones16, acc0_1);
+            acc1_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x1 + yoff + 1, ones16, acc1_1);
+            acc2_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x2 + yoff + 1, ones16, acc2_1);
+        }
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+    outs[2] = hsum_f32_8(_mm256_add_ps(acc2_0, acc2_1));
+}
+
+static void row_dot_nvfp4_q8_0_4cols_avx2(
+        const ink_block_nvfp4_t *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int nblk,
+        float *outs) {
+    const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
+    const __m128i m0f    = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const block_q8_0 *x0 = xq8_ptrs[0];
+    const block_q8_0 *x1 = xq8_ptrs[1];
+    const block_q8_0 *x2 = xq8_ptrs[2];
+    const block_q8_0 *x3 = xq8_ptrs[3];
+    __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+    __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+    __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
+    __m256 acc3_0 = _mm256_setzero_ps(), acc3_1 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nblk; ++b) {
+        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        const ink_block_nvfp4_t *blk = row + b;
+        const size_t yoff = (size_t)2 * (size_t)b;
+
+        {
+            const __m256i q4_01  = nvfp4_unpack_16bytes_avx2(blk->qs + 0, lut16, m0f);
+            const __m256i aq4_01 = _mm256_sign_epi8(q4_01, q4_01);
+            const __m256  d01    = nvfp4_d_pair(blk->d[0], blk->d[1]);
+            acc0_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x0 + yoff + 0, ones16, acc0_0);
+            acc1_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x1 + yoff + 0, ones16, acc1_0);
+            acc2_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x2 + yoff + 0, ones16, acc2_0);
+            acc3_0 = nvfp4_accum_half_avx2(q4_01, aq4_01, d01, x3 + yoff + 0, ones16, acc3_0);
+        }
+        {
+            const __m256i q4_23  = nvfp4_unpack_16bytes_avx2(blk->qs + 16, lut16, m0f);
+            const __m256i aq4_23 = _mm256_sign_epi8(q4_23, q4_23);
+            const __m256  d23    = nvfp4_d_pair(blk->d[2], blk->d[3]);
+            acc0_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x0 + yoff + 1, ones16, acc0_1);
+            acc1_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x1 + yoff + 1, ones16, acc1_1);
+            acc2_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x2 + yoff + 1, ones16, acc2_1);
+            acc3_1 = nvfp4_accum_half_avx2(q4_23, aq4_23, d23, x3 + yoff + 1, ones16, acc3_1);
+        }
+    }
+
+    outs[0] = hsum_f32_8(_mm256_add_ps(acc0_0, acc0_1));
+    outs[1] = hsum_f32_8(_mm256_add_ps(acc1_0, acc1_1));
+    outs[2] = hsum_f32_8(_mm256_add_ps(acc2_0, acc2_1));
+    outs[3] = hsum_f32_8(_mm256_add_ps(acc3_0, acc3_1));
+}
+
+void row_dot_nvfp4_q8_0_mcols_avx2(
+        const ink_block_nvfp4_t *row,
+        const block_q8_0 *const *xq8_ptrs,
+        int m,
+        int nblk,
+        float *outs) {
+    for (int col_off = 0; col_off < m; col_off += 4) {
+        int chunk = m - col_off;
+        if (chunk > 4) chunk = 4;
+        if (chunk == 4) {
+            row_dot_nvfp4_q8_0_4cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else if (chunk == 3) {
+            row_dot_nvfp4_q8_0_3cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else if (chunk == 2) {
+            row_dot_nvfp4_q8_0_2cols_avx2(row, xq8_ptrs + col_off, nblk, outs + col_off);
+        } else {
+            outs[col_off] = row_dot_nvfp4_q8_0_avx2(row, xq8_ptrs[col_off], nblk);
+        }
+    }
+}
+
 static inline float eval_row_dot(
         ggml_type_t type,
         int exact,
@@ -407,6 +769,36 @@ static inline void eval_row_dot_2rows(
     }
 }
 
+static inline void eval_row_dot_mcols(
+        ggml_type_t type,
+        int exact,
+        const void *row,
+        const float *const *xs,
+        const block_q8_0 *const *xq8s,
+        int m,
+        int nblk,
+        float *outs) {
+    if (exact) {
+        if (type == (ggml_type_t)INK_GGML_TYPE_NVFP4) {
+            const ink_block_nvfp4_t *r = (const ink_block_nvfp4_t *)row;
+            for (int j = 0; j < m; ++j) {
+                outs[j] = row_dot_nvfp4_scalar(r, xs[j], nblk);
+            }
+        } else {
+            const block_q8_0 *r = (const block_q8_0 *)row;
+            for (int j = 0; j < m; ++j) {
+                outs[j] = row_dot_q8_0_scalar(r, xs[j], nblk);
+            }
+        }
+        return;
+    }
+    if (type == (ggml_type_t)INK_GGML_TYPE_NVFP4) {
+        row_dot_nvfp4_q8_0_mcols_avx2((const ink_block_nvfp4_t *)row, xq8s, m, nblk, outs);
+    } else {
+        row_dot_q8_0_q8_0_mcols_avx2((const block_q8_0 *)row, xq8s, m, nblk, outs);
+    }
+}
+
 static inline float eval_situ(float g, float u, float beta, float lbeta) {
     const float sig_g = 1.0f / (1.0f + expf(-g));
     const float act_g = (beta > 0.0f) ? (beta * tanhf(g / beta) * sig_g) : (g * sig_g);
@@ -419,11 +811,14 @@ static inline float eval_situ(float g, float u, float beta, float lbeta) {
 // ---------------------------------------------------------------------------
 
 #define INK_CHUNK_ROWS 32
-#define INK_EVAL_BATCH 16
+#define INK_EVAL_BATCH 64
+#define INK_MAX_NCOLS  8
 
 enum {
-    INK_JOB_GATE_UP_SITU = 0,
-    INK_JOB_DOWN         = 1
+    INK_JOB_GATE_UP_SITU       = 0,
+    INK_JOB_DOWN               = 1,
+    INK_JOB_GATE_UP_SITU_MCOLS = 2,
+    INK_JOB_DOWN_MCOLS         = 3
 };
 
 typedef struct {
@@ -443,6 +838,12 @@ typedef struct {
     float situ_beta;
     float situ_linear_beta;
     int first_task;
+    // Multi-column fields (INK_JOB_*_MCOLS)
+    int m;
+    const float *xs[INK_MAX_NCOLS];
+    const block_q8_0 *xq8s[INK_MAX_NCOLS];
+    float *dsts[INK_MAX_NCOLS];
+    block_q8_0 *dst_q8s[INK_MAX_NCOLS];
 } ink_cjob_t;
 
 typedef struct {
@@ -464,6 +865,56 @@ typedef struct {
     long spin_ns;
 } ink_cpool_t;
 
+static void run_gate_up_situ_1col(
+        const ink_cjob_t *jb, int r0, int r1,
+        const float *x, const block_q8_0 *xq8,
+        float *dst, block_q8_0 *dst_q8) {
+    const float scale_gu = jb->scale_gu;
+    const float beta = jb->situ_beta;
+    const float lbeta = jb->situ_linear_beta;
+    int r = r0;
+    if (!jb->exact) {
+        for (; r + 1 < r1; r += 2) {
+            const void *g_row0 = jb->w_gate + (size_t)r * jb->row_bytes;
+            const void *g_row1 = (const char *)g_row0 + jb->row_bytes;
+            const void *u_row0 = jb->w_up   + (size_t)r * jb->row_bytes;
+            const void *u_row1 = (const char *)u_row0 + jb->row_bytes;
+            float gd0, gd1, ud0, ud1;
+            eval_row_dot_2rows(jb->exps_type, g_row0, g_row1, xq8, jb->nblk, &gd0, &gd1);
+            eval_row_dot_2rows(jb->exps_type, u_row0, u_row1, xq8, jb->nblk, &ud0, &ud1);
+            dst[r + 0] = eval_situ(gd0 * scale_gu, ud0 * scale_gu, beta, lbeta);
+            dst[r + 1] = eval_situ(gd1 * scale_gu, ud1 * scale_gu, beta, lbeta);
+        }
+    }
+    for (; r < r1; ++r) {
+        const void *g_row = jb->w_gate + (size_t)r * jb->row_bytes;
+        const void *u_row = jb->w_up   + (size_t)r * jb->row_bytes;
+        const float gd = eval_row_dot(jb->exps_type, jb->exact, g_row, x, xq8, jb->nblk);
+        const float ud = eval_row_dot(jb->exps_type, jb->exact, u_row, x, xq8, jb->nblk);
+        dst[r] = eval_situ(gd * scale_gu, ud * scale_gu, beta, lbeta);
+    }
+    if (!jb->exact && dst_q8 && ((r1 - r0) % QK8_0) == 0) {
+        quantize_row_q8_0_avx2(dst + r0, dst_q8 + (r0 / QK8_0), r1 - r0);
+    }
+}
+
+static void run_down_1col(
+        const ink_cjob_t *jb, int r0, int r1,
+        const float *x, const block_q8_0 *xq8, float *dst) {
+    int r = r0;
+    if (!jb->exact) {
+        for (; r + 1 < r1; r += 2) {
+            const void *d_row0 = jb->w_gate + (size_t)r * jb->row_bytes;
+            const void *d_row1 = (const char *)d_row0 + jb->row_bytes;
+            eval_row_dot_2rows(jb->exps_type, d_row0, d_row1, xq8, jb->nblk, &dst[r], &dst[r + 1]);
+        }
+    }
+    for (; r < r1; ++r) {
+        const void *d_row = jb->w_gate + (size_t)r * jb->row_bytes;
+        dst[r] = eval_row_dot(jb->exps_type, jb->exact, d_row, x, xq8, jb->nblk);
+    }
+}
+
 static void run_task(const ink_cdesc_t *d, int t) {
     int j = d->njobs - 1;
     while (j > 0 && d->jobs[j].first_task > t) --j;
@@ -473,45 +924,50 @@ static void run_task(const ink_cdesc_t *d, int t) {
     if (r1 > jb->rows) r1 = jb->rows;
 
     if (jb->kind == INK_JOB_GATE_UP_SITU) {
-        const float scale_gu = jb->scale_gu;
-        const float beta = jb->situ_beta;
-        const float lbeta = jb->situ_linear_beta;
-        int r = r0;
-        if (!jb->exact) {
-            for (; r + 1 < r1; r += 2) {
-                const void *g_row0 = jb->w_gate + (size_t)r * jb->row_bytes;
-                const void *g_row1 = (const char *)g_row0 + jb->row_bytes;
-                const void *u_row0 = jb->w_up   + (size_t)r * jb->row_bytes;
-                const void *u_row1 = (const char *)u_row0 + jb->row_bytes;
-                float gd0, gd1, ud0, ud1;
-                eval_row_dot_2rows(jb->exps_type, g_row0, g_row1, jb->xq8, jb->nblk, &gd0, &gd1);
-                eval_row_dot_2rows(jb->exps_type, u_row0, u_row1, jb->xq8, jb->nblk, &ud0, &ud1);
-                jb->dst[r + 0] = eval_situ(gd0 * scale_gu, ud0 * scale_gu, beta, lbeta);
-                jb->dst[r + 1] = eval_situ(gd1 * scale_gu, ud1 * scale_gu, beta, lbeta);
+        run_gate_up_situ_1col(jb, r0, r1, jb->x, jb->xq8, jb->dst, jb->dst_q8);
+    } else if (jb->kind == INK_JOB_DOWN) {
+        run_down_1col(jb, r0, r1, jb->x, jb->xq8, jb->dst);
+    } else if (jb->kind == INK_JOB_GATE_UP_SITU_MCOLS) {
+        if (jb->m == 1 && !jb->exact) {
+            run_gate_up_situ_1col(jb, r0, r1, jb->xs[0], jb->xq8s[0], jb->dsts[0], jb->dst_q8s[0]);
+        } else {
+            const float scale_gu = jb->scale_gu;
+            const float beta = jb->situ_beta;
+            const float lbeta = jb->situ_linear_beta;
+            const int m = jb->m;
+            float gd[INK_MAX_NCOLS];
+            float ud[INK_MAX_NCOLS];
+            for (int r = r0; r < r1; ++r) {
+                const void *g_row = jb->w_gate + (size_t)r * jb->row_bytes;
+                const void *u_row = jb->w_up   + (size_t)r * jb->row_bytes;
+                eval_row_dot_mcols(jb->exps_type, jb->exact, g_row, jb->xs, jb->xq8s, m, jb->nblk, gd);
+                eval_row_dot_mcols(jb->exps_type, jb->exact, u_row, jb->xs, jb->xq8s, m, jb->nblk, ud);
+                for (int c = 0; c < m; ++c) {
+                    jb->dsts[c][r] = eval_situ(gd[c] * scale_gu, ud[c] * scale_gu, beta, lbeta);
+                }
             }
-        }
-        for (; r < r1; ++r) {
-            const void *g_row = jb->w_gate + (size_t)r * jb->row_bytes;
-            const void *u_row = jb->w_up   + (size_t)r * jb->row_bytes;
-            const float gd = eval_row_dot(jb->exps_type, jb->exact, g_row, jb->x, jb->xq8, jb->nblk);
-            const float ud = eval_row_dot(jb->exps_type, jb->exact, u_row, jb->x, jb->xq8, jb->nblk);
-            jb->dst[r] = eval_situ(gd * scale_gu, ud * scale_gu, beta, lbeta);
-        }
-        if (!jb->exact && jb->dst_q8 && ((r1 - r0) % QK8_0) == 0) {
-            quantize_row_q8_0_avx2(jb->dst + r0, jb->dst_q8 + (r0 / QK8_0), r1 - r0);
+            if (!jb->exact && ((r1 - r0) % QK8_0) == 0) {
+                for (int c = 0; c < m; ++c) {
+                    if (jb->dst_q8s[c]) {
+                        quantize_row_q8_0_avx2(jb->dsts[c] + r0, jb->dst_q8s[c] + (r0 / QK8_0), r1 - r0);
+                    }
+                }
+            }
         }
     } else {
-        int r = r0;
-        if (!jb->exact) {
-            for (; r + 1 < r1; r += 2) {
-                const void *d_row0 = jb->w_gate + (size_t)r * jb->row_bytes;
-                const void *d_row1 = (const char *)d_row0 + jb->row_bytes;
-                eval_row_dot_2rows(jb->exps_type, d_row0, d_row1, jb->xq8, jb->nblk, &jb->dst[r], &jb->dst[r + 1]);
+        // INK_JOB_DOWN_MCOLS
+        if (jb->m == 1 && !jb->exact) {
+            run_down_1col(jb, r0, r1, jb->xs[0], jb->xq8s[0], jb->dsts[0]);
+        } else {
+            const int m = jb->m;
+            float outs[INK_MAX_NCOLS];
+            for (int r = r0; r < r1; ++r) {
+                const void *d_row = jb->w_gate + (size_t)r * jb->row_bytes;
+                eval_row_dot_mcols(jb->exps_type, jb->exact, d_row, jb->xs, jb->xq8s, m, jb->nblk, outs);
+                for (int c = 0; c < m; ++c) {
+                    jb->dsts[c][r] = outs[c];
+                }
             }
-        }
-        for (; r < r1; ++r) {
-            const void *d_row = jb->w_gate + (size_t)r * jb->row_bytes;
-            jb->dst[r] = eval_row_dot(jb->exps_type, jb->exact, d_row, jb->x, jb->xq8, jb->nblk);
         }
     }
 }
@@ -650,7 +1106,7 @@ struct inkling2_cpu_expert {
     int cap_ffn;
     float *act_buf;       // [INK_EVAL_BATCH * cap_ffn]
     float *down_buf;      // [INK_EVAL_BATCH * cap_dim]
-    block_q8_0 *xq8_buf;  // [cap_dim / QK8_0]
+    block_q8_0 *xq8_buf;  // [INK_MAX_NCOLS * (cap_dim / QK8_0)]
     block_q8_0 *act_q8_buf; // [INK_EVAL_BATCH * (cap_ffn / QK8_0)]
 };
 
@@ -664,6 +1120,41 @@ static void *alloc_aligned_bytes(size_t bytes) {
 
 static float *alloc_aligned_floats(size_t count) {
     return (float *)alloc_aligned_bytes(count * sizeof(float));
+}
+
+static int ensure_scratch_capacity(inkling2_cpu_expert_t *ce, int dim, int ffn_dim) {
+    // Grow scratch buffers only if caller passes dims larger than create() capacity.
+    if (__builtin_expect(ffn_dim > ce->cap_ffn, 0)) {
+        float *nb = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)ffn_dim);
+        block_q8_0 *nq = (block_q8_0 *)alloc_aligned_bytes(
+            (size_t)INK_EVAL_BATCH * (size_t)(ffn_dim / QK8_0) * sizeof(block_q8_0));
+        if (!nb || !nq) {
+            free(nb);
+            free(nq);
+            return -1;
+        }
+        free(ce->act_buf);
+        free(ce->act_q8_buf);
+        ce->act_buf = nb;
+        ce->act_q8_buf = nq;
+        ce->cap_ffn = ffn_dim;
+    }
+    if (__builtin_expect(dim > ce->cap_dim, 0)) {
+        float *nb = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)dim);
+        block_q8_0 *nq = (block_q8_0 *)alloc_aligned_bytes(
+            (size_t)INK_MAX_NCOLS * (size_t)(dim / QK8_0) * sizeof(block_q8_0));
+        if (!nb || !nq) {
+            free(nb);
+            free(nq);
+            return -1;
+        }
+        free(ce->down_buf);
+        free(ce->xq8_buf);
+        ce->down_buf = nb;
+        ce->xq8_buf = nq;
+        ce->cap_dim = dim;
+    }
+    return 0;
 }
 
 inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn_dim) {
@@ -685,7 +1176,7 @@ inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn
     const size_t nblk_ffn = (size_t)(ce->cap_ffn + QK8_0 - 1) / QK8_0;
     ce->act_buf    = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)ce->cap_ffn);
     ce->down_buf   = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)ce->cap_dim);
-    ce->xq8_buf    = (block_q8_0 *)alloc_aligned_bytes(nblk_dim * sizeof(block_q8_0));
+    ce->xq8_buf    = (block_q8_0 *)alloc_aligned_bytes((size_t)INK_MAX_NCOLS * nblk_dim * sizeof(block_q8_0));
     ce->act_q8_buf = (block_q8_0 *)alloc_aligned_bytes((size_t)INK_EVAL_BATCH * nblk_ffn * sizeof(block_q8_0));
     if (!ce->act_buf || !ce->down_buf || !ce->xq8_buf || !ce->act_q8_buf) {
         inkling2_cpu_expert_free(ce);
@@ -747,37 +1238,7 @@ void inkling2_cpu_expert_eval(
     const size_t blk_bytes = is_nvfp4 ? sizeof(ink_block_nvfp4_t) : sizeof(block_q8_0);
     assert((dim % blk_elems) == 0 && (ffn_dim % blk_elems) == 0);
 
-    // Grow scratch buffers only if caller passes dims larger than create() capacity.
-    if (__builtin_expect(ffn_dim > ce->cap_ffn, 0)) {
-        float *nb = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)ffn_dim);
-        block_q8_0 *nq = (block_q8_0 *)alloc_aligned_bytes(
-            (size_t)INK_EVAL_BATCH * (size_t)(ffn_dim / QK8_0) * sizeof(block_q8_0));
-        if (!nb || !nq) {
-            free(nb);
-            free(nq);
-            return;
-        }
-        free(ce->act_buf);
-        free(ce->act_q8_buf);
-        ce->act_buf = nb;
-        ce->act_q8_buf = nq;
-        ce->cap_ffn = ffn_dim;
-    }
-    if (__builtin_expect(dim > ce->cap_dim, 0)) {
-        float *nb = alloc_aligned_floats((size_t)INK_EVAL_BATCH * (size_t)dim);
-        block_q8_0 *nq = (block_q8_0 *)alloc_aligned_bytes(
-            (size_t)(dim / QK8_0) * sizeof(block_q8_0));
-        if (!nb || !nq) {
-            free(nb);
-            free(nq);
-            return;
-        }
-        free(ce->down_buf);
-        free(ce->xq8_buf);
-        ce->down_buf = nb;
-        ce->xq8_buf = nq;
-        ce->cap_dim = dim;
-    }
+    if (ensure_scratch_capacity(ce, dim, ffn_dim) != 0) return;
 
     const int exact = tuff_exact();
     const int nblk_in = dim / blk_elems;
@@ -849,6 +1310,205 @@ void inkling2_cpu_expert_eval(
             const float *dn        = ce->down_buf + (size_t)k * (size_t)dim;
             for (int r = 0; r < dim; ++r) {
                 out_host[r] += weight * (dn[r] * scale_down);
+            }
+        }
+    }
+}
+
+void inkling2_cpu_expert_eval_ncols(
+    inkling2_cpu_expert_t *ce,
+    ggml_type_t            exps_type,
+    int                    dim,
+    int                    ffn_dim,
+    float                  situ_beta,
+    float                  situ_linear_beta,
+    const float           *x_host,
+    int                    ncols,
+    int                    n_unique_miss,
+    const void *const     *miss_gu,
+    const void *const     *miss_down,
+    const float           *miss_scale_gu,
+    const float           *miss_scale_down,
+    const uint32_t        *col_mask,
+    const float           *col_w,
+    float                 *out_host) {
+    if (dim <= 0 || ncols <= 0 || !out_host) return;
+    memset(out_host, 0, (size_t)ncols * (size_t)dim * sizeof(float));
+    if (!ce || n_unique_miss <= 0 || ffn_dim <= 0 || !x_host) return;
+    if (!col_mask || !col_w || !miss_gu || !miss_down) return;
+
+    assert(ncols <= INK_MAX_NCOLS);
+    if (ncols > INK_MAX_NCOLS) {
+        fprintf(stderr, "inkling2_cpu_expert_eval_ncols: ncols=%d > INK_MAX_NCOLS=%d\n",
+                ncols, INK_MAX_NCOLS);
+        return;
+    }
+
+    ensure_ue4m3_lut();
+
+    const int is_nvfp4 = (exps_type == (ggml_type_t)INK_GGML_TYPE_NVFP4);
+    const int is_q8_0  = (exps_type == GGML_TYPE_Q8_0);
+    if (!is_nvfp4 && !is_q8_0) {
+        fprintf(stderr, "inkling2_cpu_expert_eval_ncols: unsupported exps_type=%d\n", (int)exps_type);
+        return;
+    }
+
+    const int blk_elems = is_nvfp4 ? INK_QK_NVFP4 : QK8_0;
+    const size_t blk_bytes = is_nvfp4 ? sizeof(ink_block_nvfp4_t) : sizeof(block_q8_0);
+    assert((dim % blk_elems) == 0 && (ffn_dim % blk_elems) == 0);
+
+    if (ensure_scratch_capacity(ce, dim, ffn_dim) != 0) return;
+
+    const uint32_t valid_col_bits = (1u << ncols) - 1u;
+    uint32_t active_cols_mask = 0;
+    for (int u = 0; u < n_unique_miss; ++u) {
+        active_cols_mask |= (col_mask[u] & valid_col_bits);
+    }
+    if (active_cols_mask == 0) return;
+
+    const int exact = tuff_exact();
+    const int nblk_in = dim / blk_elems;
+    const int nblk_dn = ffn_dim / blk_elems;
+    const size_t gu_row_bytes = (size_t)nblk_in * blk_bytes;
+    const size_t dn_row_bytes = (size_t)nblk_dn * blk_bytes;
+    const size_t nq8_dim = (size_t)(dim / QK8_0);
+    const size_t nq8_ffn = (size_t)(ffn_dim / QK8_0);
+
+    if (!exact) {
+        for (int c = 0; c < ncols; ++c) {
+            if (active_cols_mask & (1u << c)) {
+                quantize_row_q8_0_avx2(
+                    x_host + (size_t)c * (size_t)dim,
+                    ce->xq8_buf + (size_t)c * nq8_dim,
+                    dim);
+            }
+        }
+    }
+
+    typedef struct {
+        int u;
+        int m;
+        int base_pair;
+        int cols[INK_MAX_NCOLS];
+    } ink_mbatch_meta_t;
+
+    ink_cjob_t jobs[INK_EVAL_BATCH];
+    ink_mbatch_meta_t meta[INK_EVAL_BATCH];
+
+    int u_start = 0;
+    while (u_start < n_unique_miss) {
+        int n_jobs = 0;
+        int pair_cursor = 0;
+        int u = u_start;
+
+        for (; u < n_unique_miss; ++u) {
+            const uint32_t mask = col_mask[u] & valid_col_bits;
+            if (mask == 0) continue;
+
+            int cols[INK_MAX_NCOLS];
+            int m = 0;
+            for (int c = 0; c < ncols; ++c) {
+                if (mask & (1u << c)) {
+                    cols[m++] = c;
+                }
+            }
+            if (pair_cursor + m > INK_EVAL_BATCH || n_jobs >= INK_EVAL_BATCH) {
+                break;
+            }
+
+            meta[n_jobs].u = u;
+            meta[n_jobs].m = m;
+            meta[n_jobs].base_pair = pair_cursor;
+            for (int j = 0; j < m; ++j) {
+                meta[n_jobs].cols[j] = cols[j];
+            }
+
+            const char *gu = (const char *)miss_gu[u];
+            ink_cjob_t *jb = &jobs[n_jobs];
+            jb->kind             = INK_JOB_GATE_UP_SITU_MCOLS;
+            jb->exps_type        = exps_type;
+            jb->exact            = exact;
+            jb->nblk             = nblk_in;
+            jb->rows             = ffn_dim;
+            jb->row_bytes        = gu_row_bytes;
+            jb->w_gate           = gu;
+            jb->w_up             = gu + (size_t)ffn_dim * gu_row_bytes;
+            jb->x                = NULL;
+            jb->xq8              = NULL;
+            jb->dst              = NULL;
+            jb->dst_q8           = NULL;
+            jb->scale_gu         = miss_scale_gu ? miss_scale_gu[u] : 1.0f;
+            jb->situ_beta        = situ_beta;
+            jb->situ_linear_beta = situ_linear_beta;
+            jb->first_task       = 0;
+            jb->m                = m;
+            for (int j = 0; j < m; ++j) {
+                const int c = cols[j];
+                const int pidx = pair_cursor + j;
+                jb->xs[j]      = x_host + (size_t)c * (size_t)dim;
+                jb->xq8s[j]    = exact ? NULL : (ce->xq8_buf + (size_t)c * nq8_dim);
+                jb->dsts[j]    = ce->act_buf + (size_t)pidx * (size_t)ffn_dim;
+                jb->dst_q8s[j] = exact ? NULL : (ce->act_q8_buf + (size_t)pidx * nq8_ffn);
+            }
+
+            pair_cursor += m;
+            ++n_jobs;
+        }
+
+        u_start = u;
+        if (n_jobs == 0) break;
+
+        // Phase 1: Gate + Up matvec + SiTU activation across all active (expert, col) pairs
+        pool_run(ce->pool, jobs, n_jobs);
+
+        // Phase 2: Down matvec across all active (expert, col) pairs
+        for (int bi = 0; bi < n_jobs; ++bi) {
+            const int eu = meta[bi].u;
+            const int m = meta[bi].m;
+            const int base_pair = meta[bi].base_pair;
+            ink_cjob_t *jb = &jobs[bi];
+            jb->kind             = INK_JOB_DOWN_MCOLS;
+            jb->exps_type        = exps_type;
+            jb->exact            = exact;
+            jb->nblk             = nblk_dn;
+            jb->rows             = dim;
+            jb->row_bytes        = dn_row_bytes;
+            jb->w_gate           = (const char *)miss_down[eu];
+            jb->w_up             = NULL;
+            jb->x                = NULL;
+            jb->xq8              = NULL;
+            jb->dst              = NULL;
+            jb->dst_q8           = NULL;
+            jb->scale_gu         = 1.0f;
+            jb->situ_beta        = 0.0f;
+            jb->situ_linear_beta = 0.0f;
+            jb->first_task       = 0;
+            jb->m                = m;
+            for (int j = 0; j < m; ++j) {
+                const int pidx = base_pair + j;
+                jb->xs[j]      = ce->act_buf + (size_t)pidx * (size_t)ffn_dim;
+                jb->xq8s[j]    = exact ? NULL : (ce->act_q8_buf + (size_t)pidx * nq8_ffn);
+                jb->dsts[j]    = ce->down_buf + (size_t)pidx * (size_t)dim;
+                jb->dst_q8s[j] = NULL;
+            }
+        }
+        pool_run(ce->pool, jobs, n_jobs);
+
+        // Phase 3: Weighted sum into out_host[c * dim + r]
+        for (int bi = 0; bi < n_jobs; ++bi) {
+            const int eu = meta[bi].u;
+            const int m = meta[bi].m;
+            const int base_pair = meta[bi].base_pair;
+            const float scale_down = miss_scale_down ? miss_scale_down[eu] : 1.0f;
+            for (int j = 0; j < m; ++j) {
+                const int c = meta[bi].cols[j];
+                const int pidx = base_pair + j;
+                const float w = col_w[(size_t)c * (size_t)n_unique_miss + (size_t)eu];
+                const float *__restrict dn = ce->down_buf + (size_t)pidx * (size_t)dim;
+                float *__restrict dst = out_host + (size_t)c * (size_t)dim;
+                for (int r = 0; r < dim; ++r) {
+                    dst[r] += w * (dn[r] * scale_down);
+                }
             }
         }
     }

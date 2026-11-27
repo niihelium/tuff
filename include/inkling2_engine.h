@@ -147,6 +147,10 @@ typedef struct {
     cudaGraphExec_t          post_moe_graphs[INKLING2_MAX_SLOTS];
     uint8_t                  pre_moe_captured[INKLING2_MAX_SLOTS];
     uint8_t                  post_moe_captured[INKLING2_MAX_SLOTS];
+    cudaGraphExec_t          batch_pre_moe_graphs[INKLING2_MAX_BATCH + 1][INKLING2_MAX_SLOTS];
+    cudaGraphExec_t          batch_post_moe_graphs[INKLING2_MAX_BATCH + 1][INKLING2_MAX_SLOTS];
+    uint8_t                  batch_pre_moe_captured[INKLING2_MAX_BATCH + 1][INKLING2_MAX_SLOTS];
+    uint8_t                  batch_post_moe_captured[INKLING2_MAX_BATCH + 1][INKLING2_MAX_SLOTS];
     int                      use_graphs;
     inkling2_expert_cache_t *expert_cache;
     inkling2_cpu_expert_t   *cpu_expert;

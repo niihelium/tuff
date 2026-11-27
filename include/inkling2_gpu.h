@@ -329,6 +329,29 @@ void inkling2_attn_f32_ncols(
     int          pos0,
     int          ncols);
 
+// Device-pointer variant of `inkling2_attn_f32_ncols` (graph-capturable):
+// reads `*d_pos0` on device in both decode and KV write kernels.
+void inkling2_attn_f32_ncols_dev(
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    const float *d_r,
+    const float *d_rel_bias,
+    const float *d_sinks,
+    const float *d_gate,
+    void        *d_k_cache,
+    void        *d_v_cache,
+    float       *d_out,
+    int          n_head,
+    int          n_kv,
+    int          head_dim,
+    int          n_rel,
+    int          n_extent,
+    int          kv_cap,
+    int          is_swa,
+    const int   *d_pos0,
+    int          ncols);
+
 // Batched MoE router across `ncols` columns:
 // `d_cur` is [ncols, n_embd]; `d_ids_out` is [ncols, top_k]; `d_w_out` is [ncols, top_k].
 void inkling2_router_top8_f32_ncols(

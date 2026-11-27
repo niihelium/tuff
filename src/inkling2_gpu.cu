@@ -3057,6 +3057,278 @@ void inkling2_attn_f32_ncols(
     }
 }
 
+__global__ void inkling2_kv_write_f16_ncols_dev_kernel(
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        __half * __restrict__ k_cache,
+        __half * __restrict__ v_cache,
+        int n_head_kv,
+        int head_dim,
+        int kv_cap,
+        int is_swa,
+        const int * __restrict__ d_pos0,
+        int ncols) {
+    const int kv_h = blockIdx.x;
+    const int c    = blockIdx.y;
+    const int d    = threadIdx.x;
+    if (kv_h >= n_head_kv || c >= ncols || d >= head_dim) return;
+    if (is_swa && c < ncols - kv_cap) return;
+
+    const int pos0      = *d_pos0;
+    const int pos       = pos0 + c;
+    const int write_idx = is_swa ? (pos % kv_cap) : pos;
+
+    const size_t src_idx = ((size_t)c * n_head_kv + kv_h) * head_dim + d;
+    const size_t dst_idx = ((size_t)kv_h * kv_cap + (size_t)write_idx) * head_dim + d;
+    k_cache[dst_idx] = __float2half(k[src_idx]);
+    v_cache[dst_idx] = __float2half(v[src_idx]);
+}
+
+template <int NCOLS>
+__global__ void inkling2_attn_decode_f16_ncols_dev_kernel(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ r,
+        const float * __restrict__ rel_bias,
+        const float * __restrict__ sinks,
+        const float * __restrict__ gate,
+        const __half * __restrict__ k_cache,
+        const __half * __restrict__ v_cache,
+        float * __restrict__ out,
+        int n_head,
+        int n_head_kv,
+        int n_rel,
+        int n_extent,
+        int kv_cap,
+        int is_swa,
+        const int * __restrict__ d_pos0) {
+    constexpr int HD = 128;
+    constexpr int NW = 8;
+    const int h = blockIdx.x;
+    if (h >= n_head) return;
+
+    const int pos0 = *d_pos0;
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+
+    const int kv_h = h / (n_head / n_head_kv);
+    const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
+
+    __shared__ float s_R[NCOLS][32];
+    __shared__ float s_q[NCOLS][HD];
+    __shared__ float s_m[NW];
+    __shared__ float s_l[NW];
+    __shared__ float s_o[NW][HD];
+
+    for (int idx = tid; idx < NCOLS * HD; idx += 256) {
+        const int c = idx / HD;
+        const int d = idx % HD;
+        s_q[c][d] = q[((size_t)c * n_head + h) * HD + d];
+    }
+    for (int idx = tid; idx < NCOLS * n_rel; idx += 256) {
+        const int c = idx / n_rel;
+        const int d = idx % n_rel;
+        s_R[c][d] = r[((size_t)c * n_head + h) * n_rel + d];
+    }
+    __syncthreads();
+
+    const __half *k_base = k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *v_base = v_cache + (size_t)kv_h * kv_cap * HD;
+
+    float m_w[NCOLS], l_w[NCOLS];
+    float o0[NCOLS], o1[NCOLS], o2[NCOLS], o3[NCOLS];
+    float sink_h[NCOLS], r_lane[NCOLS];
+
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+        m_w[c]    = (warp == 0) ? 0.0f : -INFINITY;
+        l_w[c]    = (warp == 0) ? 1.0f : 0.0f;
+        o0[c]     = 0.0f;
+        o1[c]     = 0.0f;
+        o2[c]     = 0.0f;
+        o3[c]     = 0.0f;
+        sink_h[c] = sinks[(size_t)c * n_head + h];
+        r_lane[c] = (lane < n_rel) ? s_R[c][lane] : 0.0f;
+    }
+
+    const int min_start  = (is_swa && pos0 >= kv_cap) ? (pos0 - kv_cap + 1) : 0;
+    const int max_kv_len = (pos0 + NCOLS) - min_start;
+    for (int step = warp; step < max_kv_len; step += NW) {
+        const int kv_pos = min_start + step;
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if (kv_pos < pos0) {
+            const int read_idx = is_swa ? (kv_pos % kv_cap) : kv_pos;
+            const size_t off   = (size_t)read_idx * HD + lane;
+            k0 = __half2float(k_base[off +  0]);
+            k1 = __half2float(k_base[off + 32]);
+            k2 = __half2float(k_base[off + 64]);
+            k3 = __half2float(k_base[off + 96]);
+            v0 = __half2float(v_base[off +  0]);
+            v1 = __half2float(v_base[off + 32]);
+            v2 = __half2float(v_base[off + 64]);
+            v3 = __half2float(v_base[off + 96]);
+        } else {
+            const int src_c     = kv_pos - pos0;
+            const size_t kv_off = ((size_t)src_c * n_head_kv + kv_h) * HD + lane;
+            k0 = __half2float(__float2half(k[kv_off +  0]));
+            k1 = __half2float(__float2half(k[kv_off + 32]));
+            k2 = __half2float(__float2half(k[kv_off + 64]));
+            k3 = __half2float(__float2half(k[kv_off + 96]));
+            v0 = __half2float(__float2half(v[kv_off +  0]));
+            v1 = __half2float(__float2half(v[kv_off + 32]));
+            v2 = __half2float(__float2half(v[kv_off + 64]));
+            v3 = __half2float(__float2half(v[kv_off + 96]));
+        }
+
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const int pos_c   = pos0 + c;
+            const int start_c = (is_swa && pos_c >= kv_cap) ? (pos_c - kv_cap + 1) : 0;
+            if (kv_pos >= start_c && kv_pos <= pos_c) {
+                float kq_dot = s_q[c][lane +  0] * k0
+                             + s_q[c][lane + 32] * k1
+                             + s_q[c][lane + 64] * k2
+                             + s_q[c][lane + 96] * k3;
+                kq_dot = warp_reduce_sum_f(kq_dot);
+
+                const int dist = pos_c - kv_pos;
+                float rb = 0.0f;
+                if (dist < n_extent && lane < n_rel) {
+                    rb = rel_bias[(size_t)dist * n_rel + lane] * r_lane[c];
+                }
+                rb = warp_reduce_sum_f(rb);
+
+                const float score  = kq_dot * inv_sqrt_d + rb - sink_h[c];
+                const float m_next = fmaxf(m_w[c], score);
+                const float alpha  = (l_w[c] > 0.0f) ? expf(m_w[c] - m_next) : 0.0f;
+                const float beta   = expf(score - m_next);
+
+                l_w[c] = fmaf(l_w[c], alpha, beta);
+                o0[c]  = fmaf(o0[c], alpha, __fmul_rn(beta, v0));
+                o1[c]  = fmaf(o1[c], alpha, __fmul_rn(beta, v1));
+                o2[c]  = fmaf(o2[c], alpha, __fmul_rn(beta, v2));
+                o3[c]  = fmaf(o3[c], alpha, __fmul_rn(beta, v3));
+                m_w[c] = m_next;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+        if (lane == 0) {
+            s_m[warp] = m_w[c];
+            s_l[warp] = l_w[c];
+        }
+        s_o[warp][lane +  0] = o0[c];
+        s_o[warp][lane + 32] = o1[c];
+        s_o[warp][lane + 64] = o2[c];
+        s_o[warp][lane + 96] = o3[c];
+        __syncthreads();
+
+        if (tid < HD) {
+            float m_glob = s_m[0];
+            for (int w = 1; w < NW; ++w) {
+                if (s_l[w] > 0.0f && s_m[w] > m_glob) {
+                    m_glob = s_m[w];
+                }
+            }
+            float l_glob = 0.0f;
+            float o_glob = 0.0f;
+            for (int w = 0; w < NW; ++w) {
+                if (s_l[w] > 0.0f) {
+                    const float sc = expf(s_m[w] - m_glob);
+                    l_glob += s_l[w] * sc;
+                    o_glob += s_o[w][tid] * sc;
+                }
+            }
+            const float out_val = o_glob / l_glob;
+            const size_t idx    = ((size_t)c * n_head + h) * HD + tid;
+            const float g_val   = 1.0f / (1.0f + expf(-gate[idx]));
+            out[idx] = out_val * g_val;
+        }
+        __syncthreads();
+    }
+}
+
+template <int NCOLS>
+static void launch_attn_decode_f16_ncols_dev(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        const __half *d_k_cache,
+        const __half *d_v_cache,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        const int   *d_pos0) {
+    inkling2_attn_decode_f16_ncols_dev_kernel<NCOLS><<<n_head, 256, 0, g_stream>>>(
+        d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache, d_v_cache, d_out,
+        n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0);
+    CUDA_CHECK_LAST();
+}
+
+void inkling2_attn_f32_ncols_dev(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        const int   *d_pos0,
+        int          ncols) {
+    if (ncols <= 0) return;
+    if (head_dim != 128 || n_rel > 32 || ncols > INKLING2_MAX_NCOLS) {
+        fprintf(stderr, "[INKLING2 GPU] attn_f32_ncols_dev: unsupported head_dim=%d n_rel=%d ncols=%d\n",
+                head_dim, n_rel, ncols);
+        abort();
+    }
+    if (ncols == 1) {
+        inkling2_attn_f32_dev(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache, d_v_cache, d_out,
+            n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, d_pos0);
+        return;
+    }
+    // Decode BEFORE writing K/V so SWA ring wraparound never clobbers an earlier column's window.
+    switch (ncols) {
+        case 2: launch_attn_decode_f16_ncols_dev<2>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 3: launch_attn_decode_f16_ncols_dev<3>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 4: launch_attn_decode_f16_ncols_dev<4>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 5: launch_attn_decode_f16_ncols_dev<5>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 6: launch_attn_decode_f16_ncols_dev<6>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 7: launch_attn_decode_f16_ncols_dev<7>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+        case 8: launch_attn_decode_f16_ncols_dev<8>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0); break;
+    }
+    dim3 grid_kv((unsigned)n_kv, (unsigned)ncols, 1);
+    inkling2_kv_write_f16_ncols_dev_kernel<<<grid_kv, head_dim, 0, g_stream>>>(
+        d_k, d_v, (__half *)d_k_cache, (__half *)d_v_cache,
+        n_kv, head_dim, kv_cap, is_swa, d_pos0, ncols);
+    CUDA_CHECK_LAST();
+}
+
 // -----------------------------------------------------------------------------
 // 8. Batched MoE Router: router_top8_f32_ncols
 // -----------------------------------------------------------------------------

@@ -42,6 +42,28 @@ void inkling2_cpu_expert_eval(
     const float           *miss_weight,
     float                 *out_host);
 
+// Evaluate `n_unique_miss` deduplicated missed experts across `ncols` tokens (columns):
+//   col_mask[u] has bit c set iff column c uses unique expert u.
+//   col_w[c * n_unique_miss + u] is the routing weight for column c, unique expert u.
+//   out_host[c * dim .. (c + 1) * dim - 1] is overwritten (zero-initialized).
+void inkling2_cpu_expert_eval_ncols(
+    inkling2_cpu_expert_t *ce,
+    ggml_type_t            exps_type,
+    int                    dim,
+    int                    ffn_dim,
+    float                  situ_beta,
+    float                  situ_linear_beta,
+    const float           *x_host,        // [ncols, dim]
+    int                    ncols,
+    int                    n_unique_miss,
+    const void *const     *miss_gu,       // [n_unique_miss]
+    const void *const     *miss_down,     // [n_unique_miss]
+    const float           *miss_scale_gu, // [n_unique_miss]
+    const float           *miss_scale_down,// [n_unique_miss]
+    const uint32_t        *col_mask,      // [n_unique_miss], bit c set iff col c uses expert u
+    const float           *col_w,         // [ncols * n_unique_miss], row-major [c * n_unique_miss + u]
+    float                 *out_host);     // [ncols, dim], zero-initialized
+
 // Reference NVFP4 row dequantization matching ggml dequantize_row_nvfp4 bit-for-bit.
 void inkling2_dequant_nvfp4_row(const void *src, float *dst, int n);
 
