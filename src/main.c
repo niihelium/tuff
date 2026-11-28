@@ -103,8 +103,22 @@ static void print_usage(const char *prog) {
 // getenv() is a linear scan of environ, so it is read exactly once and cached. The benign
 // race on first touch is harmless: every racing reader computes the same value.
 static int g_tuff_exact = -1;
-// --jobs mode re-reads TUFF_EXACT for every job (the job may set it).
-static void tuff_exact_reset(void) { g_tuff_exact = -1; }
+static int g_tuff_chunk_prefill = -1;
+// --jobs mode re-reads TUFF_EXACT / TUFF_CHUNK_PREFILL for every job (the job may set it).
+static void tuff_exact_reset(void) {
+    g_tuff_exact = -1;
+    g_tuff_chunk_prefill = -1;
+}
+
+static int chunk_prefill_enabled(void) {
+    int v = g_tuff_chunk_prefill;
+    if (v < 0) {
+        const char *e = getenv("TUFF_CHUNK_PREFILL");
+        v = (!e || e[0] == '\0' || strcmp(e, "0") != 0) ? 1 : 0;
+        g_tuff_chunk_prefill = v;
+    }
+    return v;
+}
 
 int tuff_exact(void) {
     int v = g_tuff_exact;
@@ -259,9 +273,22 @@ static double proc_age_sec(void) {
 // engines without forward_batch use the plain single-token loop (which is also the CUDA-graphed path).
 // TUFF_TIMING=1 prints one line with the time and tok/s.
 // ---------------------------------------------------------------------------------------------------------------
-static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks, int n, int pos0, int chunk, uint32_t vocab) {
+static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks, int n, int pos0, int chunk, bool prefill_batch_explicit, uint32_t vocab) {
     double t0 = tm_mono();
     int32_t last = toks[0];
+    const int cap = tuff_logit_capture_is_enabled() && vocab > 0;
+    if (!prefill_batch_explicit && n >= 16 && vt->engine_prefill != NULL && !cap && !tuff_exact() && chunk_prefill_enabled()) {
+        last = vt->engine_prefill(eng, toks, n, pos0);
+        if (last < 0) {
+            fprintf(stderr, "[Tuff] FATAL: engine_prefill failed (n=%d, pos0=%d)\n", n, pos0);
+            return -1;
+        }
+        if (g_tm_on) {
+            double dt = tm_mono() - t0;
+            fprintf(stderr, "[Tuff timing] prefill: %d tokens, chunked, %.3f s (%.1f tok/s)\n", n, dt, dt > 0 ? n / dt : 0.0);
+        }
+        return last;
+    }
     if (chunk > 8) chunk = 8;
     if (chunk < 2 || n < 2 || !vt->engine_forward_batch) {
         for (int i = 0; i < n; ++i) {
@@ -270,7 +297,6 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
         }
         chunk = 1;
     } else {
-        const int cap = tuff_logit_capture_is_enabled() && vocab > 0;
         float *rows = cap ? (float*)malloc((size_t)chunk * vocab * sizeof(float)) : NULL;
         if (cap && !rows) { fprintf(stderr, "[Tuff] FATAL: out of memory for prefill logits\n"); return -1; }
         int32_t am[8];
@@ -1621,6 +1647,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     // path was measured non-deterministic run to run), so the prompt goes token by token unless
     // --prefill-batch / LFM25_PREFILL_BATCH asks for the batch explicitly.
     const int prefill_batch = (cfg->arch == TUFF_ARCH_QWEN35MOE && !cfg->prefill_batch_explicit) ? 1 : cfg->prefill_batch;
+    const bool prefill_batch_explicit = cfg->prefill_batch_explicit;
     const bool tf_rollback = cfg->tf_rollback;
     const tuff_arch_t arch = cfg->arch;
     const int is_lfm = cfg->is_lfm;
@@ -1911,8 +1938,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         tuff_logit_capture_enable(1);
         int pos = 0;
         int32_t pred_token = prompt_tokens[0];
-        pred_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (pred_token < 0 && is_lfm) job_exit(3);
+        pred_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (pred_token < 0) job_exit(3);
         pos = n_prompt;
 
         tm_mark("prefill (prompt forward, incl. graph capture)");
@@ -2003,8 +2030,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_set_sampler(eng, &sampler_params);
         int pos = 0;
         int32_t curr_token = prompt_tokens[0];
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
 
         // The vector left behind by the last prompt forward is the one that selected the
@@ -2113,8 +2140,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_set_sampler(eng, &sampler_params);
         int pos = 0;
         int32_t curr_token = prompt_tokens[0];
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
         tm_mark("prefill (prompt forward, incl. graph capture)");
         if (lfm_spec) {
@@ -2196,8 +2223,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         int32_t *warmup_seq = (int32_t*)malloc((size_t)(n_prompt + n_warmup + 1) * sizeof(int32_t));
         memcpy(warmup_seq, prompt_tokens, (size_t)n_prompt * sizeof(int32_t));
 
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
         tm_mark("prefill (prompt forward, incl. graph capture)");
         if (lfm_spec) {

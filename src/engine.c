@@ -4,6 +4,7 @@
 #include "qwen_cpu_expert.h"
 #include "gpu.h"
 #include "tuff_exact.h"
+#include "tuff_moe_router.h"
 #include "moe_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -807,26 +808,14 @@ static void engine_set_draft(engine_t *eng, int32_t last_token, int pos, const f
 // Router top-k + softmax on the host, shared by the single-token path and the verify pass so
 // both run literally the same code.
 static void host_topk_softmax(const float *logits, int n_expert, int n_used, int *ti, float *tv) {
-    for (int k = 0; k < n_used; ++k) {
-        ti[k] = k;
-        tv[k] = logits[k];
-    }
-    for (int i = n_used; i < n_expert; ++i) {
-        float val = logits[i];
-        int min_pos = 0;
-        float min_val = tv[0];
-        for (int k = 1; k < n_used; ++k) {
-            if (tv[k] < min_val) {
-                min_val = tv[k];
-                min_pos = k;
-            }
-        }
-        if (val > min_val) {
-            tv[min_pos] = val;
-            ti[min_pos] = i;
-        }
-    }
-    softmax(tv, n_used);
+    const tuff_router_cfg_t cfg = {
+        .n_experts    = n_expert,
+        .top_k        = n_used,
+        .mode         = TUFF_ROUTER_SOFTMAX_TOPK_RENORM,
+        .weight_scale = 1.0f,
+        .renorm       = 1,
+    };
+    tuff_moe_router_topk(&cfg, logits, NULL, ti, tv);
 }
 
 // Cache-invariant MoE (default; TUFF_MISS_LEGACY=1 restores the old AVX2 q8_K misses and the
@@ -1688,28 +1677,7 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
         dump_f32("ffn_moe_logits", (int)l, router_logits, n_expert);
 
         double ttopk0 = omp_get_wtime();
-        for (uint32_t k = 0; k < n_expert_used; ++k) {
-            top_indices[k] = (int)k;
-            top_values[k] = router_logits[k];
-        }
-
-        for (uint32_t i = n_expert_used; i < n_expert; ++i) {
-            float val = router_logits[i];
-            uint32_t min_pos = 0;
-            float min_val = top_values[0];
-            for (uint32_t k = 1; k < n_expert_used; ++k) {
-                if (top_values[k] < min_val) {
-                    min_val = top_values[k];
-                    min_pos = k;
-                }
-            }
-            if (val > min_val) {
-                top_values[min_pos] = val;
-                top_indices[min_pos] = (int)i;
-            }
-        }
-
-        softmax(top_values, (int)n_expert_used);
+        host_topk_softmax(router_logits, (int)n_expert, (int)n_expert_used, top_indices, top_values);
         dump_f32("ffn_moe_weights", (int)l, top_values, n_expert_used);
         {
             int *sel = (int*)malloc(n_expert_used * sizeof(int));
@@ -1997,6 +1965,154 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
     free(logits);
     eng->t_total += omp_get_wtime() - t_token;
     return best_token;
+}
+
+int32_t engine_prefill(engine_t *eng, const int32_t *tokens, int n, int pos0) {
+    if (!eng || !eng->model || !tokens || n <= 0) return -1;
+    model_t *m = eng->model;
+    const uint32_t dim = m->embedding_length;
+    const uint32_t vocab_size = m->vocab_size;
+    const float eps = m->rms_norm_eps;
+
+    if (pos0 < 0 || pos0 + n > eng->max_seq_len) {
+        fprintf(stderr, "[FATAL ERROR] engine_prefill: position range [%d, %d) out of bounds (max_seq_len=%d)\n",
+                pos0, pos0 + n, eng->max_seq_len);
+        exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || (uint32_t)tokens[i] >= vocab_size) {
+            fprintf(stderr, "[FATAL ERROR] Invalid/garbage token ID %d (vocab size: %u)!\n", tokens[i], vocab_size);
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    const char *cp_env = getenv("TUFF_CHUNK_PREFILL");
+    const int chunk_enabled = !(cp_env && cp_env[0] == '0');
+    const int n_layers = (int)(m->block_count - m->nextn_predict_layers);
+    const int head_dim = m->key_length ? (int)m->key_length : ((int)dim / (int)m->head_count);
+
+    const int can_chunk = chunk_enabled &&
+                          (n >= 16) &&
+                          (n_layers > 0) &&
+                          !tuff_exact() &&
+                          gpu_expert_cache_active() &&
+                          !cpu_delta_flag() &&
+                          !cpu_attn_flag() &&
+                          !getenv("TUFF_DUMP_DIR") &&
+                          (m->ssm_head_k_dim == 128) &&
+                          (m->ssm_head_v_dim == 128) &&
+                          (m->ssm_conv_kernel <= 8) &&
+                          (head_dim == 128 || head_dim == 256);
+
+    if (can_chunk) {
+        int chunk_cap = 2048;
+        const char *cs = getenv("TUFF_PREFILL_CHUNK");
+        if (cs && cs[0] != '\0') chunk_cap = atoi(cs);
+        if (chunk_cap < 16) chunk_cap = 16;
+        if (chunk_cap > 2048) chunk_cap = 2048;
+        if (n < chunk_cap) chunk_cap = n;
+
+        engine_settle(eng);
+        gpu_expert_cache_bgfill_poll();
+        gpu_expert_cache_sync();
+
+        gpu_prefill_ctx_t *pctx = NULL;
+        for (int try_cap = chunk_cap; try_cap >= 64; try_cap /= 2) {
+            pctx = gpu_prefill_ctx_create(m, try_cap, eng->max_seq_len);
+            if (pctx) {
+                chunk_cap = try_cap;
+                break;
+            }
+            if (try_cap == 64) break;
+        }
+        if (!pctx) {
+            fprintf(stderr, "[PREFILL] WARNING: qwen35moe chunked prefill alloc failed; falling back to token-by-token\n");
+        } else if (getenv("TUFF_TIMING") && getenv("TUFF_TIMING")[0] == '1') {
+            fprintf(stderr, "[PREFILL] qwen35moe: n=%d chunk_cap=%d\n", n, chunk_cap);
+        }
+        if (pctx) {
+            const double t0 = omp_get_wtime();
+            const uint64_t tok0 = gpu_expert_cache_get_token();
+            int last_c = 0;
+            int rc = 0;
+            int failed_p = 0;
+
+            for (int p = 0; p < n; p += chunk_cap) {
+                int c = n - p;
+                if (c > chunk_cap) c = chunk_cap;
+                rc = gpu_prefill_chunk_run(pctx, m, tokens + p, c, pos0 + p, eng->max_seq_len, tok0 + (uint64_t)p);
+                if (rc != 0) {
+                    failed_p = p;
+                    break;
+                }
+                last_c = c;
+            }
+
+            if (rc == 0) {
+                gpu_prefill_copy_last_to_res_x(pctx, last_c, (int)dim);
+                gpu_prefill_ctx_free(pctx);
+
+                if (eng->hist_tokens) {
+                    for (int i = 0; i < n; ++i) engine_hist_append(eng, tokens[i]);
+                }
+
+                float *d_res_x = gpu_get_d_res_x();
+                const float *d_norm_x = gpu_get_d_norm_x();
+                int32_t best_token = 0;
+
+                if (eng->sampler.params.temp <= 0.0f) {
+                    float *capture_ptr = NULL;
+                    float *captured_logits = NULL;
+                    if (tuff_logit_capture_is_enabled() || dbg_logits_flag()) {
+                        captured_logits = (float*)malloc((size_t)vocab_size * sizeof(float));
+                        capture_ptr = captured_logits;
+                    }
+                    if (!tuff_exact() && mmvq_dual_enabled()) {
+                        best_token = gpu_fused_output_norm_quant_argmax_dev(
+                            &m->output_weight, d_res_x, (const float*)m->output_norm.dev,
+                            (int)dim, (int)vocab_size, eps, capture_ptr);
+                    } else {
+                        gpu_rms_norm_dev((float*)d_norm_x, d_res_x, (const float*)m->output_norm.dev, (int)dim, eps);
+                        best_token = gpu_output_argmax_dev(&m->output_weight, d_norm_x, (int)dim, (int)vocab_size, capture_ptr);
+                    }
+                    if (capture_ptr) {
+                        tuff_logit_capture(capture_ptr, vocab_size);
+                        free(captured_logits);
+                    }
+                    sampler_accept_token(&eng->sampler, best_token);
+                } else {
+                    if (!eng->host_logits) {
+                        eng->host_logits = (float*)malloc((size_t)vocab_size * sizeof(float));
+                    }
+                    if (!tuff_exact() && mmvq_dual_enabled()) {
+                        gpu_fused_output_norm_quant_logits_dev(
+                            &m->output_weight, d_res_x, (const float*)m->output_norm.dev,
+                            (int)dim, (int)vocab_size, eps, eng->host_logits);
+                    } else {
+                        gpu_rms_norm_dev((float*)d_norm_x, d_res_x, (const float*)m->output_norm.dev, (int)dim, eps);
+                        gpu_output_logits_dev(&m->output_weight, d_norm_x, (int)dim, (int)vocab_size, eng->host_logits);
+                    }
+                    if (tuff_logit_capture_is_enabled() || dbg_logits_flag()) {
+                        tuff_logit_capture(eng->host_logits, vocab_size);
+                    }
+                    best_token = sampler_sample(&eng->sampler, eng->host_logits, (int32_t)vocab_size);
+                }
+
+                engine_set_draft(eng, best_token, pos0 + n - 1, d_res_x);
+                gpu_expert_cache_set_token(tok0 + (uint64_t)n);
+                eng->t_total += omp_get_wtime() - t0;
+                return best_token;
+            }
+            gpu_prefill_ctx_free(pctx);
+            if (failed_p > 0) return -1;
+        }
+    }
+
+    int32_t last = -1;
+    for (int i = 0; i < n; ++i) {
+        last = engine_forward_token(eng, tokens[i], pos0 + i);
+    }
+    return last;
 }
 
 void engine_free(engine_t *eng) {
@@ -2292,9 +2408,10 @@ prefill_result_t engine_prefill_with_cache(engine_t *eng, engine_prefix_cache_t 
         cache->tokens = (int32_t*)realloc(cache->tokens, (size_t)cache->cap_tokens * sizeof(int32_t));
     }
 
-    for (int i = match_len; i < n_prompt; ++i) {
-        curr_token = engine_forward_token(eng, prompt_tokens[i], pos++);
-        cache->tokens[i] = prompt_tokens[i];
+    if (n_prompt > match_len) {
+        curr_token = engine_prefill(eng, prompt_tokens + match_len, n_prompt - match_len, match_len);
+        memcpy(cache->tokens + match_len, prompt_tokens + match_len, (size_t)(n_prompt - match_len) * sizeof(int32_t));
+        pos = n_prompt;
     }
     cache->n_tokens = pos;
     double t1 = omp_get_wtime();
@@ -2397,17 +2514,7 @@ __attribute__((unused)) static void verify_moe_stage_n2(engine_t *eng, uint32_t 
     for (int c = 0; c < 2; ++c) {
         int   *ti = top_idx[c];
         float *tv = top_val[c];
-        for (uint32_t k = 0; k < n_expert_used; ++k) { ti[k] = (int)k; tv[k] = rl[c][k]; }
-        for (uint32_t i = n_expert_used; i < n_expert; ++i) {
-            float val = rl[c][i];
-            uint32_t min_pos = 0;
-            float min_val = tv[0];
-            for (uint32_t k = 1; k < n_expert_used; ++k) {
-                if (tv[k] < min_val) { min_val = tv[k]; min_pos = k; }
-            }
-            if (val > min_val) { tv[min_pos] = val; ti[min_pos] = (int)i; }
-        }
-        softmax(tv, (int)n_expert_used);
+        host_topk_softmax(rl[c], (int)n_expert, (int)n_expert_used, ti, tv);
 
         n_batch[c] = 0; n_miss[c] = 0;
         for (uint32_t k = 0; k < n_expert_used; ++k) {
@@ -2648,23 +2755,7 @@ static void verify_moe_stage_batch(engine_t *eng, uint32_t l, model_layer_t *lay
 
     for (int c = 0; c < n; ++c) {
         const float *rlogits = eng->router_logits_batch + (size_t)c * n_expert;
-        for (uint32_t k = 0; k < n_expert_used; ++k) {
-            top_idx[c][k] = (int)k;
-            top_val[c][k] = rlogits[k];
-        }
-        for (uint32_t i = n_expert_used; i < n_expert; ++i) {
-            float val = rlogits[i];
-            uint32_t min_pos = 0;
-            float min_val = top_val[c][0];
-            for (uint32_t k = 1; k < n_expert_used; ++k) {
-                if (top_val[c][k] < min_val) { min_val = top_val[c][k]; min_pos = k; }
-            }
-            if (val > min_val) {
-                top_val[c][min_pos] = val;
-                top_idx[c][min_pos] = (int)i;
-            }
-        }
-        softmax(top_val[c], (int)n_expert_used);
+        host_topk_softmax(rlogits, (int)n_expert, (int)n_expert_used, top_idx[c], top_val[c]);
 
         if (pol) {
             moe_policy_observe(pol, (int)l, top_idx[c], (int)n_expert_used);

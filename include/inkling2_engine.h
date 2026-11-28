@@ -198,6 +198,7 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
 void               inkling2_engine_free(inkling2_engine_t *eng);
 void               inkling2_engine_set_sampler(inkling2_engine_t *eng, const sampler_params_t *params);
 int32_t            inkling2_engine_forward_token(inkling2_engine_t *eng, int32_t token, int pos);
+int32_t            inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, int n, int pos0);
 int                inkling2_engine_forward_batch(inkling2_engine_t *eng, const int32_t *tokens, int n, int pos0,
                                                  int32_t *argmax_out, float *logits_out);
 int                inkling2_engine_rollback(inkling2_engine_t *eng, int n_keep);

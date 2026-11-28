@@ -80,6 +80,7 @@ struct inkling2_expert_cache {
     int     layer_pool[INKLING2_MAX_LAYERS];
     size_t  layer_gu_bytes[INKLING2_MAX_LAYERS];
     size_t  layer_down_bytes[INKLING2_MAX_LAYERS];
+    int     prefill_layer_slots[INKLING2_MAX_LAYERS];
 
     int      *slot_of;       // [n_layers * n_experts] -> pool-local slot, or -1
     int       slot_of_pinned;
@@ -694,7 +695,7 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     size_t free_bytes = 0, total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-    uint64_t headroom_mb = 224;
+    uint64_t headroom_mb = 336;
     (void)parse_env_u64("INKLING2_VRAM_HEADROOM_MB", &headroom_mb);
     size_t headroom_bytes = (size_t)headroom_mb << 20;
     size_t budget = (free_bytes > headroom_bytes) ? (free_bytes - headroom_bytes) : 0;
@@ -1055,6 +1056,70 @@ void inkling2_expert_cache_admit(
         }
         issued++;
     }
+}
+
+void inkling2_expert_cache_populate_from_dev(
+    inkling2_expert_cache_t *c,
+    int                      phys_layer,
+    int                      exp_id,
+    const void              *d_gu,
+    const void              *d_down,
+    cudaStream_t             stream)
+{
+    if (!c || phys_layer < 0 || phys_layer >= c->n_layers || exp_id < 0 || exp_id >= c->n_experts || !d_gu || !d_down) {
+        return;
+    }
+
+    const int pool_id = c->layer_pool[phys_layer];
+    cache_pool_t *pool = &c->pools[pool_id];
+    if (pool->n_slots <= 0 || pool->n_used >= pool->n_slots) return;
+
+    const int key = phys_layer * c->n_experts + exp_id;
+    if (c->slot_of[key] >= 0) return;
+
+    int cap = 0;
+    if (pool_id == 0) {
+        const int loop_start = (int)c->model->loop_start;
+        const int loop_end   = (int)c->model->loop_end;
+        const int n_loop     = loop_end - loop_start;
+        if (n_loop > 0 && (phys_layer < loop_start || phys_layer >= loop_end)) {
+            return;
+        }
+        int denom = n_loop;
+        if (denom <= 0) {
+            for (int l = 0; l < c->n_layers; ++l) {
+                if (c->layer_pool[l] == 0) denom++;
+            }
+        }
+        cap = (denom > 0) ? ((pool->n_slots + denom - 1) / denom) : 0;
+    } else {
+        int denom = 0;
+        for (int l = 0; l < c->n_layers; ++l) {
+            if (c->layer_pool[l] == 1) denom++;
+        }
+        cap = (denom > 0) ? ((pool->n_slots + denom - 1) / denom) : 0;
+    }
+    if (c->prefill_layer_slots[phys_layer] >= cap) return;
+
+    const int slot = pick_free_slot(c, pool);
+    if (slot < 0) return;
+
+    const size_t gu_bytes = c->layer_gu_bytes[phys_layer];
+    const size_t dn_bytes = c->layer_down_bytes[phys_layer];
+    char *dst_gu = pool->d_gu   + (size_t)slot * pool->gu_stride;
+    char *dst_dn = pool->d_down + (size_t)slot * pool->down_stride;
+
+    CUDA_CHECK(cudaMemcpyAsync(dst_gu, d_gu, gu_bytes, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(dst_dn, d_down, dn_bytes, cudaMemcpyDeviceToDevice, stream));
+
+    pool->n_used++;
+    pool->slot_key[slot]      = key;
+    c->slot_of[key]           = slot;
+    pool->slot_prot[slot]     = c->tick;
+    pool->slot_pending[slot]  = 0;
+    pool->slot_fill_seq[slot] = 0;
+    pool->admitted++;
+    c->prefill_layer_slots[phys_layer]++;
 }
 
 typedef struct {

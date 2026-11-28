@@ -9,19 +9,17 @@
 #endif
 
 #include "inkling2_cpu_expert.h"
+#include "tuff_cpu_pool.h"
 #include "tuff_exact.h"
 
 #include <assert.h>
 #include <immintrin.h>
 #include <math.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 static int g_cpu_nta = 1;
 static pthread_once_t g_cpu_nta_once = PTHREAD_ONCE_INIT;
@@ -870,7 +868,7 @@ static inline float eval_situ(float g, float u, float beta, float lbeta) {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent worker thread pool (same spin-then-condvar design as qwen_cpu_expert)
+// Persistent worker thread pool (shared tuff_cpu_pool)
 // ---------------------------------------------------------------------------
 
 #define INK_CHUNK_ROWS 32
@@ -910,31 +908,11 @@ typedef struct {
 } ink_cjob_t;
 
 typedef struct {
-    ink_cjob_t jobs[INK_EVAL_BATCH];
+    const ink_cjob_t *jobs;
     int njobs;
-} ink_cdesc_t;
-
-typedef struct ink_cpool ink_cpool_t;
-
-typedef struct {
-    ink_cpool_t *pool;
-    int cpu_id;
-} ink_worker_arg_t;
-
-struct ink_cpool {
-    pthread_t *th;
-    ink_worker_arg_t wargs[64];
-    int nth;
-    ink_cdesc_t desc[2];
-    int par;
-    atomic_uint_fast64_t ctl;
-    atomic_int done;
-    atomic_int quit;
-    atomic_int sleepers;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    long spin_ns;
-};
+    int ntasks;
+    atomic_int next_task;
+} ink_dispatch_ctx_t;
 
 static void run_gate_up_situ_1col(
         const ink_cjob_t *jb, int r0, int r1,
@@ -986,10 +964,10 @@ static void run_down_1col(
     }
 }
 
-static void run_task(const ink_cdesc_t *d, int t) {
-    int j = d->njobs - 1;
-    while (j > 0 && d->jobs[j].first_task > t) --j;
-    const ink_cjob_t *jb = &d->jobs[j];
+static void run_task(const ink_cjob_t *jobs, int njobs, int t) {
+    int j = njobs - 1;
+    while (j > 0 && jobs[j].first_task > t) --j;
+    const ink_cjob_t *jb = &jobs[j];
     const int r0 = (t - jb->first_task) * INK_CHUNK_ROWS;
     int r1 = r0 + INK_CHUNK_ROWS;
     if (r1 > jb->rows) r1 = jb->rows;
@@ -1043,248 +1021,31 @@ static void run_task(const ink_cdesc_t *d, int t) {
     }
 }
 
-static int drain(ink_cpool_t *p) {
-    int n = 0;
+static void ink_cpool_worker_fn(int tid, int nthreads, void *ctx) {
+    (void)tid;
+    (void)nthreads;
+    ink_dispatch_ctx_t *d = (ink_dispatch_ctx_t *)ctx;
     for (;;) {
-        uint64_t v = atomic_load_explicit(&p->ctl, memory_order_acquire);
-        uint32_t idx = (uint32_t)(v & 0xffffffffu);
-        uint32_t nt  = (uint32_t)((v >> 32) & 0xffffu);
-        if (idx >= nt) return n;
-        v = atomic_fetch_add_explicit(&p->ctl, 1, memory_order_acq_rel);
-        idx = (uint32_t)(v & 0xffffffffu);
-        nt  = (uint32_t)((v >> 32) & 0xffffu);
-        if (idx >= nt) continue;
-        run_task(&p->desc[(v >> 48) & 1], (int)idx);
-        atomic_fetch_add_explicit(&p->done, 1, memory_order_acq_rel);
-        ++n;
+        int t = atomic_fetch_add_explicit(&d->next_task, 1, memory_order_relaxed);
+        if (t >= d->ntasks) break;
+        run_task(d->jobs, d->njobs, t);
     }
 }
 
-static long now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000000000L + ts.tv_nsec;
-}
-
-#ifdef __linux__
-typedef struct {
-    int pkg_id;
-    int core_id;
-} ink_phys_key_t;
-
-// Discover distinct physical core CPU IDs via sysfs topology deduplication,
-// falling back to even CPU IDs / 0..n-1. Returns physical core count (>= 1).
-static int discover_physical_cpus(int *out_cpus, int cap, int *out_n_listed) {
-    cpu_set_t allowed;
-    int has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
-
-    long nconf = sysconf(_SC_NPROCESSORS_CONF);
-    long nonln = sysconf(_SC_NPROCESSORS_ONLN);
-    int max_cpu = (int)(nconf > 0 ? nconf : (nonln > 0 ? nonln : 1));
-    if (max_cpu > CPU_SETSIZE) max_cpu = CPU_SETSIZE;
-    if (max_cpu > 1024) max_cpu = 1024;
-
-    ink_phys_key_t seen[1024];
-    int extra_cpus[1024];
-    int n_phys = 0;
-    int n_extra = 0;
-    int n_topo_ok = 0;
-
-    for (int cpu = 0; cpu < max_cpu; ++cpu) {
-        if (has_allowed && !CPU_ISSET(cpu, &allowed)) continue;
-
-        char path[128];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", cpu);
-        FILE *fo = fopen(path, "r");
-        if (fo) {
-            int online = 1;
-            if (fscanf(fo, "%d", &online) == 1 && online == 0) {
-                fclose(fo);
-                continue;
-            }
-            fclose(fo);
-        }
-
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
-        FILE *fc = fopen(path, "r");
-        if (!fc) continue;
-        int core_id = -1;
-        int ok = (fscanf(fc, "%d", &core_id) == 1);
-        fclose(fc);
-        if (!ok || core_id < 0) continue;
-
-        int pkg_id = 0;
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
-        FILE *fp = fopen(path, "r");
-        if (fp) {
-            if (fscanf(fp, "%d", &pkg_id) != 1) pkg_id = 0;
-            fclose(fp);
-        }
-
-        n_topo_ok++;
-        int dup = 0;
-        for (int k = 0; k < n_phys; ++k) {
-            if (seen[k].pkg_id == pkg_id && seen[k].core_id == core_id) {
-                dup = 1;
-                break;
-            }
-        }
-        if (!dup) {
-            seen[n_phys].pkg_id = pkg_id;
-            seen[n_phys].core_id = core_id;
-            if (out_cpus && n_phys < cap) {
-                out_cpus[n_phys] = cpu;
-            }
-            n_phys++;
-        } else if (n_extra < 1024) {
-            extra_cpus[n_extra++] = cpu;
-        }
-    }
-
-    if (n_topo_ok > 0 && n_phys > 0) {
-        int listed = (n_phys < cap) ? n_phys : cap;
-        if (out_cpus) {
-            for (int i = 0; i < n_extra && listed < cap; ++i) {
-                out_cpus[listed++] = extra_cpus[i];
-            }
-        }
-        if (out_n_listed) *out_n_listed = listed;
-        return n_phys;
-    }
-
-    // Fallback: prefer even CPU IDs, then odd / 0..n-1.
-    int n_onln = (int)(nonln > 0 ? nonln : 1);
-    if (n_onln > max_cpu) n_onln = max_cpu;
-    int listed = 0;
-    if (out_cpus) {
-        for (int pass = 0; pass < 2 && listed < cap; ++pass) {
-            for (int cpu = pass; cpu < max_cpu && listed < cap; cpu += 2) {
-                if (has_allowed && !CPU_ISSET(cpu, &allowed)) continue;
-                out_cpus[listed++] = cpu;
-            }
-        }
-        if (listed == 0) {
-            for (int cpu = 0; cpu < n_onln && listed < cap; ++cpu) {
-                out_cpus[listed++] = cpu;
-            }
-        }
-    }
-    if (out_n_listed) *out_n_listed = listed;
-    int est_phys = (n_onln >= 2) ? ((n_onln + 1) / 2) : 1;
-    return est_phys > 0 ? est_phys : 1;
-}
-#endif
-
-static void *pool_worker(void *arg) {
-    ink_worker_arg_t *warg = (ink_worker_arg_t *)arg;
-    ink_cpool_t *p = warg->pool;
-#ifdef __linux__
-    if (warg->cpu_id >= 0 && warg->cpu_id < CPU_SETSIZE) {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(warg->cpu_id, &cpuset);
-        (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
-    }
-#endif
-    long idle_since = now_ns();
-    unsigned spins = 0;
-    for (;;) {
-        if (atomic_load(&p->quit)) break;
-        if (drain(p) > 0) {
-            idle_since = now_ns();
-            spins = 0;
-            continue;
-        }
-        _mm_pause();
-        if ((++spins & 255u) != 0) continue;
-        if (now_ns() - idle_since < p->spin_ns) continue;
-        pthread_mutex_lock(&p->mu);
-        atomic_fetch_add(&p->sleepers, 1);
-        for (;;) {
-            uint64_t v = atomic_load(&p->ctl);
-            if (atomic_load(&p->quit) ||
-                (uint32_t)(v & 0xffffffffu) < (uint32_t)((v >> 32) & 0xffffu)) {
-                break;
-            }
-            pthread_cond_wait(&p->cv, &p->mu);
-        }
-        atomic_fetch_sub(&p->sleepers, 1);
-        pthread_mutex_unlock(&p->mu);
-        idle_since = now_ns();
-    }
-    return NULL;
-}
-
-static ink_cpool_t *pool_create(int nthreads, const int *cpu_ids, int n_cpu_ids) {
-    ink_cpool_t *p = (ink_cpool_t *)calloc(1, sizeof(*p));
-    if (!p) return NULL;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
-    const char *e = getenv("TUFF_CPU_SPIN_US");
-    p->spin_ns = (e && *e ? atol(e) : 2000) * 1000L;
-    atomic_init(&p->ctl, 0);
-    atomic_init(&p->done, 0);
-    atomic_init(&p->quit, 0);
-    atomic_init(&p->sleepers, 0);
-    p->nth = nthreads > 1 ? nthreads - 1 : 0;
-    if (p->nth > 64) p->nth = 64;
-    p->th = (pthread_t *)calloc((size_t)p->nth + 1, sizeof(pthread_t));
-    if (!p->th) {
-        pthread_mutex_destroy(&p->mu);
-        pthread_cond_destroy(&p->cv);
-        free(p);
-        return NULL;
-    }
-    int started = 0;
-    for (int i = 0; i < p->nth; ++i) {
-        p->wargs[started].pool = p;
-        p->wargs[started].cpu_id = (cpu_ids && n_cpu_ids > 0) ? cpu_ids[(i + 1) % n_cpu_ids] : -1;
-        if (pthread_create(&p->th[started], NULL, pool_worker, &p->wargs[started]) == 0) {
-            started++;
-        }
-    }
-    p->nth = started;
-    return p;
-}
-
-static void pool_free(ink_cpool_t *p) {
-    if (!p) return;
-    atomic_store(&p->quit, 1);
-    pthread_mutex_lock(&p->mu);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < p->nth; ++i) {
-        pthread_join(p->th[i], NULL);
-    }
-    free(p->th);
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv);
-    free(p);
-}
-
-static void pool_run(ink_cpool_t *p, const ink_cjob_t *jobs, int njobs) {
+static void dispatch_jobs(tuff_cpool_t *p, ink_cjob_t *jobs, int njobs) {
     if (njobs <= 0) return;
-    ink_cdesc_t *d = &p->desc[p->par ^ 1];
     int nt = 0;
     for (int j = 0; j < njobs; ++j) {
-        d->jobs[j] = jobs[j];
-        d->jobs[j].first_task = nt;
+        jobs[j].first_task = nt;
         nt += (jobs[j].rows + INK_CHUNK_ROWS - 1) / INK_CHUNK_ROWS;
     }
-    d->njobs = njobs;
     if (nt == 0) return;
-    p->par ^= 1;
-    atomic_store(&p->done, 0);
-    atomic_store_explicit(&p->ctl, ((uint64_t)p->par << 48) | ((uint64_t)nt << 32), memory_order_seq_cst);
-    if (atomic_load(&p->sleepers) > 0) {
-        pthread_mutex_lock(&p->mu);
-        pthread_cond_broadcast(&p->cv);
-        pthread_mutex_unlock(&p->mu);
-    }
-    drain(p);
-    while (atomic_load_explicit(&p->done, memory_order_acquire) < nt) {
-        _mm_pause();
-    }
+    ink_dispatch_ctx_t ctx;
+    ctx.jobs = jobs;
+    ctx.njobs = njobs;
+    ctx.ntasks = nt;
+    atomic_init(&ctx.next_task, 0);
+    tuff_cpool_run(p, ink_cpool_worker_fn, &ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,7 +1053,7 @@ static void pool_run(ink_cpool_t *p, const ink_cjob_t *jobs, int njobs) {
 // ---------------------------------------------------------------------------
 
 struct inkling2_cpu_expert {
-    ink_cpool_t *pool;
+    tuff_cpool_t *pool;
     int nthreads;
     int cap_dim;
     int cap_ffn;
@@ -1353,16 +1114,6 @@ inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn
     ensure_ue4m3_lut();
     (void)cpu_nta_enabled();
 
-    int phys_cpus[1024];
-    int n_cpu_ids = 0;
-    int phys_cores = 1;
-#ifdef __linux__
-    phys_cores = discover_physical_cpus(phys_cpus, 1024, &n_cpu_ids);
-#else
-    long onln = sysconf(_SC_NPROCESSORS_ONLN);
-    phys_cores = (onln > 0) ? (int)onln : 1;
-#endif
-
     if (nthreads <= 0) {
         const char *e = getenv("INKLING2_CPU_THREADS");
         if (!e || !*e) {
@@ -1370,12 +1121,14 @@ inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn
         }
         if (e && *e) {
             nthreads = atoi(e);
+            if (nthreads < 1) nthreads = 1;
+            if (nthreads > 64) nthreads = 64;
         } else {
-            nthreads = phys_cores <= 8 ? phys_cores : 8;
+            nthreads = 0;
         }
+    } else if (nthreads > 64) {
+        nthreads = 64;
     }
-    if (nthreads < 1) nthreads = 1;
-    if (nthreads > 64) nthreads = 64;
 
     inkling2_cpu_expert_t *ce = (inkling2_cpu_expert_t *)calloc(1, sizeof(*ce));
     if (!ce) return NULL;
@@ -1394,19 +1147,19 @@ inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn
     }
 
     const char *aff_env = getenv("INKLING2_CPU_AFFINITY");
-    const int use_affinity = (!aff_env || !*aff_env || atoi(aff_env) != 0);
-    ce->pool = pool_create(nthreads, use_affinity ? phys_cpus : NULL, use_affinity ? n_cpu_ids : 0);
+    const int use_affinity = (!aff_env || !*aff_env || atoi(aff_env) != 0) ? 1 : 0;
+    ce->pool = tuff_cpool_create(nthreads, use_affinity);
     if (!ce->pool) {
         inkling2_cpu_expert_free(ce);
         return NULL;
     }
-    ce->nthreads = ce->pool->nth + 1;
+    ce->nthreads = tuff_cpool_threads(ce->pool);
     return ce;
 }
 
 void inkling2_cpu_expert_free(inkling2_cpu_expert_t *ce) {
     if (!ce) return;
-    pool_free(ce->pool);
+    tuff_cpool_destroy(ce->pool);
     free(ce->act_buf);
     free(ce->down_buf);
     free(ce->xq8_buf);
@@ -1490,7 +1243,7 @@ void inkling2_cpu_expert_eval(
             jobs[k].situ_linear_beta = situ_linear_beta;
             jobs[k].first_task       = 0;
         }
-        pool_run(ce->pool, jobs, batch_n);
+        dispatch_jobs(ce->pool, jobs, batch_n);
 
         // Phase 2: Down matvec -> down_buf[k * dim]
         for (int k = 0; k < batch_n; ++k) {
@@ -1512,7 +1265,7 @@ void inkling2_cpu_expert_eval(
             jobs[k].situ_linear_beta = 0.0f;
             jobs[k].first_task       = 0;
         }
-        pool_run(ce->pool, jobs, batch_n);
+        dispatch_jobs(ce->pool, jobs, batch_n);
 
         // Phase 3: Weighted sum into out_host
         for (int k = 0; k < batch_n; ++k) {
@@ -1671,7 +1424,7 @@ void inkling2_cpu_expert_eval_ncols(
         if (n_jobs == 0) break;
 
         // Phase 1: Gate + Up matvec + SiTU activation across all active (expert, col) pairs
-        pool_run(ce->pool, jobs, n_jobs);
+        dispatch_jobs(ce->pool, jobs, n_jobs);
 
         // Phase 2: Down matvec across all active (expert, col) pairs
         for (int bi = 0; bi < n_jobs; ++bi) {
@@ -1704,7 +1457,7 @@ void inkling2_cpu_expert_eval_ncols(
                 jb->dst_q8s[j] = NULL;
             }
         }
-        pool_run(ce->pool, jobs, n_jobs);
+        dispatch_jobs(ce->pool, jobs, n_jobs);
 
         // Phase 3: Weighted sum into out_host[c * dim + r]
         for (int bi = 0; bi < n_jobs; ++bi) {

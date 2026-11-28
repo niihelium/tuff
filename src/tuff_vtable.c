@@ -68,6 +68,7 @@ static const engine_vtable_t q35_engine_vtable = {
     .engine_forward_token   = q35_vt_forward,
     .engine_forward_batch   = q35_vt_forward_batch,
     .engine_rollback        = NULL,
+    .engine_prefill         = NULL,
 };
 
 // -----------------------------------------------------------------------------
@@ -138,6 +139,10 @@ static int vtable_qwen_engine_rollback(void *engine, int n_keep) {
     return engine_rollback((engine_t*)engine, n_keep);
 }
 
+static int32_t vtable_qwen_engine_prefill(void *engine, const int32_t *tokens, int n, int pos0) {
+    return engine_prefill((engine_t*)engine, tokens, n, pos0);
+}
+
 static const engine_vtable_t qwen_engine_vtable = {
     .arch                   = TUFF_ARCH_QWEN35MOE,
     .name                   = "qwen35moe",
@@ -156,6 +161,7 @@ static const engine_vtable_t qwen_engine_vtable = {
     .engine_forward_token   = vtable_qwen_engine_forward_token,
     .engine_forward_batch   = vtable_qwen_engine_forward_batch,
     .engine_rollback        = vtable_qwen_engine_rollback,
+    .engine_prefill         = vtable_qwen_engine_prefill,
 };
 
 const engine_vtable_t* tuff_get_vtable(tuff_arch_t arch) {

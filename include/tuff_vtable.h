@@ -55,6 +55,10 @@ typedef struct engine_vtable {
     int             (*engine_forward_batch)(void *engine, const int32_t *tokens, int n, int pos0,
                                             int32_t *argmax_out, float *logits_out /* nullable, [n*vocab] host */);
     int             (*engine_rollback)(void *engine, int n_keep);
+
+    // Optional (NULL on architectures without a chunked prefill): high-throughput chunked prompt prefill.
+    // Processes tokens[0..n) at positions pos0..pos0+n-1 and returns the sampled/greedy next token, or -1 on error.
+    int32_t         (*engine_prefill)(void *eng, const int32_t *tokens, int n, int pos0);
 } engine_vtable_t;
 
 // VTable registry getters

@@ -349,6 +349,29 @@ void inkling2_attn_f32_ncols(
     int          pos0,
     int          ncols);
 
+// Chunked prefill causal attention across arbitrary `ncols` tokens (attends before writing F16 KV cache
+// so SWA ring wraparound never clobbers earlier columns in the chunk).
+void inkling2_attn_prefill_f32(
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    const float *d_r,
+    const float *d_rel_bias,
+    const float *d_sinks,
+    const float *d_gate,
+    void        *d_k_cache,
+    void        *d_v_cache,
+    float       *d_out,
+    int          n_head,
+    int          n_kv,
+    int          head_dim,
+    int          n_rel,
+    int          n_extent,
+    int          kv_cap,
+    int          is_swa,
+    int          pos0,
+    int          ncols);
+
 // Device-pointer variant of `inkling2_attn_f32_ncols` (graph-capturable):
 // reads `*d_pos0` on device in both decode and KV write kernels.
 void inkling2_attn_f32_ncols_dev(

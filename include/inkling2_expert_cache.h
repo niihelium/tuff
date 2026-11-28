@@ -58,6 +58,15 @@ void inkling2_expert_cache_admit(
     int                      n_miss,
     int                      max_inflight);
 
+// Populate an unused decode cache slot via D2D copy from an already-staged device expert.
+void inkling2_expert_cache_populate_from_dev(
+    inkling2_expert_cache_t *c,
+    int                      phys_layer,
+    int                      exp_id,
+    const void              *d_gu,
+    const void              *d_down,
+    cudaStream_t             stream);
+
 // Query device pointers for a valid cache slot in `phys_layer`.
 void inkling2_expert_cache_slot_ptrs(
     const inkling2_expert_cache_t *c,

@@ -5,41 +5,10 @@
 #include "inkling2_gpu.h"
 #include "cuda_check.h"
 #include <cuda_runtime.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <sys/mman.h>
-
-static void advise_gguf_thp(const gguf_context_t *gguf) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (!gguf || !gguf->mmap_addr || gguf->file_size == 0) return;
-    const char *no_thp = getenv("INKLING2_NO_THP");
-    if (no_thp && *no_thp && strcmp(no_thp, "0") != 0) return;
-
-    const uintptr_t hp_align = (uintptr_t)2u << 20; // 2 MiB
-    const uintptr_t raw_beg = (uintptr_t)gguf->mmap_addr;
-    const uintptr_t raw_end = raw_beg + (uintptr_t)gguf->file_size;
-    if (raw_end <= raw_beg) return;
-
-    // Align inward to 2 MiB so VM_HUGEPAGE never straddles partial boundary pages.
-    const uintptr_t aligned_beg = (raw_beg + hp_align - 1u) & ~(hp_align - 1u);
-    const uintptr_t aligned_end = raw_end & ~(hp_align - 1u);
-    if (aligned_end > aligned_beg && (aligned_end - aligned_beg) >= hp_align) {
-        void *aligned_ptr = (void *)aligned_beg;
-        size_t aligned_len = (size_t)(aligned_end - aligned_beg);
-        if (madvise(aligned_ptr, aligned_len, MADV_HUGEPAGE) != 0) {
-            if (errno != EINVAL && errno != ENOTSUP) {
-                fprintf(stderr, "[Inkling2] madvise(MADV_HUGEPAGE, %zu MiB) skipped: %s\n",
-                        aligned_len >> 20, strerror(errno));
-            }
-        }
-    }
-#else
-    (void)gguf;
-#endif
-}
 
 static uint32_t kv_elem_u32(uint32_t item_type, const void *data, uint64_t idx, bool *ok) {
     *ok = true;
@@ -364,8 +333,6 @@ inkling2_model_t* inkling2_model_load(const char *gguf_filepath) {
             return NULL;
         }
     }
-
-    advise_gguf_thp(m->gguf);
 
     return m;
 }

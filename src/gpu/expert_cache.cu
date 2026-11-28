@@ -164,11 +164,11 @@ void gpu_expert_cache_init_ex(model_t *m, int *p_max_seq, int fill_ram) {
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
 
-    int margin_mb = 70;
+    int margin_mb = 224;
     const char *margin_env = getenv("TUFF_VRAM_MARGIN_MB");
     if (margin_env && margin_env[0] != '\0') margin_mb = atoi(margin_env);
     if (margin_mb < 16) margin_mb = 16;
-    const size_t margin_bytes = (size_t)margin_mb * 1024 * 1024;
+    const size_t margin_bytes = (size_t)margin_mb * 1024 * 1024 + (size_t)4 * g_slot_bytes;
 
     const size_t usable_b = (free_b > margin_bytes) ? (free_b - margin_bytes) : 0;
     size_t kv_bytes = g_kv_cache_bytes;
@@ -282,10 +282,12 @@ void gpu_expert_cache_init_ex(model_t *m, int *p_max_seq, int fill_ram) {
     if (g_moe_policy) { moe_policy_free(g_moe_policy); g_moe_policy = NULL; }
     g_moe_policy = moe_policy_create((int)m->block_count, (int)m->expert_count);
     bgfill_start();
+    size_t free_after_b = 0, total_after_b = 0;
+    cudaMemGetInfo(&free_after_b, &total_after_b);
     fprintf(stderr, "[EXPERT-CACHE] Context: %d tokens (KV: %.1f MiB, %.1f KiB/tok) | Expert Slots: %d (Pool: %.1f MiB, %.2f MiB/slot) | Margin: %d MiB | Free VRAM: %.1f MiB\n",
             ctx_len, (double)kv_bytes / (1024.0 * 1024.0), (double)kv_bytes_per_tok / 1024.0,
             g_n_slots, (double)pool_bytes / (1024.0 * 1024.0), (double)g_slot_bytes / (1024.0 * 1024.0),
-            margin_mb, (double)(free_b - pool_bytes - kv_bytes) / (1024.0 * 1024.0));
+            margin_mb, (double)free_after_b / (1024.0 * 1024.0));
 }
 
 void gpu_expert_cache_init(model_t *m) {

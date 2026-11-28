@@ -51,6 +51,7 @@ if(TUFF_MODULAR_GPU)
         src/gpu/dflash.cu
         src/gpu/batch.cu
         src/gpu/mtp.cu
+        src/gpu/prefill.cu
     )
     include_directories(src/gpu)
 else()
@@ -84,6 +85,11 @@ set(SOURCES
     src/inkling2_spec_policy.c
     src/qwen_cpu_expert.c
     src/moe_policy.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
+    src/tuff_prefill_gemm.cu
+    src/tuff_prefill_moe.cu
     src/chat.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
@@ -112,6 +118,7 @@ set_source_files_properties(src/cpu_ops.c PROPERTIES COMPILE_OPTIONS "-O3")
 # The CPU expert kernels must reproduce the GPU's float operation sequence bit for bit: no compiler-made contractions.
 set_source_files_properties(src/lfm25_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 set_source_files_properties(src/inkling2_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
+set_source_files_properties(src/tuff_moe_router.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 
 find_package(CUDAToolkit REQUIRED)
 # --no-as-needed + the executable's DT_RPATH: libllama.so carries RUNPATH $ORIGIN/../lib,
@@ -132,6 +139,11 @@ add_executable(tuff-server
     src/sampler.c
     src/qwen_cpu_expert.c
     src/moe_policy.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
+    src/tuff_prefill_gemm.cu
+    src/tuff_prefill_moe.cu
     src/engine.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
@@ -169,6 +181,9 @@ set_source_files_properties(src/qwen35/qwen35_mk.cu PROPERTIES COMPILE_OPTIONS "
 add_executable(qwen35-teacher
     tools/qwen35_teacher.c
     src/gguf_parser.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
 )
@@ -183,6 +198,9 @@ target_link_libraries(qwen35-teacher PRIVATE CUDA::cudart OpenMP::OpenMP_C m)
 add_executable(qwen35-batch-bench
     tools/qwen35_batch_bench.c
     src/gguf_parser.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
 )
@@ -197,6 +215,9 @@ target_link_libraries(qwen35-batch-bench PRIVATE CUDA::cudart OpenMP::OpenMP_C m
 add_executable(qwen35-det-probe
     tools/qwen35_det_probe.c
     src/gguf_parser.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
 )
@@ -227,6 +248,9 @@ add_executable(cpu-expert-bench
     src/gguf_parser.c
     src/model.c
     src/cpu_ops.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     src/cpu_expert_bench.c
 )
 target_compile_options(cpu-expert-bench PRIVATE -g -O2 -Wall -Wextra -march=native -mfma -mavx2 -mf16c)
@@ -244,6 +268,11 @@ add_executable(microbench-gpu
     src/sampler.c
     src/qwen_cpu_expert.c
     src/moe_policy.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
+    src/tuff_prefill_gemm.cu
+    src/tuff_prefill_moe.cu
     src/engine.c
     src/chat.c
     src/microbench_gpu.cu
@@ -274,6 +303,9 @@ add_executable(lfm25-router-test
     src/lfm25_model.c
     src/lfm25_gpu.cu
     src/lfm25_expert_cache.c   # lfm25_gpu_shutdown releases the pinned expert store
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     tests/test_lfm25_router.cu
 )
 set_target_properties(lfm25-router-test PROPERTIES
@@ -296,6 +328,9 @@ add_executable(lfm25-moe-ffn-test
     src/lfm25_model.c
     src/lfm25_gpu.cu
     src/lfm25_expert_cache.c   # lfm25_gpu_shutdown releases the pinned expert store
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     tests/test_lfm25_moe_ffn.cu
 )
 set_target_properties(lfm25-moe-ffn-test PROPERTIES
@@ -318,6 +353,9 @@ add_executable(lfm25-cpu-expert-test
     src/lfm25_gpu.cu
     src/lfm25_expert_cache.c   # lfm25_gpu_shutdown releases the pinned expert store
     src/lfm25_cpu_expert.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     tests/test_lfm25_cpu_expert.cu
 )
 set_target_properties(lfm25-cpu-expert-test PROPERTIES
@@ -336,6 +374,9 @@ target_link_libraries(lfm25-cpu-expert-test PRIVATE CUDA::cudart OpenMP::OpenMP_
 add_executable(qwen-tokenizer-test
     src/gguf_parser.c
     src/tokenizer.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
     tests/test_qwen_tokenizer.c
 )
 target_compile_options(qwen-tokenizer-test PRIVATE
@@ -354,6 +395,11 @@ add_executable(qwen-cpu-expert-test
     src/cupti_profiler.cu
     src/moe_policy.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
+    src/tuff_prefill_gemm.cu
+    src/tuff_prefill_moe.cu
     tests/test_qwen_cpu_expert.cu
 )
 set_target_properties(qwen-cpu-expert-test PROPERTIES
@@ -380,6 +426,11 @@ add_executable(qwen-batch-test
     src/sampler.c
     src/qwen_cpu_expert.c
     src/moe_policy.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
+    src/tuff_prefill_gemm.cu
+    src/tuff_prefill_moe.cu
     src/engine.c
     src/chat.c
     tests/test_qwen_batch.cu
@@ -427,6 +478,9 @@ add_executable(q35-template-render
     src/qwen35/q35_template.c
     src/gguf_parser.c
     src/tokenizer.c
+    src/tuff_cpu_pool.c
+    src/tuff_moe_router.c
+    src/tuff_moe_dispatch.c
 )
 target_include_directories(q35-template-render PRIVATE include)
 target_compile_options(q35-template-render PRIVATE -g -O2 -Wall -Wextra -march=native)

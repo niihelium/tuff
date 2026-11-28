@@ -7001,3 +7001,294 @@ void inkling2_doorbell_moe_step(
         d_plan, d_bell, d_bell_out, d_moe_out, ncols * n_embd, watchdog_ns);
     CUDA_CHECK_LAST();
 }
+
+// -----------------------------------------------------------------------------
+// Chunked prefill tiled causal GQA attention (attends before writing F16 KV)
+// -----------------------------------------------------------------------------
+template <int GQA_G, int BQ>
+__launch_bounds__(128, 2)
+__global__ void inkling2_attn_prefill_gqa_kernel(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ r,
+        const float * __restrict__ rel_bias,
+        const float * __restrict__ sinks,
+        const float * __restrict__ gate,
+        const __half * __restrict__ k_cache,
+        const __half * __restrict__ v_cache,
+        float * __restrict__ out,
+        int n_head,
+        int n_head_kv,
+        int n_rel,
+        int n_extent,
+        int kv_cap,
+        int is_swa,
+        int pos0,
+        int ncols) {
+    constexpr int HD = 128;
+    constexpr int NW = 4;
+
+    const int kv_h = (int)blockIdx.x;
+    const int c0   = (int)blockIdx.y * BQ;
+    if (kv_h >= n_head_kv || c0 >= ncols) return;
+    const int nc   = min(BQ, ncols - c0);
+
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31
+
+    const int pos_beg    = pos0 + c0;
+    const int pos_end    = pos_beg + nc - 1;
+    const int min_start  = (is_swa && pos_beg >= kv_cap) ? (pos_beg - kv_cap + 1) : 0;
+    const int max_kv_len = (pos_end + 1) - min_start;
+
+    const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
+    const __half *k_base = k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *v_base = v_cache + (size_t)kv_h * kv_cap * HD;
+    const bool kv_cache_aligned = ((((uintptr_t)k_base | (uintptr_t)v_base) & 7u) == 0);
+    const bool kv_in_aligned    = ((((uintptr_t)k | (uintptr_t)v) & 15u) == 0);
+
+    __shared__ __align__(16) union {
+        float q[BQ][GQA_G][HD];
+        float o[GQA_G][NW][HD];
+    } s_buf;
+    __shared__ float s_R[BQ][GQA_G][32];
+    __shared__ float s_sink[BQ][GQA_G];
+    __shared__ float s_m[GQA_G][NW];
+    __shared__ float s_l[GQA_G][NW];
+
+    const int total_q4 = nc * GQA_G * 32;
+    for (int idx = tid; idx < total_q4; idx += NW * 32) {
+        const int c   = idx / (GQA_G * 32);
+        const int rem = idx % (GQA_G * 32);
+        const int g   = rem >> 5;
+        const int l   = rem & 31;
+        const int h   = kv_h * GQA_G + g;
+        const float *qp = q + ((size_t)(c0 + c) * n_head + h) * HD + l * 4;
+        ((float4 *)s_buf.q[c][g])[l] = (((uintptr_t)qp & 15u) == 0)
+                                       ? *(const float4 *)qp
+                                       : make_float4(qp[0], qp[1], qp[2], qp[3]);
+        s_R[c][g][l] = (l < n_rel) ? r[((size_t)(c0 + c) * n_head + h) * n_rel + l] : 0.0f;
+    }
+    for (int idx = tid; idx < nc * GQA_G; idx += NW * 32) {
+        const int c = idx / GQA_G;
+        const int g = idx % GQA_G;
+        const int h = kv_h * GQA_G + g;
+        s_sink[c][g] = sinks[(size_t)(c0 + c) * n_head + h];
+    }
+    __syncthreads();
+
+    float m_w[BQ][GQA_G];
+    float l_w[BQ][GQA_G];
+    float o0[BQ][GQA_G], o1[BQ][GQA_G], o2[BQ][GQA_G], o3[BQ][GQA_G];
+
+    const bool has_sink = (warp == 0);
+#pragma unroll
+    for (int c = 0; c < BQ; ++c) {
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            m_w[c][g] = has_sink ? 0.0f : -INFINITY;
+            l_w[c][g] = has_sink ? 1.0f : 0.0f;
+            o0[c][g]  = 0.0f;
+            o1[c][g]  = 0.0f;
+            o2[c][g]  = 0.0f;
+            o3[c][g]  = 0.0f;
+        }
+    }
+
+    for (int step = warp; step < max_kv_len; step += NW) {
+        const int kv_pos = min_start + step;
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+
+        if (kv_pos < pos0) {
+            const int read_idx = is_swa ? (kv_pos % kv_cap) : kv_pos;
+            const size_t off   = (size_t)read_idx * HD + lane * 4;
+            if (kv_cache_aligned) {
+                union { uint2 u; __half2 h[2]; } uk, uv;
+                uk.u = *(const uint2 *)(k_base + off);
+                uv.u = *(const uint2 *)(v_base + off);
+                const float2 kf0 = __half22float2(uk.h[0]);
+                const float2 kf1 = __half22float2(uk.h[1]);
+                const float2 vf0 = __half22float2(uv.h[0]);
+                const float2 vf1 = __half22float2(uv.h[1]);
+                k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+                v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+            } else {
+                k0 = __half2float(k_base[off + 0]);
+                k1 = __half2float(k_base[off + 1]);
+                k2 = __half2float(k_base[off + 2]);
+                k3 = __half2float(k_base[off + 3]);
+                v0 = __half2float(v_base[off + 0]);
+                v1 = __half2float(v_base[off + 1]);
+                v2 = __half2float(v_base[off + 2]);
+                v3 = __half2float(v_base[off + 3]);
+            }
+        } else {
+            const int src_c     = kv_pos - pos0;
+            const size_t kv_off = ((size_t)src_c * n_head_kv + kv_h) * HD + lane * 4;
+            if (kv_in_aligned) {
+                const float4 kf = *(const float4 *)(k + kv_off);
+                const float4 vf = *(const float4 *)(v + kv_off);
+                k0 = __half2float(__float2half(kf.x));
+                k1 = __half2float(__float2half(kf.y));
+                k2 = __half2float(__float2half(kf.z));
+                k3 = __half2float(__float2half(kf.w));
+                v0 = __half2float(__float2half(vf.x));
+                v1 = __half2float(__float2half(vf.y));
+                v2 = __half2float(__float2half(vf.z));
+                v3 = __half2float(__float2half(vf.w));
+            } else {
+                k0 = __half2float(__float2half(k[kv_off + 0]));
+                k1 = __half2float(__float2half(k[kv_off + 1]));
+                k2 = __half2float(__float2half(k[kv_off + 2]));
+                k3 = __half2float(__float2half(k[kv_off + 3]));
+                v0 = __half2float(__float2half(v[kv_off + 0]));
+                v1 = __half2float(__float2half(v[kv_off + 1]));
+                v2 = __half2float(__float2half(v[kv_off + 2]));
+                v3 = __half2float(__float2half(v[kv_off + 3]));
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < BQ; ++c) {
+            if (c < nc) {
+                const int pos_c   = pos_beg + c;
+                const int start_c = (is_swa && pos_c >= kv_cap) ? (pos_c - kv_cap + 1) : 0;
+                if (kv_pos >= start_c && kv_pos <= pos_c) {
+                    const int dist    = pos_c - kv_pos;
+                    const bool use_rb = (dist < n_extent && lane < n_rel);
+                    const float rb_w  = use_rb ? rel_bias[(size_t)dist * n_rel + lane] : 0.0f;
+
+#pragma unroll
+                    for (int g = 0; g < GQA_G; ++g) {
+                        const float4 q4 = ((const float4 *)s_buf.q[c][g])[lane];
+                        float kq_dot = q4.x * k0 + q4.y * k1 + q4.z * k2 + q4.w * k3;
+                        kq_dot = warp_reduce_sum_f(kq_dot);
+
+                        const float r_val = s_R[c][g][lane];
+                        float rb = use_rb ? (rb_w * r_val) : 0.0f;
+                        rb = warp_reduce_sum_f(rb);
+
+                        const float score  = kq_dot * inv_sqrt_d + rb - s_sink[c][g];
+                        const float m_next = fmaxf(m_w[c][g], score);
+                        const float alpha  = (l_w[c][g] > 0.0f) ? expf(m_w[c][g] - m_next) : 0.0f;
+                        const float beta   = expf(score - m_next);
+
+                        l_w[c][g] = fmaf(l_w[c][g], alpha, beta);
+                        o0[c][g]  = fmaf(o0[c][g], alpha, __fmul_rn(beta, v0));
+                        o1[c][g]  = fmaf(o1[c][g], alpha, __fmul_rn(beta, v1));
+                        o2[c][g]  = fmaf(o2[c][g], alpha, __fmul_rn(beta, v2));
+                        o3[c][g]  = fmaf(o3[c][g], alpha, __fmul_rn(beta, v3));
+                        m_w[c][g] = m_next;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    for (int c = 0; c < nc; ++c) {
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            if (lane == 0) {
+                s_m[g][warp] = m_w[c][g];
+                s_l[g][warp] = l_w[c][g];
+            }
+            ((float4 *)s_buf.o[g][warp])[lane] = make_float4(o0[c][g], o1[c][g], o2[c][g], o3[c][g]);
+        }
+        __syncthreads();
+
+        if (warp < GQA_G) {
+            const int g = warp;
+            const int h = kv_h * GQA_G + g;
+            float m_glob = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (s_l[g][w] > 0.0f && s_m[g][w] > m_glob) {
+                    m_glob = s_m[g][w];
+                }
+            }
+            float l_glob = 0.0f;
+            float4 o_glob = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (s_l[g][w] > 0.0f) {
+                    const float sc = expf(s_m[g][w] - m_glob);
+                    l_glob += s_l[g][w] * sc;
+                    const float4 ow = ((const float4 *)s_buf.o[g][w])[lane];
+                    o_glob.x += ow.x * sc;
+                    o_glob.y += ow.y * sc;
+                    o_glob.z += ow.z * sc;
+                    o_glob.w += ow.w * sc;
+                }
+            }
+            const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+            float *out_p = out + ((size_t)(c0 + c) * n_head + h) * HD + lane * 4;
+            const float *gate_p = gate + ((size_t)(c0 + c) * n_head + h) * HD + lane * 4;
+            const float4 gf = (((uintptr_t)gate_p & 15u) == 0)
+                              ? *(const float4 *)gate_p
+                              : make_float4(gate_p[0], gate_p[1], gate_p[2], gate_p[3]);
+            float4 res;
+            res.x = (o_glob.x * inv_l) * (1.0f / (1.0f + expf(-gf.x)));
+            res.y = (o_glob.y * inv_l) * (1.0f / (1.0f + expf(-gf.y)));
+            res.z = (o_glob.z * inv_l) * (1.0f / (1.0f + expf(-gf.z)));
+            res.w = (o_glob.w * inv_l) * (1.0f / (1.0f + expf(-gf.w)));
+            if (((uintptr_t)out_p & 15u) == 0) {
+                *(float4 *)out_p = res;
+            } else {
+                out_p[0] = res.x; out_p[1] = res.y; out_p[2] = res.z; out_p[3] = res.w;
+            }
+        }
+        if (c + 1 < nc) {
+            __syncthreads();
+        }
+    }
+}
+
+void inkling2_attn_prefill_f32(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        int          pos0,
+        int          ncols) {
+    if (ncols <= 0) return;
+    if ((is_swa && ncols > kv_cap) || head_dim != 128 || n_rel > 32 ||
+        n_kv <= 0 || (n_head % n_kv) != 0 || (n_head / n_kv) != 3) {
+        inkling2_attn_f32_ncols(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache, d_v_cache, d_out,
+            n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
+        return;
+    }
+
+    constexpr int BQ = 8;
+    dim3 grid_attn((unsigned)n_kv, (unsigned)((ncols + BQ - 1) / BQ), 1);
+    inkling2_attn_prefill_gqa_kernel<3, BQ><<<grid_attn, 128, 0, g_stream>>>(
+        d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+        (const __half *)d_k_cache, (const __half *)d_v_cache, d_out,
+        n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
+    CUDA_CHECK_LAST();
+
+    dim3 grid_kv((unsigned)n_kv, (unsigned)ncols, 1);
+    inkling2_kv_write_f16_ncols_kernel<<<grid_kv, head_dim, 0, g_stream>>>(
+        d_k, d_v, (__half *)d_k_cache, (__half *)d_v_cache,
+        n_kv, head_dim, kv_cap, is_swa, pos0, ncols);
+    CUDA_CHECK_LAST();
+}

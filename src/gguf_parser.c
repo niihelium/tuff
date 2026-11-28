@@ -1,4 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "gguf_parser.h"
+#include "tuff_cpu_pool.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +87,7 @@ gguf_context_t* tuff_gguf_parse_file(const char *filepath) {
     ctx->file_size = st.st_size;
     ctx->mmap_addr = addr;
     ctx->alignment = 32; // Default GGUF alignment
+    tuff_madvise_hugepage(ctx->mmap_addr, ctx->file_size);
 
     ctx->version = *(const uint32_t*)curr;
     curr += 4;

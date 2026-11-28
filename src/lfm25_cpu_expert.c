@@ -11,16 +11,14 @@
 // This file must be compiled with -ffp-contract=off (set in CMake) so the C compiler adds no contractions of its own.
 #include "lfm25_cpu_expert.h"
 #include "lfm25_engine.h"
+#include "tuff_cpu_pool.h"
 #include "ggml_types.h"
 #include "cuda_check.h"
 #include <immintrin.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 typedef lfm25_q8blk_t q8blk;
 
@@ -263,24 +261,11 @@ typedef struct {
     cjob_t jobs[16];
     int njobs;
     int scalar;
-} cdesc_t;
+    int ntasks;
+    atomic_int next_task;
+} lfm25_cctx_t;
 
-typedef struct {
-    pthread_t *th;
-    int nth;                    // background threads
-    cdesc_t desc[2];
-    int par;
-    atomic_uint_fast64_t ctl;   // bits 0-31 next task, 32-47 ntasks, 48 descriptor parity
-    atomic_int done;
-    atomic_int quit;
-    atomic_int sleepers;
-    atomic_uint wake;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    long spin_ns;
-} cpool_t;
-
-static void run_task(const cdesc_t *d, int t) {
+static void run_task(const lfm25_cctx_t *d, int t) {
     int j = d->njobs - 1;
     while (j > 0 && d->jobs[j].first_task > t) --j;
     const cjob_t *jb = &d->jobs[j];
@@ -294,110 +279,37 @@ static void run_task(const cdesc_t *d, int t) {
     }
 }
 
-// Claim and run tasks until none are left; returns the number run.
-static int drain(cpool_t *p) {
-    int n = 0;
+static void lfm25_pool_fn(int tid, int nthreads, void *arg) {
+    (void)tid;
+    (void)nthreads;
+    lfm25_cctx_t *ctx = (lfm25_cctx_t *)arg;
     for (;;) {
-        uint64_t v = atomic_load_explicit(&p->ctl, memory_order_acquire);
-        uint32_t idx = (uint32_t)(v & 0xffffffffu), nt = (uint32_t)((v >> 32) & 0xffffu);
-        if (idx >= nt) return n;
-        v = atomic_fetch_add_explicit(&p->ctl, 1, memory_order_acq_rel);
-        idx = (uint32_t)(v & 0xffffffffu); nt = (uint32_t)((v >> 32) & 0xffffu);
-        if (idx >= nt) continue;
-        run_task(&p->desc[(v >> 48) & 1], (int)idx);
-        atomic_fetch_add_explicit(&p->done, 1, memory_order_acq_rel);
-        ++n;
+        int t = atomic_fetch_add_explicit(&ctx->next_task, 1, memory_order_relaxed);
+        if (t >= ctx->ntasks) break;
+        run_task(ctx, t);
     }
-}
-
-static long now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000000000L + ts.tv_nsec;
-}
-
-static void* pool_worker(void *arg) {
-    cpool_t *p = (cpool_t *)arg;
-    long idle_since = now_ns();
-    unsigned spins = 0;
-    for (;;) {
-        if (atomic_load(&p->quit)) break;
-        if (drain(p) > 0) { idle_since = now_ns(); spins = 0; continue; }
-        _mm_pause();
-        if ((++spins & 255u) != 0) continue;
-        if (now_ns() - idle_since < p->spin_ns) continue;
-        // idle too long: sleep until a job is published
-        pthread_mutex_lock(&p->mu);
-        atomic_fetch_add(&p->sleepers, 1);
-        for (;;) {
-            uint64_t v = atomic_load(&p->ctl);
-            if (atomic_load(&p->quit) || (uint32_t)(v & 0xffffffffu) < (uint32_t)((v >> 32) & 0xffffu)) break;
-            pthread_cond_wait(&p->cv, &p->mu);
-        }
-        atomic_fetch_sub(&p->sleepers, 1);
-        pthread_mutex_unlock(&p->mu);
-        idle_since = now_ns();
-    }
-    return NULL;
-}
-
-static cpool_t* pool_create(int nthreads) {
-    cpool_t *p = (cpool_t *)calloc(1, sizeof(*p));
-    if (!p) return NULL;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
-    const char *e = getenv("LFM25_CPU_SPIN_US");
-    p->spin_ns = (e && *e ? atol(e) : 2000) * 1000L;
-    atomic_init(&p->ctl, 0); atomic_init(&p->done, 0); atomic_init(&p->quit, 0);
-    atomic_init(&p->sleepers, 0); atomic_init(&p->wake, 0);
-    p->nth = nthreads > 1 ? nthreads - 1 : 0;
-    p->th = (pthread_t *)calloc((size_t)p->nth + 1, sizeof(pthread_t));
-    int started = 0;
-    for (int i = 0; i < p->nth; ++i)
-        if (pthread_create(&p->th[started], NULL, pool_worker, p) == 0) started++;
-    p->nth = started;
-    return p;
-}
-
-static void pool_free(cpool_t *p) {
-    if (!p) return;
-    atomic_store(&p->quit, 1);
-    pthread_mutex_lock(&p->mu);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < p->nth; ++i) pthread_join(p->th[i], NULL);
-    free(p->th);
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv);
-    free(p);
 }
 
 // Run all rows of all jobs; returns when every row is written.
-static void pool_run(cpool_t *p, const cjob_t *jobs, int njobs, int scalar) {
-    cdesc_t *d = &p->desc[p->par ^ 1];
+static void pool_run(tuff_cpool_t *p, const cjob_t *jobs, int njobs, int scalar) {
+    if (njobs <= 0) return;
+    lfm25_cctx_t ctx;
     int nt = 0;
     for (int j = 0; j < njobs; ++j) {
-        d->jobs[j] = jobs[j];
-        d->jobs[j].first_task = nt;
+        ctx.jobs[j] = jobs[j];
+        ctx.jobs[j].first_task = nt;
         nt += (jobs[j].rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
     }
-    d->njobs = njobs;
-    d->scalar = scalar;
-    p->par ^= 1;
-    atomic_store(&p->done, 0);
-    atomic_store_explicit(&p->ctl, ((uint64_t)p->par << 48) | ((uint64_t)nt << 32), memory_order_seq_cst);
-    if (atomic_load(&p->sleepers) > 0) {
-        pthread_mutex_lock(&p->mu);
-        pthread_cond_broadcast(&p->cv);
-        pthread_mutex_unlock(&p->mu);
-    }
-    drain(p);
-    while (atomic_load_explicit(&p->done, memory_order_acquire) < nt) _mm_pause();
+    ctx.njobs = njobs;
+    ctx.scalar = scalar;
+    ctx.ntasks = nt;
+    atomic_init(&ctx.next_task, 0);
+    tuff_cpool_run(p, lfm25_pool_fn, &ctx);
 }
 
 // ---- hybrid orchestration ---------------------------------------------------------------------------------------------------
 struct lfm25_cpu_expert {
-    cpool_t *pool;
+    tuff_cpool_t *pool;
     int nthreads, dim, ffn, scalar;
     void *h_xq8, *h_act_q8;
     float *h_pre_gu, *h_pre_y;
@@ -407,10 +319,11 @@ struct lfm25_cpu_expert {
 lfm25_cpu_expert_t* lfm25_cpu_expert_create(int nthreads, int dim, int ffn_dim) {
     if (nthreads <= 0) {
         const char *e = getenv("LFM25_CPU_THREADS");
-        nthreads = e && *e ? atoi(e) : 12;
+        nthreads = (e && *e) ? atoi(e) : 0;
     }
-    if (nthreads < 1) nthreads = 1;
     if (nthreads > 64) nthreads = 64;
+    const char *aff = getenv("TUFF_CPU_AFFINITY");
+    int pin = (aff && aff[0] == '0') ? 0 : 1;
     lfm25_cpu_expert_t *ce = (lfm25_cpu_expert_t *)calloc(1, sizeof(*ce));
     if (!ce) return NULL;
     ce->dim = dim; ce->ffn = ffn_dim;
@@ -424,15 +337,15 @@ lfm25_cpu_expert_t* lfm25_cpu_expert_create(int nthreads, int dim, int ffn_dim) 
     CUDA_CHECK(cudaMalloc((void **)&ce->d_pre_y, (size_t)4 * dim * sizeof(float)));
     CUDA_CHECK(cudaMemset(ce->d_pre_gu, 0, (size_t)8 * ffn_dim * sizeof(float)));
     CUDA_CHECK(cudaMemset(ce->d_pre_y, 0, (size_t)4 * dim * sizeof(float)));
-    ce->pool = pool_create(nthreads);
+    ce->pool = tuff_cpool_create(nthreads, pin);
     if (!ce->pool) { lfm25_cpu_expert_free(ce); return NULL; }
-    ce->nthreads = ce->pool->nth + 1;
+    ce->nthreads = tuff_cpool_threads(ce->pool);
     return ce;
 }
 
 void lfm25_cpu_expert_free(lfm25_cpu_expert_t *ce) {
     if (!ce) return;
-    pool_free(ce->pool);
+    tuff_cpool_destroy(ce->pool);
     cudaFreeHost(ce->h_xq8); cudaFreeHost(ce->h_act_q8); cudaFreeHost(ce->h_pre_gu); cudaFreeHost(ce->h_pre_y);
     cudaFree(ce->d_pre_gu); cudaFree(ce->d_pre_y);
     free(ce);

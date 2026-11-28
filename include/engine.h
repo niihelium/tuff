@@ -162,6 +162,7 @@ typedef struct {
 
 engine_t* engine_init(model_t *model, int max_seq_len);
 int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos);
+int32_t engine_prefill(engine_t *eng, const int32_t *tokens, int n, int pos0);
 int32_t engine_get_last_draft_token(const engine_t *eng);
 
 // Evaluate the trunk at two consecutive positions in one pass. tok0 is the
