@@ -81,6 +81,7 @@ set(SOURCES
     src/inkling2_gpu.cu
     src/inkling2_engine.c
     src/inkling2_dspark.cu
+    src/inkling2_spec_policy.c
     src/qwen_cpu_expert.c
     src/moe_policy.c
     src/chat.c

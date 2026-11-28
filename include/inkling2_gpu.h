@@ -2,6 +2,7 @@
 #define INKLING2_GPU_H
 
 #include "inkling2_model.h"
+#include "inkling2_doorbell.h"
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -16,6 +17,24 @@ void inkling2_gpu_set_stream(cudaStream_t s);
 
 // Initialize device constant-memory LUTs for NVFP4 (idempotent, thread-safe).
 void inkling2_gpu_init_luts(void);
+
+// Cached env toggles (read once on first call, default 1).
+int inkling2_q8_tc_enabled(void);
+int inkling2_swz_moe_enabled(void);
+
+// Upload dense Q8_0 weight tensor repacked as 16-byte-aligned split planes
+// (int8_t codes[total_rows * in_dim], half scales[total_rows * (in_dim / 32)])
+// inside the exact same byte footprint, and register it for Q8Planes kernels.
+// Falls back to raw block_q8_0 upload if INKLING2_Q8_TC=0 or shape constraints are not met.
+void inkling2_q8_0_upload_dense(
+    const void *h_data,
+    size_t      size_bytes,
+    int         in_dim,
+    int         total_rows,
+    void      **d_out);
+
+// Unregister a dense Q8_0 tensor pointer before freeing device memory.
+void inkling2_q8_0_unregister_dense(const void *d_ptr);
 
 // Matrix-vector products: y[out_dim] = W[in_dim, out_dim] @ x[in_dim].
 // Weights are GGML row-major (ne[0] = in_dim fastest-varying, ne[1] = out_dim).
@@ -236,6 +255,7 @@ void inkling2_quantize_q8_1_ncols(const float *d_x, void *d_xq8, int dim, int nc
 
 // Shared-weight multi-column Q8_0 MMVQ & F32 mat-vec (`d_xq8` has `ncols` rows, `d_y` has [ncols, out_dim]).
 void inkling2_mat_vec_q8_0_q8_1_ncols(const void *d_w, const void *d_xq8, float *d_y, int in_dim, int out_dim, int ncols);
+void inkling2_mat_vec_q8_0_q8_1_ncols_stream(const void *d_w, const void *d_xq8, float *d_y, int in_dim, int out_dim, int ncols, cudaStream_t stream);
 void inkling2_mat_vec_q8_0_f32_ncols(const void *d_w, const float *d_x, float *d_y, int in_dim, int out_dim, int ncols);
 
 // Shared-weight multi-column BF16 mat-vec (`d_x` has [ncols, in_dim], `d_y` has [ncols, out_dim]).
@@ -406,6 +426,102 @@ void inkling2_logit_softcap_argmax_f32_ncols(
     int    vocab_unpadded,
     float  softcap,
     int    ncols);
+
+// -----------------------------------------------------------------------------
+// H80: Fused mix + optional residual pre-add + optional RMSNorm + optional Q8_1
+// -----------------------------------------------------------------------------
+// Computes depth-attention mix across `n_states` vectors (if `d_last_a != NULL`,
+// state `n_states - 1` is `d_last_a + d_last_b` when `d_last_b != NULL`, else `d_last_a`;
+// if `d_last_out != NULL`, writes that last state to `d_last_out`).
+// If `h_norm_w != NULL`, applies RMSNorm with `h_norm_w[q]` per query `q` into `h_norm_out[q]`,
+// and if `d_xq8 != NULL`, quantizes query `0`'s normed output into `d_xq8`.
+// If `h_norm_w == NULL`, writes raw mixed vectors into `h_norm_out[0..n_queries-1]`.
+void inkling2_mix_rmsnorm_q8_1_f32(
+    const float *const *h_states,
+    int                 n_states,
+    const float        *d_last_a,
+    const float        *d_last_b,
+    float              *d_last_out,
+    const float        *d_query,
+    const float *const *h_norm_w,
+    float *const       *h_norm_out,
+    void               *d_xq8,
+    int                 n_embd,
+    int                 n_queries,
+    float               eps);
+
+void inkling2_mix_rmsnorm_q8_1_f32_ncols(
+    const float *const *h_states,
+    int                 n_states,
+    const float        *d_last_a,
+    const float        *d_last_b,
+    float              *d_last_out,
+    const float        *d_query,
+    const float *const *h_norm_w,
+    float *const       *h_norm_out,
+    void               *d_xq8,
+    int                 n_embd,
+    int                 n_queries,
+    float               eps,
+    int                 ncols);
+
+// -----------------------------------------------------------------------------
+// H80: Fused MoE epilogue (GPU + optional CPU add -> post-ShortConv -> residual add)
+// -----------------------------------------------------------------------------
+void inkling2_moe_epilogue_f32(
+    const float *d_moe_out,
+    const float *d_cpu_out,
+    const int   *d_has_cpu,
+    const float *d_ffn_inp,
+    const float *d_conv_w,
+    float       *d_conv_state,
+    float       *d_cur_out,
+    int          n_embd,
+    int          n_conv);
+
+void inkling2_moe_epilogue_f32_ncols(
+    const float *d_moe_out,
+    const float *d_cpu_out,
+    const int   *d_has_cpu,
+    const float *d_ffn_inp,
+    const float *d_conv_w,
+    float       *d_conv_state,
+    float       *d_state_snaps,
+    size_t       snap_col_stride,
+    float       *d_cur_out,
+    int          n_embd,
+    int          n_conv,
+    int          ncols);
+
+// Graph-capturable MoE dispatch with mapped-memory CPU doorbell (H73).
+// Runs ring -> concurrent GPU hit eval -> wait & merge CPU misses into `d_moe_out`.
+void inkling2_doorbell_moe_step(
+    int                             visit,
+    int                             phys_layer,
+    int                             exps_type,
+    int                             n_experts,
+    int                             k_used,
+    int                             ncols,
+    int                             exact,
+    int                             n_embd,
+    int                             ffn_dim,
+    float                           situ_beta,
+    float                           situ_linear_beta,
+    const inkling2_db_layer_pool_t *d_layer_pools,
+    const int32_t                  *d_slot_of,
+    const int32_t                  *d_topk_ids,
+    const float                    *d_topk_w,
+    const float                    *d_norm_x,
+    const void                     *d_xq8,
+    float                          *d_act_scratch,
+    void                           *d_act_q8_scratch,
+    float                          *d_moe_out,
+    inkling2_doorbell_t            *d_bell,
+    float                          *d_bell_x,
+    const float                    *d_bell_out,
+    uint32_t                       *d_seq_dev,
+    inkling2_db_plan_t             *d_plan,
+    uint64_t                        watchdog_ns);
 
 #ifdef __cplusplus
 }

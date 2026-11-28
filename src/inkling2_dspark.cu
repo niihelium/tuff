@@ -5,6 +5,7 @@ extern "C" {
 #include "gguf_parser.h"
 }
 #include "inkling2_dspark.h"
+#include "inkling2_gpu.h"
 #include "cuda_check.h"
 
 #include <cuda_fp16.h>
@@ -51,6 +52,11 @@ typedef struct {
     const void  *ffn_up;         // [dim, ffn_dim] Q8_0
     const void  *ffn_down;       // [ffn_dim, dim] Q8_0
 } dspark_layer_t;
+
+typedef struct {
+    int32_t tok;
+    float   conf;
+} dspark_step_res_t;
 
 static struct {
     int active;
@@ -144,7 +150,8 @@ static struct {
     float *d_markov;              // [rank]
     float *d_block_max;           // [vocab_draft / 8 + 1]
     int   *d_block_idx;           // [vocab_draft / 8 + 1]
-    int32_t *d_best_tok;          // [1]
+    float *d_block_lse;           // [vocab_draft / 8 + 1]
+    dspark_step_res_t *d_step_res;// [1]
 
     // Position & slot buffers
     int *d_inj_pos;               // [8]
@@ -158,7 +165,7 @@ static struct {
     // Pinned host buffers
     float   *h_emb;               // [dim]
     float   *h_w1_prev;           // [rank]
-    int32_t *h_best_tok;          // [1]
+    dspark_step_res_t *h_step_res;// [1]
     int     *h_inj_pos;           // [8]
     int     *h_frnn_slots;        // [8]
     int     *h_block_pos;         // [DSPARK_BLOCK_MAX + 2] (block_pos[0..7], n_swa, n_full)
@@ -778,7 +785,7 @@ __global__ void dspark_gru_update_kernel(
     markov[j] = tanhf(joint[2 * rank + j]);
 }
 
-// Fused markov_w2 (BF16 [256, V]) @ markov[256] + bias[V] + base_logits[V] -> softcap -> block argmax.
+// Fused markov_w2 (BF16 [256, V]) @ markov[256] + bias[V] + base_logits[V] -> softcap -> block argmax + logsumexp.
 // Requires rank == 256. Each block has 8 warps (256 threads), 1 warp per vocab row.
 __global__ void dspark_w2_softcap_argmax_p1_kernel(
         const uint16_t * __restrict__ w2,
@@ -787,6 +794,7 @@ __global__ void dspark_w2_softcap_argmax_p1_kernel(
         const float * __restrict__ markov,
         float * __restrict__ block_max,
         int   * __restrict__ block_idx,
+        float * __restrict__ block_lse,
         int vocab_u,
         float softcap) {
     __shared__ float sm[256];
@@ -837,15 +845,25 @@ __global__ void dspark_w2_softcap_argmax_p1_kernel(
                 gi = s_idx[w];
             }
         }
+        float lse = 0.0f;
+        if (isfinite(gm)) {
+            for (int w = 0; w < 8; ++w) {
+                if (s_max[w] > -INFINITY) {
+                    lse += expf(s_max[w] - gm);
+                }
+            }
+        }
         block_max[blockIdx.x] = gm;
         block_idx[blockIdx.x] = gi;
+        if (block_lse) block_lse[blockIdx.x] = lse;
     }
 }
 
 __global__ void dspark_argmax_p2_kernel(
         const float * __restrict__ block_max,
         const int * __restrict__ block_idx,
-        int32_t * __restrict__ best_tok,
+        const float * __restrict__ block_lse,
+        dspark_step_res_t * __restrict__ step_res,
         int n_blocks) {
     float mv = -INFINITY;
     int   mi = 0;
@@ -868,6 +886,8 @@ __global__ void dspark_argmax_p2_kernel(
     }
     __shared__ float s_max[8];
     __shared__ int   s_idx[8];
+    __shared__ float s_gm;
+    __shared__ int   s_gi;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) {
@@ -884,7 +904,32 @@ __global__ void dspark_argmax_p2_kernel(
                 gi = s_idx[w];
             }
         }
-        *best_tok = (int32_t)gi;
+        s_gm = gm;
+        s_gi = gi;
+    }
+    __syncthreads();
+
+    const float gm = s_gm;
+    float lse = 0.0f;
+    if (block_lse && isfinite(gm)) {
+        for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+            const float bm = block_max[i];
+            if (bm > -INFINITY) {
+                lse += block_lse[i] * expf(bm - gm);
+            }
+        }
+    }
+    lse = ds_warp_sum(lse);
+    if (lane == 0) s_max[warp] = lse;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total_lse = 0.0f;
+        for (int w = 0; w < 8; ++w) total_lse += s_max[w];
+        float conf = (total_lse > 0.0f) ? (1.0f / total_lse) : 0.0f;
+        if (conf > 1.0f) conf = 1.0f;
+        if (conf < 0.0f) conf = 0.0f;
+        step_res->tok  = (int32_t)s_gi;
+        step_res->conf = conf;
     }
 }
 
@@ -1008,7 +1053,8 @@ static void ds_block_graph_body(int k, cudaStream_t s) {
     const int n_pred = g_ds.sample_from_anchor ? T : k;
     const float *pred_hidden = g_ds.sample_from_anchor ? g_ds.d_hidden : (g_ds.d_hidden + dim);
     ds_launch_quantize_q8_1(pred_hidden, g_ds.d_xq8, n_pred * dim, s);
-    ds_launch_mmvq_q8_0(g_ds.target->output.dev, g_ds.d_xq8, g_ds.d_base_logits, vocab_u, dim, n_pred, s);
+    inkling2_mat_vec_q8_0_q8_1_ncols_stream(
+        g_ds.target->output.dev, g_ds.d_xq8, g_ds.d_base_logits, dim, vocab_u, n_pred, s);
 
     CUDA_CHECK(cudaMemsetAsync(g_ds.d_state, 0, (size_t)g_ds.rank * sizeof(float), s));
 }
@@ -1221,7 +1267,8 @@ extern "C" int inkling2_dspark_init(
     const int n_arg_blk = (g_ds.vocab_draft + 7) / 8;
     g_ds.d_block_max = (float *)ds_malloc_gpu((size_t)n_arg_blk * sizeof(float));
     g_ds.d_block_idx = (int *)ds_malloc_gpu((size_t)n_arg_blk * sizeof(int));
-    g_ds.d_best_tok  = (int32_t *)ds_malloc_gpu(sizeof(int32_t));
+    g_ds.d_block_lse = (float *)ds_malloc_gpu((size_t)n_arg_blk * sizeof(float));
+    g_ds.d_step_res  = (dspark_step_res_t *)ds_malloc_gpu(sizeof(dspark_step_res_t));
 
     g_ds.d_inj_pos    = (int *)ds_malloc_gpu(8 * sizeof(int));
     g_ds.d_frnn_slots = (int *)ds_malloc_gpu(8 * sizeof(int));
@@ -1233,7 +1280,7 @@ extern "C" int inkling2_dspark_init(
 
     CUDA_CHECK(cudaMallocHost(&g_ds.h_emb,        (size_t)dim * sizeof(float)));
     CUDA_CHECK(cudaMallocHost(&g_ds.h_w1_prev,    (size_t)g_ds.rank * sizeof(float)));
-    CUDA_CHECK(cudaMallocHost(&g_ds.h_best_tok,   sizeof(int32_t)));
+    CUDA_CHECK(cudaMallocHost(&g_ds.h_step_res,   sizeof(dspark_step_res_t)));
     CUDA_CHECK(cudaMallocHost(&g_ds.h_inj_pos,    8 * sizeof(int)));
     CUDA_CHECK(cudaMallocHost(&g_ds.h_frnn_slots, 8 * sizeof(int)));
     CUDA_CHECK(cudaMallocHost(&g_ds.h_block_pos,  (size_t)(T + 2) * sizeof(int)));
@@ -1277,7 +1324,7 @@ extern "C" void inkling2_dspark_free(void) {
 
     if (g_ds.h_emb)        cudaFreeHost(g_ds.h_emb);
     if (g_ds.h_w1_prev)    cudaFreeHost(g_ds.h_w1_prev);
-    if (g_ds.h_best_tok)   cudaFreeHost(g_ds.h_best_tok);
+    if (g_ds.h_step_res)   cudaFreeHost(g_ds.h_step_res);
     if (g_ds.h_inj_pos)    cudaFreeHost(g_ds.h_inj_pos);
     if (g_ds.h_frnn_slots) cudaFreeHost(g_ds.h_frnn_slots);
     if (g_ds.h_block_pos)  cudaFreeHost(g_ds.h_block_pos);
@@ -1354,7 +1401,13 @@ extern "C" void inkling2_dspark_commit_stage(int n_keep, int pos0, cudaStream_t 
     }
 }
 
-extern "C" int inkling2_dspark_draft(int32_t anchor_tok, int pos, int k_req, int32_t *out_tokens) {
+extern "C" int inkling2_dspark_draft_ex(
+        int32_t anchor_tok,
+        int pos,
+        int k_req,
+        int32_t *out_tokens,
+        float *out_confs,
+        const float *min_cum_conf_stop) {
     if (!g_ds.active || !out_tokens || k_req <= 0 || pos <= 0) return 0;
     if (anchor_tok < 0 || (uint32_t)anchor_tok >= g_ds.target->vocab_size) return 0;
 
@@ -1447,6 +1500,8 @@ extern "C" int inkling2_dspark_draft(int32_t anchor_tok, int pos, int k_req, int
     const int n_arg_blk = (vocab_u + 7) / 8;
     const float *d_frnn = g_ds.d_frnn_ring + (size_t)frnn_slot * dim;
     int32_t prev = anchor_tok;
+    float cum_conf = 1.0f;
+    int produced = 0;
 
     for (int i = 1; i <= k; ++i) {
         const int32_t safe_prev = (prev >= 0 && prev < vocab_u) ? prev : 0;
@@ -1479,21 +1534,34 @@ extern "C" int inkling2_dspark_draft(int32_t anchor_tok, int pos, int k_req, int
             g_ds.d_markov,
             g_ds.d_block_max,
             g_ds.d_block_idx,
+            g_ds.d_block_lse,
             vocab_u,
             g_ds.softcap);
         CUDA_CHECK_LAST();
 
         dspark_argmax_p2_kernel<<<1, 256, 0, s>>>(
-            g_ds.d_block_max, g_ds.d_block_idx, g_ds.d_best_tok, n_arg_blk);
+            g_ds.d_block_max, g_ds.d_block_idx, g_ds.d_block_lse, g_ds.d_step_res, n_arg_blk);
         CUDA_CHECK_LAST();
 
-        CUDA_CHECK(cudaMemcpyAsync(g_ds.h_best_tok, g_ds.d_best_tok, sizeof(int32_t),
+        CUDA_CHECK(cudaMemcpyAsync(g_ds.h_step_res, g_ds.d_step_res, sizeof(dspark_step_res_t),
                                    cudaMemcpyDeviceToHost, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
 
-        prev = *g_ds.h_best_tok;
+        prev = g_ds.h_step_res->tok;
+        const float conf = g_ds.h_step_res->conf;
         out_tokens[i - 1] = prev;
+        if (out_confs) out_confs[i - 1] = conf;
+        produced = i;
+
+        cum_conf *= conf;
+        if (min_cum_conf_stop != NULL && i < k && cum_conf < *min_cum_conf_stop) {
+            break;
+        }
     }
 
-    return k;
+    return produced;
+}
+
+extern "C" int inkling2_dspark_draft(int32_t anchor_tok, int pos, int k_req, int32_t *out_tokens) {
+    return inkling2_dspark_draft_ex(anchor_tok, pos, k_req, out_tokens, NULL, NULL);
 }

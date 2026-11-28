@@ -1,10 +1,45 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "inkling2_model.h"
+#include "inkling2_gpu.h"
 #include "cuda_check.h"
 #include <cuda_runtime.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/mman.h>
+
+static void advise_gguf_thp(const gguf_context_t *gguf) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (!gguf || !gguf->mmap_addr || gguf->file_size == 0) return;
+    const char *no_thp = getenv("INKLING2_NO_THP");
+    if (no_thp && *no_thp && strcmp(no_thp, "0") != 0) return;
+
+    const uintptr_t hp_align = (uintptr_t)2u << 20; // 2 MiB
+    const uintptr_t raw_beg = (uintptr_t)gguf->mmap_addr;
+    const uintptr_t raw_end = raw_beg + (uintptr_t)gguf->file_size;
+    if (raw_end <= raw_beg) return;
+
+    // Align inward to 2 MiB so VM_HUGEPAGE never straddles partial boundary pages.
+    const uintptr_t aligned_beg = (raw_beg + hp_align - 1u) & ~(hp_align - 1u);
+    const uintptr_t aligned_end = raw_end & ~(hp_align - 1u);
+    if (aligned_end > aligned_beg && (aligned_end - aligned_beg) >= hp_align) {
+        void *aligned_ptr = (void *)aligned_beg;
+        size_t aligned_len = (size_t)(aligned_end - aligned_beg);
+        if (madvise(aligned_ptr, aligned_len, MADV_HUGEPAGE) != 0) {
+            if (errno != EINVAL && errno != ENOTSUP) {
+                fprintf(stderr, "[Inkling2] madvise(MADV_HUGEPAGE, %zu MiB) skipped: %s\n",
+                        aligned_len >> 20, strerror(errno));
+            }
+        }
+    }
+#else
+    (void)gguf;
+#endif
+}
 
 static uint32_t kv_elem_u32(uint32_t item_type, const void *data, uint64_t idx, bool *ok) {
     *ok = true;
@@ -330,6 +365,8 @@ inkling2_model_t* inkling2_model_load(const char *gguf_filepath) {
         }
     }
 
+    advise_gguf_thp(m->gguf);
+
     return m;
 }
 
@@ -423,8 +460,25 @@ static void upload_tensor(inkling2_tensor_t *t, size_t *vram_bytes) {
     if (vram_bytes) *vram_bytes += t->info.size_bytes;
 }
 
+static void upload_q8_dense_tensor(inkling2_tensor_t *t, size_t *vram_bytes) {
+    if (!t || !t->data || t->info.size_bytes == 0) return;
+    if (t->dev) return;
+    if (t->info.type == GGML_TYPE_Q8_0 &&
+        t->info.n_dims == 2 &&
+        t->info.dims[0] > 0 && (t->info.dims[0] % QK8_0) == 0 &&
+        t->info.dims[1] >= 16) {
+        inkling2_q8_0_upload_dense(
+            t->data, t->info.size_bytes,
+            (int)t->info.dims[0], (int)t->info.dims[1], &t->dev);
+        if (vram_bytes) *vram_bytes += t->info.size_bytes;
+        return;
+    }
+    upload_tensor(t, vram_bytes);
+}
+
 static void free_tensor(inkling2_tensor_t *t) {
     if (t && t->dev) {
+        inkling2_q8_0_unregister_dense(t->dev);
         cudaFree(t->dev);
         t->dev = NULL;
     }
@@ -448,23 +502,23 @@ int inkling2_gpu_prepare(inkling2_model_t *model, int *max_context_len, int fill
     // token_embd.weight stays host-resident (single-row lookup per token, freeing ~492 MiB VRAM).
     model->tok_embd.dev = NULL;
     upload_tensor(&model->tok_norm, &vram_bytes);
-    upload_tensor(&model->output, &vram_bytes);
+    upload_q8_dense_tensor(&model->output, &vram_bytes);
     upload_tensor(&model->output_norm, &vram_bytes);
     upload_tensor(&model->output_res_query, &vram_bytes);
 
     for (uint32_t i = 0; i < model->block_count; ++i) {
         inkling2_layer_t *L = &model->layers[i];
 
-        upload_tensor(&L->wq, &vram_bytes);
-        upload_tensor(&L->wk, &vram_bytes);
-        upload_tensor(&L->wv, &vram_bytes);
-        upload_tensor(&L->wo, &vram_bytes);
-        upload_tensor(&L->wqkv_gate, &vram_bytes);
+        upload_q8_dense_tensor(&L->wq, &vram_bytes);
+        upload_q8_dense_tensor(&L->wk, &vram_bytes);
+        upload_q8_dense_tensor(&L->wv, &vram_bytes);
+        upload_q8_dense_tensor(&L->wo, &vram_bytes);
+        upload_q8_dense_tensor(&L->wqkv_gate, &vram_bytes);
 
         upload_tensor(&L->attn_q_clip, &vram_bytes);
         upload_tensor(&L->attn_sink_proj, &vram_bytes);
 
-        upload_tensor(&L->attn_rel, &vram_bytes);
+        upload_q8_dense_tensor(&L->attn_rel, &vram_bytes);
         upload_tensor(&L->attn_rel_bias, &vram_bytes);
         upload_tensor(&L->attn_rel_clip, &vram_bytes);
 

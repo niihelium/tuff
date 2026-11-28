@@ -2,6 +2,7 @@
 #define INKLING2_EXPERT_CACHE_H
 
 #include "inkling2_model.h"
+#include "inkling2_doorbell.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <cuda_runtime.h>
@@ -19,6 +20,21 @@ void inkling2_expert_cache_free(inkling2_expert_cache_t *c);
 
 // Advance logical token step (lazy decay in moe_policy_t).
 void inkling2_expert_cache_step(inkling2_expert_cache_t *c);
+
+// Wait-free/lightweight token step advance for kept committed tokens only.
+// When speculative decoding verifies N tokens and keeps n_kept, advance decay
+// and rolling hit-rate stats without distorting decay on rejected branches.
+void inkling2_expert_cache_step_kept(inkling2_expert_cache_t *c, int n_kept);
+
+// Given per-expert routing hit counts from prefill for `phys_layer`, swap
+// zero-hit VRAM residents (within that layer or pool, respecting protection/pending
+// flags) for the prompt's hottest non-residents asynchronously on copy_stream.
+void inkling2_expert_cache_prefill_replan(
+    inkling2_expert_cache_t *c,
+    int                      phys_layer,
+    const int               *counts,
+    int                      n_experts,
+    int                      max_swaps);
 
 // Hybrid CPU-miss lookup for physical layer `phys_layer` and `n_ids` selected experts.
 // On hit: slots_out[i] >= 0, slot is protected for this layer's FFN, and `consumer` stream
@@ -61,6 +77,30 @@ void inkling2_expert_cache_host_ptrs(
 int inkling2_expert_cache_nvfp4_slots(const inkling2_expert_cache_t *c);
 int inkling2_expert_cache_q8_slots(const inkling2_expert_cache_t *c);
 void inkling2_expert_cache_print_stats(const inkling2_expert_cache_t *c);
+
+// Query immutable pool base pointers and strides for `phys_layer` (H73 device dispatch).
+void inkling2_expert_cache_pool_info(
+    const inkling2_expert_cache_t *c,
+    int                            phys_layer,
+    void                         **d_gu_base_out,
+    void                         **d_down_base_out,
+    size_t                        *gu_stride_out,
+    size_t                        *down_stride_out);
+
+// Drain pending bgfill submissions from previous forward pass, order `consumer`
+// stream after `copy_stream`, and copy the coherent `slot_of` snapshot to device.
+void inkling2_expert_cache_sync_snapshot(
+    inkling2_expert_cache_t *c,
+    int32_t                 *d_slot_of,
+    cudaStream_t             consumer);
+
+// Replay deterministic hit/miss accounting, moe_policy observations, and async
+// admissions across all logged visits after the 48-visit CUDA graph completes.
+void inkling2_expert_cache_post_forward_visits(
+    inkling2_expert_cache_t       *c,
+    const inkling2_db_visit_log_t *logs,
+    int                            n_visits,
+    int                            max_inflight);
 
 #ifdef __cplusplus
 }

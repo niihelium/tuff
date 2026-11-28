@@ -30,6 +30,16 @@ void inkling2_dspark_commit_stage(int n_keep, int pos0, cudaStream_t stream);
 // Returns number of drafted tokens `k`, or 0 on error.
 int inkling2_dspark_draft(int32_t anchor_tok, int pos, int k_req, int32_t *out_tokens);
 
+// Extended draft with per-step top-1 softmax probability (`out_confs[0..k-1]`, may be NULL)
+// and optional early-stop threshold on cumulative confidence (`min_cum_conf_stop`, may be NULL).
+int inkling2_dspark_draft_ex(
+    int32_t anchor_tok,
+    int pos,
+    int k_req,
+    int32_t *out_tokens,
+    float *out_confs,
+    const float *min_cum_conf_stop);
+
 #ifdef __cplusplus
 }
 #endif

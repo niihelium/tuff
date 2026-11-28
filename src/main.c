@@ -22,6 +22,7 @@
 #include "lfm25_model.h"
 #include "dflash.h"
 #include "inkling2_dspark.h"
+#include "inkling2_spec_policy.h"
 #include "qwen35.h"
 
 #define TF_MAX_BATCH 8   // == LFM25_MAX_BATCH
@@ -281,6 +282,9 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
                 free(rows);
                 return -1;
             }
+            if (c > 1 && inkling2_dspark_active()) {
+                inkling2_dspark_commit_stage(c, pos0 + p, 0);
+            }
             last = am[c - 1];
             if (cap && is_last) tuff_logit_capture(rows + (size_t)(c - 1) * vocab, vocab);
         }
@@ -372,6 +376,9 @@ typedef struct {
     int qwen_since_probe;              // emitted tokens outside a probe since the last probe started
     unsigned long long qwen_bypass;    // ordinary steps taken by the policy while a full-capacity draft existed
     unsigned long long qwen_switches;  // enable/disable transitions of the policy decision
+    // Inkling-2 H74 cost-aware adaptive DSpark + suffix lookup policy.
+    int ink_adapt;
+    inkling2_spec_policy_t *ink_policy;
 } spec_t;
 
 static int spec_cmp_double(const void *a, const void *b) {
@@ -457,6 +464,11 @@ static void spec_measure_costs(tuff_arch_t arch, const engine_vtable_t *vt, void
 }
 
 static void spec_print_policy(const spec_t *s) {
+    if (s->ink_adapt) {
+        fprintf(stderr, "[Tuff] spec: lossless Inkling2 DSpark+suffix speculation, k_max %d, H74 adaptive policy\n",
+                s->k_cap > 0 ? s->k_cap : s->kmax);
+        return;
+    }
     fprintf(stderr, "[Tuff] spec: lossless n-gram speculation, orders %d..%d, k_max %d, %s\n", s->nmax, s->nmin, s->kmax,
             s->k_fixed ? "FIXED k (LFM25_SPEC_K)" : "adaptive k");
     if (!s->k_fixed) {
@@ -523,14 +535,44 @@ static void spec_drafter_commit_stage(int n_keep, int pos0) {
 static void spec_set_engine_cap(spec_t *s, tuff_arch_t arch, void *eng) {
     if (arch == TUFF_ARCH_INKLING2_LOOP) {
         if (inkling2_dspark_active()) {
-            int k = 1;
             const char *ek = getenv("INKLING2_SPEC_K");
-            if (ek && ek[0]) k = atoi(ek);
-            if (k < 1) k = 1;
-            if (k > SPEC_KMAX) k = SPEC_KMAX;
-            s->k_cap = k;
-            s->k_fixed = k;
-            if (ek && ek[0] && s->kmax < k) s->kmax = k;
+            if (ek && ek[0]) {
+                int k = atoi(ek);
+                if (k < 1) k = 1;
+                if (k > SPEC_KMAX) k = SPEC_KMAX;
+                s->k_cap = k;
+                s->k_fixed = k;
+                s->ink_adapt = 0;
+                if (s->kmax < k) s->kmax = k;
+            } else {
+                const char *ea = getenv("INKLING2_ADAPT_K");
+                int adapt = (ea && ea[0] && strcmp(ea, "0") == 0) ? 0 : 1;
+                if (adapt) {
+                    const char *emk = getenv("INKLING2_ADAPT_MAX_K");
+                    int adapt_mk = (emk && emk[0]) ? atoi(emk) : 4;
+                    if (adapt_mk < 1) adapt_mk = 1;
+                    if (adapt_mk > SPEC_KMAX) adapt_mk = SPEC_KMAX;
+                    s->ink_adapt = 1;
+                    s->k_cap = adapt_mk;
+                    s->k_fixed = 0;
+                    if (s->kmax < adapt_mk) s->kmax = adapt_mk;
+                    if (!s->ink_policy) {
+                        s->ink_policy = (inkling2_spec_policy_t*)calloc(1, sizeof(inkling2_spec_policy_t));
+                    }
+                    if (s->ink_policy) {
+                        inkling2_spec_policy_init(s->ink_policy, adapt_mk);
+                    } else {
+                        // OOM fallback: deterministic fixed K=1
+                        s->ink_adapt = 0;
+                        s->k_cap = 1;
+                        s->k_fixed = 1;
+                    }
+                } else {
+                    s->ink_adapt = 0;
+                    s->k_cap = 1;
+                    s->k_fixed = 1;
+                }
+            }
         }
         return;
     }
@@ -581,10 +623,13 @@ static void spec_begin_run(spec_t *s, void *eng) {
     s->qwen_since_probe = 0;
     s->qwen_bypass = 0;
     s->qwen_switches = 0;
+    s->ink_adapt = 0;
+    if (s->ink_policy) inkling2_spec_policy_reset(s->ink_policy);
 }
 
 static void spec_push(spec_t *s, int32_t t) {
     if (s->n_hist < s->cap) s->hist[s->n_hist++] = t;
+    if (s->ink_adapt && s->ink_policy) inkling2_suffix_observe(s->ink_policy, &t, 1);
 }
 
 static int spec_bucket(int ml) {
@@ -866,6 +911,15 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     const int qwen_adaptive = s->qwen_adaptive;
     int qwen_spec = 0, qwen_sample = 0, qwen_full = 0;
     double qwen_t0 = 0.0;
+    // Inkling-2 H74 adaptive policy state for this step.
+    const int ink_adapt = (s->ink_adapt && s->ink_policy != NULL);
+    int ink_use_suffix = 0;
+    int ink_suf_match_len = 0;
+    int ink_draft_steps = 0;
+    int ink_conf_valid = 0;
+    float ink_draft_ms = 0.0f;
+    float ink_confs[SPEC_KMAX];
+
     if (qwen_adaptive) {
         qwen_spec = spec_qwen_gate(s, kcap, &qwen_sample, &qwen_full);
         qwen_t0 = omp_get_wtime();
@@ -878,6 +932,51 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
             // Only a draft that used the whole configured capacity may time the policy; a shortened or empty draft
             // still runs (losslessly) but is dropped from the estimate instead of corrupting it.
             if (qwen_sample && (dl <= 0 || (qwen_full && dl != kcap))) qwen_sample = 0;
+        }
+    } else if (ink_adapt) {
+        if (kcap > 0) {
+            inkling2_spec_policy_t *pol = s->ink_policy;
+            pol->step_max_k = kcap;
+            int32_t suf_toks[SPEC_KMAX];
+            const int suf_len = inkling2_suffix_propose(pol, t, NULL, 0, suf_toks, kcap);
+            ink_suf_match_len = pol->suffix.last_match_len;
+            const int k_plan = inkling2_spec_policy_choose_k(pol, suf_len > 0, suf_len, &ink_use_suffix);
+            if (k_plan <= 0) {
+                k = 0;
+                if (suf_len > 0) s->no_spec_with_draft++;
+            } else if (ink_use_suffix) {
+                k = k_plan < suf_len ? k_plan : suf_len;
+                for (int i = 0; i < k; ++i) d[i] = suf_toks[i];
+                ml = 6;
+            } else {
+                const float stop_thresh = inkling2_spec_policy_stop_threshold(pol);
+                const double dt0 = omp_get_wtime();
+                dl = inkling2_dspark_draft_ex(t, pos, k_plan, d, ink_confs,
+                                              (stop_thresh > 0.0f) ? &stop_thresh : NULL);
+                ink_draft_ms = (float)((omp_get_wtime() - dt0) * 1e3);
+                ink_draft_steps = dl;
+                ink_conf_valid = dl;
+                if (dl > 0 && dl < k_plan) pol->early_stops++;
+
+                // Extend past DSpark's accepted prefix when context repeats identically.
+                if (dl > 0 && dl < kcap && suf_len > dl &&
+                    memcmp(d, suf_toks, (size_t)dl * sizeof(int32_t)) == 0) {
+                    const float q_suf = inkling2_spec_policy_suffix_rate(pol, ink_suf_match_len);
+                    for (int j = dl; j < suf_len; ++j) {
+                        d[j] = suf_toks[j];
+                        ink_confs[j] = q_suf;
+                    }
+                    dl = suf_len;
+                }
+
+                if (dl > 0) {
+                    k = inkling2_spec_policy_pick_verified_k(pol, ink_confs, dl);
+                    if (k == 0) s->no_spec_with_draft++;
+                } else {
+                    k = 0;
+                }
+                ml = 6;
+            }
         }
     } else if (kcap > 0 && (spec_drafter_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
         if (spec_drafter_active()) {   // DFlash2 / DSpark block drafter: always has a draft
@@ -917,8 +1016,12 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
             fprintf(stderr, "[Tuff] FATAL: engine_forward_token failed at position %d\n", pos);
             job_exit(3);
         }
+        const float verify_ms = (float)((omp_get_wtime() - t0) * 1e3);
         spec_push(s, out[0]);
-        if (!s->k_fixed && !qwen_adaptive) {
+        if (ink_adapt) {
+            inkling2_spec_policy_observe(s->ink_policy, 0, 0, 0, 0,
+                                         ink_draft_steps, ink_draft_ms, verify_ms, NULL, 0);
+        } else if (!s->k_fixed && !qwen_adaptive) {
             const double x = (omp_get_wtime() - t0) / g_spec_cost[1];
             if (!g_spec_cost_measured && s->n_single == 0) s->m1 = x;   // static table is in nominal units: adopt the first reading
             else { const double a = s->n_single < 19 ? 1.0 / (double)(s->n_single + 1) : 0.05; s->m1 += a * (x - s->m1); }
@@ -943,14 +1046,18 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
         fprintf(stderr, "[Tuff] FATAL: speculative engine_rollback(%d) failed at position %d\n", m + 1, pos);
         job_exit(1);
     }
+    const double dt = omp_get_wtime() - t0;
     // Phase Q3: Track full block acceptance streak
     if (k > 0 && m == k) {
         s->copy_full_accept_streak++;
     } else {
         s->copy_full_accept_streak = 0;
     }
-    if (!s->k_fixed && !qwen_adaptive) {
-        const double dt = omp_get_wtime() - t0;
+    if (ink_adapt) {
+        inkling2_spec_policy_observe(s->ink_policy, k, m, ink_use_suffix, ink_suf_match_len,
+                                     ink_draft_steps, ink_draft_ms, (float)(dt * 1e3),
+                                     ink_use_suffix ? NULL : ink_confs, ink_conf_valid);
+    } else if (!s->k_fixed && !qwen_adaptive) {
         s->mb = 0.8 * s->mb + 0.2 * (dt / (g_spec_cost[k + 1] * s->m1));
         s->gain += (double)(m + 1) * g_spec_cost[1] * s->m1 - dt;
     }
@@ -969,7 +1076,13 @@ static void spec_print_stats(const spec_t *s, unsigned long long tokens) {
             s->steps, s->drafted, s->accepted, s->drafted ? 100.0 * (double)s->accepted / (double)s->drafted : 0.0,
             s->steps ? (double)tokens / (double)s->steps : 0.0, s->no_spec_with_draft);
     for (int k = 0; k <= s->kmax; ++k) fprintf(stderr, " k%d=%llu", k, s->hist_k[k]);
-    if (s->qwen_adaptive) {
+    if (s->ink_adapt && s->ink_policy) {
+        const inkling2_spec_policy_t *pol = s->ink_policy;
+        fprintf(stderr, " | H74 adaptive: T(1)=%.2f ms, draft=%.2f ms/step, suffix=%llu steps (%llu/%llu acc), early_stops=%llu, probes=%llu, k0_skips=%llu",
+                inkling2_spec_policy_verify_ms(pol, 1), pol->draft_ms,
+                pol->suffix_chosen, pol->suffix_accepted, pol->suffix_drafted,
+                pol->early_stops, pol->probe_count, pol->plain_skips);
+    } else if (s->qwen_adaptive) {
         char single[80], spec[80];
         if (s->qwen_single_valid) snprintf(single, sizeof(single), "%.2f ms/emitted token", s->qwen_single_spt * 1e3);
         else snprintf(single, sizeof(single), "unavailable (calibration incomplete)");
@@ -2026,6 +2139,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
             }
             spec_print_stats(&sp, (unsigned long long)(printed - 1));
             free(sp.hist);
+            free(sp.ink_policy);
         } else {
         for (int i = 0; i < n_predict; ++i) {
             printf("%d\n", curr_token);
@@ -2069,7 +2183,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         tm_mark("engine_init");
         if (!eng) {
             fprintf(stderr, "[Tuff] FATAL: engine initialization failed (run %d)\n", run + 1);
-            if (lfm_spec) free(lfm_sp.hist);
+            if (lfm_spec) { free(lfm_sp.hist); free(lfm_sp.ink_policy); }
             if (drafter) drafter_free(drafter);
             free(tok_per_sec);
             tokenizer_free(tok);
@@ -2209,7 +2323,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_free(eng);
         tm_mark("engine_free");
     }
-    if (lfm_spec) free(lfm_sp.hist);
+    if (lfm_spec) { free(lfm_sp.hist); free(lfm_sp.ink_policy); }
     if (drafter) drafter_free(drafter);
 
     double mean = 0.0;

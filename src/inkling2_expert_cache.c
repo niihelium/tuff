@@ -4,6 +4,7 @@
 #include "cuda_check.h"
 
 #include <cuda_runtime.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -16,12 +17,16 @@
 
 #define INKLING2_GGML_TYPE_NVFP4 40
 #define STAGE_RING_DEFAULT       32
-#define BGFILL_QUEUE             64
+#define BGFILL_QUEUE             128
 #define LES_MARGIN_DEFAULT       0.01f
 #define Q8_LES_MARGIN_DEFAULT    0.02f
+#define LOOP_VISIT_POWER         0.75f
 #define CORE_BOOST_DEFAULT       1.5f
 #define ADMIT_BUDGET_DEFAULT     2
 #define Q8_ADMIT_BUDGET_DEFAULT  1
+#define CACHE_BRAKE_WIN          64
+#define CACHE_BRAKE_DEFAULT      0
+#define CACHE_BRAKE_WARMUP_STEPS 8
 
 typedef struct {
     char       *ptr;
@@ -76,26 +81,42 @@ struct inkling2_expert_cache {
     size_t  layer_gu_bytes[INKLING2_MAX_LAYERS];
     size_t  layer_down_bytes[INKLING2_MAX_LAYERS];
 
-    int     *slot_of;        // [n_layers * n_experts] -> pool-local slot, or -1
-    uint64_t tick;
+    int      *slot_of;       // [n_layers * n_experts] -> pool-local slot, or -1
+    int       slot_of_pinned;
+    uint64_t *last_tick;     // [n_layers * n_experts] -> last tick expert was routed (LFRU recency)
+    uint64_t  tick;
 
     // Protected slots for the active layer (also stamped via slot_prot[s] == tick).
     int      prot_layer;
     int      prot_slots[64];
     int      n_prot;
 
-    // LES admission gating, loop-core priority boost, and per-layer admit budget.
+    // LES admission gating, loop-core priority boost, per-layer admit budget, and hit-rate brake.
     float    les_margin;
     float    q8_les_margin;
     float    core_boost;
     int      admit_budget;
     int      q8_admit_budget;
+    int      cache_brake;
+
+    // Rolling 64-step hit-rate window for hit-rate brake.
+    uint64_t win_hits[CACHE_BRAKE_WIN];
+    uint64_t win_lookups[CACHE_BRAKE_WIN];
+    int      win_head;
+    int      win_count;
+    uint64_t win_sum_hits;
+    uint64_t win_sum_lookups;
+    uint64_t win_prev_hits;
+    uint64_t win_prev_misses;
+    uint64_t brake_trips;
 
     // Dedicated copy_stream & bgfill worker pthread + non-blocking ring queue.
     int          cuda_device;
     cudaStream_t copy_stream;
     cudaStream_t last_consumer;
     int          has_consumer;
+    cudaEvent_t  snap_ev;
+    int          snap_ev_init;
 
     bgfill_req_t     bg_q[BGFILL_QUEUE];
     _Atomic uint64_t bg_prod_seq;
@@ -234,6 +255,19 @@ static int build_pinned_store(inkling2_expert_cache_t *c) {
                 (double)total / 1073741824.0);
         return 0;
     }
+
+#ifdef MADV_HUGEPAGE
+    if (parse_env_int("INKLING2_NO_THP", 0) != 1) {
+        const uintptr_t thp_align = (uintptr_t)2u << 20;
+        uintptr_t start   = (uintptr_t)base;
+        uintptr_t end     = start + (uintptr_t)total;
+        uintptr_t a_start = (start + thp_align - 1u) & ~(thp_align - 1u);
+        uintptr_t a_end   = end & ~(thp_align - 1u);
+        if (a_end > a_start) {
+            (void)madvise((void*)a_start, (size_t)(a_end - a_start), MADV_HUGEPAGE);
+        }
+    }
+#endif
 
     copy_seg_t *seg = (copy_seg_t*)malloc(sizeof(copy_seg_t) * (size_t)c->n_layers * 2);
     if (!seg) { munmap(base, total); return 0; }
@@ -396,12 +430,94 @@ static inline float layer_weight(const inkling2_expert_cache_t *c, int phys_laye
 }
 
 static inline float weighted_expert_score(const inkling2_expert_cache_t *c, int phys_layer, int expert) {
-    return moe_policy_score(c->pol, phys_layer, expert) * layer_weight(c, phys_layer);
+    float base = moe_policy_score(c->pol, phys_layer, expert) * layer_weight(c, phys_layer);
+    if (c->last_tick && phys_layer >= 0 && phys_layer < c->n_layers &&
+        expert >= 0 && expert < c->n_experts) {
+        uint64_t lt = c->last_tick[(size_t)phys_layer * (size_t)c->n_experts + (size_t)expert];
+        if (lt > 0 && c->tick >= lt) {
+            uint64_t age = c->tick - lt;
+            // Small recency tie-breaker (< 2.56e-4) so LFRU breaks equal-frequency ties by LRU
+            // without overriding frequency differences or LES hysteresis margins.
+            if (age < 256u) {
+                base += (float)(256u - age) * 1e-6f;
+            }
+        }
+    }
+    return base;
 }
 
 static int slot_in_bg_queue(const inkling2_expert_cache_t *c, const cache_pool_t *p, int s) {
     if (!p->slot_pending[s]) return 0;
     return atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < p->slot_fill_seq[s];
+}
+
+static int slot_is_protected_or_pending(const inkling2_expert_cache_t *c, cache_pool_t *p, int s) {
+    if (p->slot_prot[s] == c->tick) return 1;
+    if (!p->slot_pending[s]) return 0;
+    if (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < p->slot_fill_seq[s]) return 1;
+    cudaError_t q = cudaEventQuery(p->slot_ready_ev[s]);
+    if (q == cudaSuccess) {
+        p->slot_pending[s] = 0;
+        return 0;
+    }
+    if (q != cudaErrorNotReady) {
+        CUDA_CHECK(q);
+    }
+    return 1;
+}
+
+static inline int is_brake_active(const inkling2_expert_cache_t *c, const cache_pool_t *pool) {
+    if (c->cache_brake <= 0) return 0;
+    if (pool->n_used < pool->n_slots) return 0;
+    if (c->win_count < CACHE_BRAKE_WARMUP_STEPS || c->win_sum_lookups == 0) return 0;
+    return (c->win_sum_hits * 100ULL) >= ((uint64_t)c->cache_brake * c->win_sum_lookups);
+}
+
+static int enqueue_bgfill(
+    inkling2_expert_cache_t *c,
+    cache_pool_t            *pool,
+    int                      slot,
+    int                      phys_layer,
+    int                      expert,
+    int                     *consumer_synced)
+{
+    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_relaxed);
+    uint64_t done = atomic_load_explicit(&c->bg_done_seq, memory_order_acquire);
+    if (prod - done >= BGFILL_QUEUE) return 0;
+
+    int key = phys_layer * c->n_experts + expert;
+    if (pool->slot_key[slot] >= 0) {
+        c->slot_of[pool->slot_key[slot]] = -1;
+    } else {
+        pool->n_used++;
+    }
+
+    pool->slot_key[slot]      = key;
+    c->slot_of[key]           = slot;
+    pool->slot_prot[slot]     = c->tick;
+    pool->slot_pending[slot]  = 1;
+    pool->slot_fill_seq[slot] = prod + 1;
+
+    bgfill_req_t *req = &c->bg_q[prod % BGFILL_QUEUE];
+    int has_ev = 0;
+    if (consumer_synced && !*consumer_synced && c->has_consumer) {
+        CUDA_CHECK(cudaEventRecord(req->consumer_ev, c->last_consumer));
+        has_ev = 1;
+        *consumer_synced = 1;
+    }
+    req->pool_id         = pool->pool_id;
+    req->slot            = slot;
+    req->phys_layer      = phys_layer;
+    req->expert          = expert;
+    req->has_consumer_ev = has_ev;
+
+    pthread_mutex_lock(&c->bg_mtx);
+    atomic_store_explicit(&c->bg_prod_seq, prod + 1, memory_order_release);
+    pthread_cond_signal(&c->bg_cv);
+    pthread_mutex_unlock(&c->bg_mtx);
+
+    pool->admitted++;
+    return 1;
 }
 
 static int pick_free_slot(const inkling2_expert_cache_t *c, cache_pool_t *p) {
@@ -516,12 +632,24 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
 
     c->les_margin      = parse_env_float("INKLING2_LES_MARGIN", LES_MARGIN_DEFAULT);
     c->q8_les_margin   = parse_env_float("INKLING2_Q8_LES_MARGIN", Q8_LES_MARGIN_DEFAULT);
-    c->core_boost      = parse_env_float("INKLING2_CORE_BOOST", CORE_BOOST_DEFAULT);
+
+    // Loop-discounted heat: a layer visited v times per token gets v^-0.75 per-visit
+    // weight; since moe_policy_score normalizes out v per visit, total layer weight is
+    // v * v^-0.75 (~1.32x for v=3 instead of starving prelude/coda at 3.0x).
+    uint32_t v_loop = (model->loop_end > model->loop_start && model->loop_count > 1)
+                      ? model->loop_count : 1u;
+    float default_core_boost = (v_loop > 1u)
+                               ? ((float)v_loop * powf((float)v_loop, -LOOP_VISIT_POWER))
+                               : CORE_BOOST_DEFAULT;
+    c->core_boost      = parse_env_float("INKLING2_CORE_BOOST", default_core_boost);
     if (c->core_boost < 0.0f) c->core_boost = 1.0f;
     c->admit_budget    = parse_env_int("INKLING2_ADMIT_BUDGET", ADMIT_BUDGET_DEFAULT);
     if (c->admit_budget < 0) c->admit_budget = 0;
     c->q8_admit_budget = parse_env_int("INKLING2_Q8_ADMIT_BUDGET", Q8_ADMIT_BUDGET_DEFAULT);
     if (c->q8_admit_budget < 0) c->q8_admit_budget = 0;
+    c->cache_brake     = parse_env_int("INKLING2_CACHE_BRAKE", CACHE_BRAKE_DEFAULT);
+    if (c->cache_brake < 0)   c->cache_brake = 0;
+    if (c->cache_brake > 100) c->cache_brake = 100;
 
     CUDA_CHECK(cudaGetDevice(&c->cuda_device));
 
@@ -566,7 +694,7 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     size_t free_bytes = 0, total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-    uint64_t headroom_mb = 128;
+    uint64_t headroom_mb = 224;
     (void)parse_env_u64("INKLING2_VRAM_HEADROOM_MB", &headroom_mb);
     size_t headroom_bytes = (size_t)headroom_mb << 20;
     size_t budget = (free_bytes > headroom_bytes) ? (free_bytes - headroom_bytes) : 0;
@@ -625,8 +753,15 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     }
 
     size_t map_len = (size_t)c->n_layers * (size_t)c->n_experts;
-    c->slot_of = (int*)malloc(map_len * sizeof(int));
-    if (!c->slot_of) {
+    if (cudaMallocHost((void **)&c->slot_of, map_len * sizeof(int)) == cudaSuccess) {
+        c->slot_of_pinned = 1;
+    } else {
+        (void)cudaGetLastError();
+        c->slot_of = (int*)malloc(map_len * sizeof(int));
+        c->slot_of_pinned = 0;
+    }
+    c->last_tick = (uint64_t*)calloc(map_len, sizeof(uint64_t));
+    if (!c->slot_of || !c->last_tick) {
         inkling2_expert_cache_free(c);
         return NULL;
     }
@@ -636,6 +771,8 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     init_pool(&c->pools[1], 1);
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&c->copy_stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&c->snap_ev, cudaEventDisableTiming));
+    c->snap_ev_init = 1;
     for (int i = 0; i < BGFILL_QUEUE; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&c->bg_q[i].consumer_ev, cudaEventDisableTiming));
     }
@@ -683,12 +820,12 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
             "[INKLING2 CACHE] free VRAM %.0f MiB (headroom %llu MiB): "
             "Pool0(NVFP4) %d/%zu slots (%.1f MiB, gu %zu + down %zu B), "
             "Pool1(Q8_0) %d/%zu slots (%.1f MiB, gu %zu + down %zu B); host=%s; "
-            "les_margin=%.4f, q8_les_margin=%.4f, core_boost=%.2f, admit_budget=%d, q8_admit_budget=%d, bgfill_q=%d\n",
+            "les_margin=%.4f, q8_les_margin=%.4f, core_boost=%.3f, admit_budget=%d, q8_admit_budget=%d, brake=%d%%, bgfill_q=%d\n",
             (double)free_bytes / 1048576.0, (unsigned long long)headroom_mb,
             c->pools[0].n_slots, max_slots[0], p0_mb, c->pools[0].gu_bytes, c->pools[0].down_bytes,
             c->pools[1].n_slots, max_slots[1], p1_mb, c->pools[1].gu_bytes, c->pools[1].down_bytes,
             mode_name[c->host_mode],
-            c->les_margin, c->q8_les_margin, c->core_boost, c->admit_budget, c->q8_admit_budget, BGFILL_QUEUE);
+            c->les_margin, c->q8_les_margin, c->core_boost, c->admit_budget, c->q8_admit_budget, c->cache_brake, BGFILL_QUEUE);
 
     return c;
 }
@@ -724,12 +861,17 @@ void inkling2_expert_cache_free(inkling2_expert_cache_t *c) {
     for (int i = 0; i < BGFILL_QUEUE; ++i) {
         if (c->bg_q[i].consumer_ev) cudaEventDestroy(c->bg_q[i].consumer_ev);
     }
+    if (c->snap_ev_init) cudaEventDestroy(c->snap_ev);
     if (c->copy_stream) cudaStreamDestroy(c->copy_stream);
 
     free_pool(&c->pools[0]);
     free_pool(&c->pools[1]);
 
-    free(c->slot_of);
+    if (c->slot_of) {
+        if (c->slot_of_pinned) cudaFreeHost(c->slot_of);
+        else free(c->slot_of);
+    }
+    free(c->last_tick);
     moe_policy_free(c->pol);
     if (c->bg_sync_init) {
         pthread_cond_destroy(&c->bg_cv);
@@ -738,9 +880,35 @@ void inkling2_expert_cache_free(inkling2_expert_cache_t *c) {
     free(c);
 }
 
+void inkling2_expert_cache_step_kept(inkling2_expert_cache_t *c, int n_kept) {
+    if (!c || n_kept <= 0) return;
+    moe_policy_set_step(c->pol, moe_policy_get_step(c->pol) + n_kept);
+
+    uint64_t cur_hits   = c->pools[0].hits   + c->pools[1].hits;
+    uint64_t cur_misses = c->pools[0].misses + c->pools[1].misses;
+    uint64_t dhits      = cur_hits   - c->win_prev_hits;
+    uint64_t dmisses    = cur_misses - c->win_prev_misses;
+    uint64_t dlookups   = dhits + dmisses;
+    c->win_prev_hits    = cur_hits;
+    c->win_prev_misses  = cur_misses;
+
+    if (dlookups > 0) {
+        if (c->win_count == CACHE_BRAKE_WIN) {
+            c->win_sum_hits    -= c->win_hits[c->win_head];
+            c->win_sum_lookups -= c->win_lookups[c->win_head];
+        } else {
+            c->win_count++;
+        }
+        c->win_hits[c->win_head]    = dhits;
+        c->win_lookups[c->win_head] = dlookups;
+        c->win_sum_hits            += dhits;
+        c->win_sum_lookups         += dlookups;
+        c->win_head                 = (c->win_head + 1) % CACHE_BRAKE_WIN;
+    }
+}
+
 void inkling2_expert_cache_step(inkling2_expert_cache_t *c) {
-    if (!c) return;
-    moe_policy_step(c->pol);
+    inkling2_expert_cache_step_kept(c, 1);
 }
 
 unsigned inkling2_expert_cache_lookup_cpu(
@@ -765,8 +933,12 @@ unsigned inkling2_expert_cache_lookup_cpu(
     for (int i = 0; i < n_ids; ++i) {
         int exp = ids[i];
         int slot = -1;
-        if (pool->n_slots > 0 && exp >= 0 && exp < c->n_experts) {
-            slot = c->slot_of[phys_layer * c->n_experts + exp];
+        if (exp >= 0 && exp < c->n_experts) {
+            size_t key = (size_t)phys_layer * (size_t)c->n_experts + (size_t)exp;
+            if (c->last_tick) c->last_tick[key] = c->tick;
+            if (pool->n_slots > 0) {
+                slot = c->slot_of[key];
+            }
         }
 
         if (slot >= 0) {
@@ -823,6 +995,11 @@ void inkling2_expert_cache_admit(
         pool->adm_skipped += (uint64_t)n_miss;
         return;
     }
+    if (is_brake_active(c, pool)) {
+        c->brake_trips++;
+        pool->adm_skipped += (uint64_t)n_miss;
+        return;
+    }
     if (max_inflight < budget) budget = max_inflight;
 
     int consumer_synced = 0;
@@ -864,46 +1041,144 @@ void inkling2_expert_cache_admit(
             }
             if (les_margin >= 0.0f) {
                 float cand_score = weighted_expert_score(c, phys_layer, exp);
-                if (cand_score <= vic_score + les_margin) {
+                float threshold  = vic_score + les_margin;
+                if (cand_score <= threshold) {
                     pool->les_rejected++;
                     continue;
                 }
             }
         }
 
-        if (pool->slot_key[slot] >= 0) {
-            c->slot_of[pool->slot_key[slot]] = -1;
-        } else {
-            pool->n_used++;
+        if (!enqueue_bgfill(c, pool, slot, phys_layer, exp, &consumer_synced)) {
+            pool->adm_skipped += (uint64_t)(n_miss - i);
+            break;
         }
-
-        pool->slot_key[slot]      = key;
-        c->slot_of[key]           = slot;
-        pool->slot_prot[slot]     = c->tick;
-        pool->slot_pending[slot]  = 1;
-        pool->slot_fill_seq[slot] = prod + 1;
-
-        bgfill_req_t *req = &c->bg_q[prod % BGFILL_QUEUE];
-        int has_ev = 0;
-        if (!consumer_synced && c->has_consumer) {
-            CUDA_CHECK(cudaEventRecord(req->consumer_ev, c->last_consumer));
-            has_ev = 1;
-            consumer_synced = 1;
-        }
-        req->pool_id         = pool->pool_id;
-        req->slot            = slot;
-        req->phys_layer      = phys_layer;
-        req->expert          = exp;
-        req->has_consumer_ev = has_ev;
-
-        pthread_mutex_lock(&c->bg_mtx);
-        atomic_store_explicit(&c->bg_prod_seq, prod + 1, memory_order_release);
-        pthread_cond_signal(&c->bg_cv);
-        pthread_mutex_unlock(&c->bg_mtx);
-
-        pool->admitted++;
         issued++;
     }
+}
+
+typedef struct {
+    int   expert;
+    int   count;
+    float score;
+} replan_cand_t;
+
+typedef struct {
+    int   slot;
+    int   tier;  // 0 = free, 1 = same-layer zero-hit, 2 = pool zero-hit
+    float score;
+} replan_vic_t;
+
+static int cmp_replan_cand_desc(const void *a, const void *b) {
+    const replan_cand_t *ca = (const replan_cand_t *)a;
+    const replan_cand_t *cb = (const replan_cand_t *)b;
+    if (ca->count != cb->count) return (ca->count > cb->count) ? -1 : 1;
+    if (ca->score != cb->score) return (ca->score > cb->score) ? -1 : 1;
+    return (ca->expert < cb->expert) ? -1 : (ca->expert > cb->expert ? 1 : 0);
+}
+
+static int cmp_replan_vic_asc(const void *a, const void *b) {
+    const replan_vic_t *va = (const replan_vic_t *)a;
+    const replan_vic_t *vb = (const replan_vic_t *)b;
+    if (va->tier != vb->tier) return (va->tier < vb->tier) ? -1 : 1;
+    if (va->score != vb->score) return (va->score < vb->score) ? -1 : 1;
+    return (va->slot < vb->slot) ? -1 : (va->slot > vb->slot ? 1 : 0);
+}
+
+void inkling2_expert_cache_prefill_replan(
+    inkling2_expert_cache_t *c,
+    int                      phys_layer,
+    const int               *counts,
+    int                      n_experts,
+    int                      max_swaps)
+{
+    if (!c || phys_layer < 0 || phys_layer >= c->n_layers || !counts || n_experts <= 0 || max_swaps <= 0) {
+        return;
+    }
+
+    int pool_id = c->layer_pool[phys_layer];
+    cache_pool_t *pool = &c->pools[pool_id];
+    if (pool->n_slots <= 0) return;
+
+    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_relaxed);
+    uint64_t done = atomic_load_explicit(&c->bg_done_seq, memory_order_acquire);
+    int q_room = (prod - done < BGFILL_QUEUE) ? (int)(BGFILL_QUEUE - (prod - done)) : 0;
+    if (q_room <= 0) return;
+    int limit = (max_swaps < q_room) ? max_swaps : q_room;
+
+    int ne = (n_experts < c->n_experts) ? n_experts : c->n_experts;
+    replan_cand_t *cands = (replan_cand_t *)malloc((size_t)ne * sizeof(replan_cand_t));
+    replan_vic_t  *vics  = (replan_vic_t *)malloc((size_t)pool->n_slots * sizeof(replan_vic_t));
+    if (!cands || !vics) {
+        free(cands);
+        free(vics);
+        return;
+    }
+
+    int n_cands = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (counts[e] <= 0) continue;
+        if (c->slot_of[phys_layer * c->n_experts + e] >= 0) continue;
+        const void *src_gu = NULL, *src_dn = NULL;
+        inkling2_expert_cache_host_ptrs(c, phys_layer, e, &src_gu, &src_dn);
+        if (!src_gu || !src_dn) continue;
+        cands[n_cands].expert = e;
+        cands[n_cands].count  = counts[e];
+        cands[n_cands].score  = weighted_expert_score(c, phys_layer, e);
+        n_cands++;
+    }
+    if (n_cands == 0) {
+        free(cands);
+        free(vics);
+        return;
+    }
+
+    int n_vics = 0;
+    for (int s = 0; s < pool->n_slots; ++s) {
+        if (slot_is_protected_or_pending(c, pool, s)) continue;
+        int key = pool->slot_key[s];
+        if (key < 0) {
+            vics[n_vics].slot  = s;
+            vics[n_vics].tier  = 0;
+            vics[n_vics].score = 0.0f;
+            n_vics++;
+            continue;
+        }
+        int vic_layer = key / c->n_experts;
+        int vic_exp   = key % c->n_experts;
+        if (vic_layer == phys_layer) {
+            if (vic_exp >= ne || counts[vic_exp] == 0) {
+                vics[n_vics].slot  = s;
+                vics[n_vics].tier  = 1;
+                vics[n_vics].score = weighted_expert_score(c, vic_layer, vic_exp);
+                n_vics++;
+            }
+        } else if (moe_policy_score(c->pol, vic_layer, vic_exp) <= 0.0f) {
+            vics[n_vics].slot  = s;
+            vics[n_vics].tier  = 2;
+            vics[n_vics].score = weighted_expert_score(c, vic_layer, vic_exp);
+            n_vics++;
+        }
+    }
+
+    if (n_vics > 0) {
+        qsort(cands, (size_t)n_cands, sizeof(replan_cand_t), cmp_replan_cand_desc);
+        qsort(vics,  (size_t)n_vics,  sizeof(replan_vic_t),  cmp_replan_vic_asc);
+
+        int n_do = limit;
+        if (n_cands < n_do) n_do = n_cands;
+        if (n_vics  < n_do) n_do = n_vics;
+
+        int consumer_synced = 0;
+        for (int i = 0; i < n_do; ++i) {
+            if (!enqueue_bgfill(c, pool, vics[i].slot, phys_layer, cands[i].expert, &consumer_synced)) {
+                break;
+            }
+        }
+    }
+
+    free(cands);
+    free(vics);
 }
 
 void inkling2_expert_cache_slot_ptrs(
@@ -1000,9 +1275,142 @@ void inkling2_expert_cache_print_stats(const inkling2_expert_cache_t *c) {
             (double)up1 / 1048576.0, (unsigned long long)up1);
     fprintf(stderr,
             "[INKLING2 CACHE] Total (%d + %d slots): %llu lookups, %llu hits, %llu misses, hit_rate %.2f%% "
-            "(admitted %llu, les_rejected %llu, skipped %llu, %.1f MiB H2D, up_bytes %llu)\n",
+            "(admitted %llu, les_rejected %llu, skipped %llu, braked %llu, %.1f MiB H2D, up_bytes %llu)\n",
             p0->n_slots, p1->n_slots, (unsigned long long)ttot, (unsigned long long)thits,
             (unsigned long long)tmiss, rt, (unsigned long long)tadm,
             (unsigned long long)trej, (unsigned long long)tskip,
+            (unsigned long long)c->brake_trips,
             (double)tup / 1048576.0, (unsigned long long)tup);
+}
+
+void inkling2_expert_cache_pool_info(
+    const inkling2_expert_cache_t *c,
+    int                            phys_layer,
+    void                         **d_gu_base_out,
+    void                         **d_down_base_out,
+    size_t                        *gu_stride_out,
+    size_t                        *down_stride_out)
+{
+    if (d_gu_base_out)   *d_gu_base_out   = NULL;
+    if (d_down_base_out) *d_down_base_out = NULL;
+    if (gu_stride_out)   *gu_stride_out   = 0;
+    if (down_stride_out) *down_stride_out = 0;
+    if (!c || phys_layer < 0 || phys_layer >= c->n_layers) return;
+
+    const cache_pool_t *pool = &c->pools[c->layer_pool[phys_layer]];
+    if (d_gu_base_out)   *d_gu_base_out   = pool->d_gu;
+    if (d_down_base_out) *d_down_base_out = pool->d_down;
+    if (gu_stride_out)   *gu_stride_out   = pool->gu_stride;
+    if (down_stride_out) *down_stride_out = pool->down_stride;
+}
+
+void inkling2_expert_cache_sync_snapshot(
+    inkling2_expert_cache_t *c,
+    int32_t                 *d_slot_of,
+    cudaStream_t             consumer)
+{
+    if (!c || !d_slot_of) return;
+
+    // Wait for bgfill worker to finish enqueueing all async H2D uploads from previous token.
+    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire);
+    while (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < prod) {
+        sched_yield();
+    }
+
+    // Order `consumer` stream after `copy_stream` so every slot >= 0 is 100% resident before the graph runs.
+    if (prod > 0) {
+        CUDA_CHECK(cudaEventRecord(c->snap_ev, c->copy_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(consumer, c->snap_ev, 0));
+    }
+
+    for (int p = 0; p < 2; ++p) {
+        cache_pool_t *pool = &c->pools[p];
+        if (pool->n_slots <= 0 || !pool->slot_pending) continue;
+        for (int s = 0; s < pool->n_slots; ++s) {
+            if (pool->slot_pending[s] && pool->slot_fill_seq[s] <= prod) {
+                pool->slot_pending[s] = 0;
+            }
+        }
+    }
+    c->has_consumer = 0;
+
+    size_t map_bytes = (size_t)c->n_layers * (size_t)c->n_experts * sizeof(int32_t);
+    CUDA_CHECK(cudaMemcpyAsync(d_slot_of, c->slot_of, map_bytes, cudaMemcpyHostToDevice, consumer));
+}
+
+void inkling2_expert_cache_post_forward_visits(
+    inkling2_expert_cache_t       *c,
+    const inkling2_db_visit_log_t *logs,
+    int                            n_visits,
+    int                            max_inflight)
+{
+    if (!c || !logs || n_visits <= 0) return;
+
+    // Pass 1: Deterministic hit/miss accounting and moe_policy observation across all visits
+    // against the exact snapshot that ran on GPU.
+    for (int v = 0; v < n_visits; ++v) {
+        const inkling2_db_visit_log_t *vl = &logs[v];
+        int phys = vl->phys_layer;
+        int n_ids = vl->n_ids;
+        if (phys < 0 || phys >= c->n_layers || n_ids <= 0) continue;
+        if (n_ids > INKLING2_DB_MAX_PAIRS) n_ids = INKLING2_DB_MAX_PAIRS;
+
+        c->tick++;
+        cache_pool_t *pool = &c->pools[c->layer_pool[phys]];
+        for (int i = 0; i < n_ids; ++i) {
+            int exp  = vl->topk_ids[i];
+            int slot = vl->slot_ids[i];
+            if (exp >= 0 && exp < c->n_experts) {
+                size_t key = (size_t)phys * (size_t)c->n_experts + (size_t)exp;
+                if (c->last_tick) c->last_tick[key] = c->tick;
+            }
+            if (slot >= 0) {
+                pool->hits++;
+            } else {
+                pool->misses++;
+            }
+        }
+        moe_policy_observe(c->pol, phys, vl->topk_ids, n_ids);
+    }
+
+    // Pass 2: Deterministic admission across all visits (stream is already synchronized/idle).
+    if (max_inflight > 0) {
+        c->has_consumer = 0;
+        for (int v = 0; v < n_visits; ++v) {
+            const inkling2_db_visit_log_t *vl = &logs[v];
+            int phys = vl->phys_layer;
+            int n_ids = vl->n_ids;
+            if (phys < 0 || phys >= c->n_layers || n_ids <= 0) continue;
+            if (n_ids > INKLING2_DB_MAX_PAIRS) n_ids = INKLING2_DB_MAX_PAIRS;
+
+            cache_pool_t *pool = &c->pools[c->layer_pool[phys]];
+            if (pool->n_slots <= 0) continue;
+
+            c->tick++;
+            int uniq_miss[INKLING2_DB_MAX_PAIRS];
+            int n_uniq = 0;
+            for (int i = 0; i < n_ids; ++i) {
+                int exp = vl->topk_ids[i];
+                if (exp < 0 || exp >= c->n_experts) continue;
+                int cur_slot = c->slot_of[(size_t)phys * (size_t)c->n_experts + (size_t)exp];
+                if (cur_slot >= 0) {
+                    pool->slot_prot[cur_slot] = c->tick;
+                } else {
+                    int dup = 0;
+                    for (int j = 0; j < n_uniq; ++j) {
+                        if (uniq_miss[j] == exp) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                    if (!dup && n_uniq < INKLING2_DB_MAX_PAIRS) {
+                        uniq_miss[n_uniq++] = exp;
+                    }
+                }
+            }
+            if (n_uniq > 0) {
+                inkling2_expert_cache_admit(c, phys, uniq_miss, n_uniq, max_inflight);
+            }
+        }
+    }
 }

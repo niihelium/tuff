@@ -1,6 +1,9 @@
 // CPU expert worker pool and NVFP4 / Q8_0 kernels for Inkling2 MoE misses.
 // See include/inkling2_cpu_expert.h.
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -12,11 +15,30 @@
 #include <immintrin.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+static int g_cpu_nta = 1;
+static pthread_once_t g_cpu_nta_once = PTHREAD_ONCE_INIT;
+
+static void init_cpu_nta_impl(void) {
+    const char *e = getenv("INKLING2_CPU_NTA");
+    if (e && *e) {
+        g_cpu_nta = (atoi(e) != 0) ? 1 : 0;
+    } else {
+        g_cpu_nta = 1;
+    }
+}
+
+static inline int cpu_nta_enabled(void) {
+    pthread_once(&g_cpu_nta_once, init_cpu_nta_impl);
+    return g_cpu_nta;
+}
 
 // Local NVFP4 constants and block layout (avoids coupling to ggml_types.h edits).
 #define INK_GGML_TYPE_NVFP4 40
@@ -223,11 +245,15 @@ static inline __m256 q8_0_accum_block_avx2(
 }
 
 float row_dot_q8_0_q8_0_avx2(const block_q8_0 *row, const block_q8_0 *xq8, int nblk) {
+    const int use_nta = cpu_nta_enabled();
     const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+        }
         const float dy = h2f_c(xq8[b].d);
         const __m256i qy = _mm256_loadu_si256((const __m256i *)xq8[b].qs);
         if (b & 1) {
@@ -247,6 +273,7 @@ void row_dot_q8_0_q8_0_2rows_avx2(
         int nblk,
         float *out0,
         float *out1) {
+    const int use_nta = cpu_nta_enabled();
     const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 acc0_0 = _mm256_setzero_ps();
     __m256 acc0_1 = _mm256_setzero_ps();
@@ -254,8 +281,10 @@ void row_dot_q8_0_q8_0_2rows_avx2(
     __m256 acc1_1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
-        _mm_prefetch((const char *)(row0 + b + 4), _MM_HINT_T0);
-        _mm_prefetch((const char *)(row1 + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row0 + b + 4), _MM_HINT_NTA);
+            _mm_prefetch((const char *)(row1 + b + 4), _MM_HINT_NTA);
+        }
 
         const float dy = h2f_c(xq8[b].d);
         const __m256i qy = _mm256_loadu_si256((const __m256i *)xq8[b].qs);
@@ -294,6 +323,7 @@ static void row_dot_q8_0_q8_0_2cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m256i ones16 = _mm256_set1_epi16(1);
     const block_q8_0 *x0 = xq8_ptrs[0];
     const block_q8_0 *x1 = xq8_ptrs[1];
@@ -301,7 +331,12 @@ static void row_dot_q8_0_q8_0_2cols_avx2(
     __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
 
     for (int b = 0; b + 1 < nblk; b += 2) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+            if (b + 5 < nblk) {
+                _mm_prefetch((const char *)(row + b + 5), _MM_HINT_NTA);
+            }
+        }
         {
             const float   dx = h2f_c(row[b].d);
             const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
@@ -335,6 +370,7 @@ static void row_dot_q8_0_q8_0_3cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m256i ones16 = _mm256_set1_epi16(1);
     const block_q8_0 *x0 = xq8_ptrs[0];
     const block_q8_0 *x1 = xq8_ptrs[1];
@@ -344,7 +380,12 @@ static void row_dot_q8_0_q8_0_3cols_avx2(
     __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
 
     for (int b = 0; b + 1 < nblk; b += 2) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+            if (b + 5 < nblk) {
+                _mm_prefetch((const char *)(row + b + 5), _MM_HINT_NTA);
+            }
+        }
         {
             const float   dx = h2f_c(row[b].d);
             const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
@@ -382,6 +423,7 @@ static void row_dot_q8_0_q8_0_4cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m256i ones16 = _mm256_set1_epi16(1);
     const block_q8_0 *x0 = xq8_ptrs[0];
     const block_q8_0 *x1 = xq8_ptrs[1];
@@ -393,7 +435,12 @@ static void row_dot_q8_0_q8_0_4cols_avx2(
     __m256 acc3_0 = _mm256_setzero_ps(), acc3_1 = _mm256_setzero_ps();
 
     for (int b = 0; b + 1 < nblk; b += 2) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+            if (b + 5 < nblk) {
+                _mm_prefetch((const char *)(row + b + 5), _MM_HINT_NTA);
+            }
+        }
         {
             const float   dx = h2f_c(row[b].d);
             const __m256i qx = _mm256_loadu_si256((const __m256i *)row[b].qs);
@@ -496,6 +543,7 @@ static inline void nvfp4_accum_block_avx2(
 }
 
 float row_dot_nvfp4_q8_0_avx2(const ink_block_nvfp4_t *row, const block_q8_0 *xq8, int nblk) {
+    const int use_nta = cpu_nta_enabled();
     const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
     const __m128i m0f    = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -503,6 +551,9 @@ float row_dot_nvfp4_q8_0_avx2(const ink_block_nvfp4_t *row, const block_q8_0 *xq
     __m256 acc1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+        }
         const block_q8_0 *yq0 = xq8 + (size_t)2 * b + 0;
         const block_q8_0 *yq1 = xq8 + (size_t)2 * b + 1;
         const __m256i q8_01 = _mm256_loadu_si256((const __m256i *)yq0->qs);
@@ -522,6 +573,7 @@ void row_dot_nvfp4_q8_0_2rows_avx2(
         int nblk,
         float *out0,
         float *out1) {
+    const int use_nta = cpu_nta_enabled();
     const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
     const __m128i m0f    = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -531,8 +583,10 @@ void row_dot_nvfp4_q8_0_2rows_avx2(
     __m256 acc1_1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
-        _mm_prefetch((const char *)(row0 + b + 4), _MM_HINT_T0);
-        _mm_prefetch((const char *)(row1 + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row0 + b + 4), _MM_HINT_NTA);
+            _mm_prefetch((const char *)(row1 + b + 4), _MM_HINT_NTA);
+        }
 
         const block_q8_0 *yq0 = xq8 + (size_t)2 * b + 0;
         const block_q8_0 *yq1 = xq8 + (size_t)2 * b + 1;
@@ -588,6 +642,7 @@ static void row_dot_nvfp4_q8_0_2cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
     const __m128i m0f    = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -597,7 +652,9 @@ static void row_dot_nvfp4_q8_0_2cols_avx2(
     __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+        }
         const ink_block_nvfp4_t *blk = row + b;
         const size_t yoff = (size_t)2 * (size_t)b;
 
@@ -626,6 +683,7 @@ static void row_dot_nvfp4_q8_0_3cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
     const __m128i m0f    = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -637,7 +695,9 @@ static void row_dot_nvfp4_q8_0_3cols_avx2(
     __m256 acc2_0 = _mm256_setzero_ps(), acc2_1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+        }
         const ink_block_nvfp4_t *blk = row + b;
         const size_t yoff = (size_t)2 * (size_t)b;
 
@@ -669,6 +729,7 @@ static void row_dot_nvfp4_q8_0_4cols_avx2(
         const block_q8_0 *const *xq8_ptrs,
         int nblk,
         float *outs) {
+    const int use_nta = cpu_nta_enabled();
     const __m128i lut16  = _mm_loadu_si128((const __m128i *)g_kvalues_fp4);
     const __m128i m0f    = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -682,7 +743,9 @@ static void row_dot_nvfp4_q8_0_4cols_avx2(
     __m256 acc3_0 = _mm256_setzero_ps(), acc3_1 = _mm256_setzero_ps();
 
     for (int b = 0; b < nblk; ++b) {
-        _mm_prefetch((const char *)(row + b + 4), _MM_HINT_T0);
+        if (use_nta && b + 4 < nblk) {
+            _mm_prefetch((const char *)(row + b + 4), _MM_HINT_NTA);
+        }
         const ink_block_nvfp4_t *blk = row + b;
         const size_t yoff = (size_t)2 * (size_t)b;
 
@@ -851,8 +914,16 @@ typedef struct {
     int njobs;
 } ink_cdesc_t;
 
+typedef struct ink_cpool ink_cpool_t;
+
 typedef struct {
+    ink_cpool_t *pool;
+    int cpu_id;
+} ink_worker_arg_t;
+
+struct ink_cpool {
     pthread_t *th;
+    ink_worker_arg_t wargs[64];
     int nth;
     ink_cdesc_t desc[2];
     int par;
@@ -863,7 +934,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     long spin_ns;
-} ink_cpool_t;
+};
 
 static void run_gate_up_situ_1col(
         const ink_cjob_t *jb, int r0, int r1,
@@ -995,8 +1066,126 @@ static long now_ns(void) {
     return ts.tv_sec * 1000000000L + ts.tv_nsec;
 }
 
+#ifdef __linux__
+typedef struct {
+    int pkg_id;
+    int core_id;
+} ink_phys_key_t;
+
+// Discover distinct physical core CPU IDs via sysfs topology deduplication,
+// falling back to even CPU IDs / 0..n-1. Returns physical core count (>= 1).
+static int discover_physical_cpus(int *out_cpus, int cap, int *out_n_listed) {
+    cpu_set_t allowed;
+    int has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+
+    long nconf = sysconf(_SC_NPROCESSORS_CONF);
+    long nonln = sysconf(_SC_NPROCESSORS_ONLN);
+    int max_cpu = (int)(nconf > 0 ? nconf : (nonln > 0 ? nonln : 1));
+    if (max_cpu > CPU_SETSIZE) max_cpu = CPU_SETSIZE;
+    if (max_cpu > 1024) max_cpu = 1024;
+
+    ink_phys_key_t seen[1024];
+    int extra_cpus[1024];
+    int n_phys = 0;
+    int n_extra = 0;
+    int n_topo_ok = 0;
+
+    for (int cpu = 0; cpu < max_cpu; ++cpu) {
+        if (has_allowed && !CPU_ISSET(cpu, &allowed)) continue;
+
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", cpu);
+        FILE *fo = fopen(path, "r");
+        if (fo) {
+            int online = 1;
+            if (fscanf(fo, "%d", &online) == 1 && online == 0) {
+                fclose(fo);
+                continue;
+            }
+            fclose(fo);
+        }
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
+        FILE *fc = fopen(path, "r");
+        if (!fc) continue;
+        int core_id = -1;
+        int ok = (fscanf(fc, "%d", &core_id) == 1);
+        fclose(fc);
+        if (!ok || core_id < 0) continue;
+
+        int pkg_id = 0;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            if (fscanf(fp, "%d", &pkg_id) != 1) pkg_id = 0;
+            fclose(fp);
+        }
+
+        n_topo_ok++;
+        int dup = 0;
+        for (int k = 0; k < n_phys; ++k) {
+            if (seen[k].pkg_id == pkg_id && seen[k].core_id == core_id) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            seen[n_phys].pkg_id = pkg_id;
+            seen[n_phys].core_id = core_id;
+            if (out_cpus && n_phys < cap) {
+                out_cpus[n_phys] = cpu;
+            }
+            n_phys++;
+        } else if (n_extra < 1024) {
+            extra_cpus[n_extra++] = cpu;
+        }
+    }
+
+    if (n_topo_ok > 0 && n_phys > 0) {
+        int listed = (n_phys < cap) ? n_phys : cap;
+        if (out_cpus) {
+            for (int i = 0; i < n_extra && listed < cap; ++i) {
+                out_cpus[listed++] = extra_cpus[i];
+            }
+        }
+        if (out_n_listed) *out_n_listed = listed;
+        return n_phys;
+    }
+
+    // Fallback: prefer even CPU IDs, then odd / 0..n-1.
+    int n_onln = (int)(nonln > 0 ? nonln : 1);
+    if (n_onln > max_cpu) n_onln = max_cpu;
+    int listed = 0;
+    if (out_cpus) {
+        for (int pass = 0; pass < 2 && listed < cap; ++pass) {
+            for (int cpu = pass; cpu < max_cpu && listed < cap; cpu += 2) {
+                if (has_allowed && !CPU_ISSET(cpu, &allowed)) continue;
+                out_cpus[listed++] = cpu;
+            }
+        }
+        if (listed == 0) {
+            for (int cpu = 0; cpu < n_onln && listed < cap; ++cpu) {
+                out_cpus[listed++] = cpu;
+            }
+        }
+    }
+    if (out_n_listed) *out_n_listed = listed;
+    int est_phys = (n_onln >= 2) ? ((n_onln + 1) / 2) : 1;
+    return est_phys > 0 ? est_phys : 1;
+}
+#endif
+
 static void *pool_worker(void *arg) {
-    ink_cpool_t *p = (ink_cpool_t *)arg;
+    ink_worker_arg_t *warg = (ink_worker_arg_t *)arg;
+    ink_cpool_t *p = warg->pool;
+#ifdef __linux__
+    if (warg->cpu_id >= 0 && warg->cpu_id < CPU_SETSIZE) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(warg->cpu_id, &cpuset);
+        (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+    }
+#endif
     long idle_since = now_ns();
     unsigned spins = 0;
     for (;;) {
@@ -1026,7 +1215,7 @@ static void *pool_worker(void *arg) {
     return NULL;
 }
 
-static ink_cpool_t *pool_create(int nthreads) {
+static ink_cpool_t *pool_create(int nthreads, const int *cpu_ids, int n_cpu_ids) {
     ink_cpool_t *p = (ink_cpool_t *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     pthread_mutex_init(&p->mu, NULL);
@@ -1038,6 +1227,7 @@ static ink_cpool_t *pool_create(int nthreads) {
     atomic_init(&p->quit, 0);
     atomic_init(&p->sleepers, 0);
     p->nth = nthreads > 1 ? nthreads - 1 : 0;
+    if (p->nth > 64) p->nth = 64;
     p->th = (pthread_t *)calloc((size_t)p->nth + 1, sizeof(pthread_t));
     if (!p->th) {
         pthread_mutex_destroy(&p->mu);
@@ -1047,7 +1237,9 @@ static ink_cpool_t *pool_create(int nthreads) {
     }
     int started = 0;
     for (int i = 0; i < p->nth; ++i) {
-        if (pthread_create(&p->th[started], NULL, pool_worker, p) == 0) {
+        p->wargs[started].pool = p;
+        p->wargs[started].cpu_id = (cpu_ids && n_cpu_ids > 0) ? cpu_ids[(i + 1) % n_cpu_ids] : -1;
+        if (pthread_create(&p->th[started], NULL, pool_worker, &p->wargs[started]) == 0) {
             started++;
         }
     }
@@ -1159,10 +1351,28 @@ static int ensure_scratch_capacity(inkling2_cpu_expert_t *ce, int dim, int ffn_d
 
 inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn_dim) {
     ensure_ue4m3_lut();
+    (void)cpu_nta_enabled();
+
+    int phys_cpus[1024];
+    int n_cpu_ids = 0;
+    int phys_cores = 1;
+#ifdef __linux__
+    phys_cores = discover_physical_cpus(phys_cpus, 1024, &n_cpu_ids);
+#else
+    long onln = sysconf(_SC_NPROCESSORS_ONLN);
+    phys_cores = (onln > 0) ? (int)onln : 1;
+#endif
 
     if (nthreads <= 0) {
-        const char *e = getenv("TUFF_CPU_THREADS");
-        nthreads = (e && *e) ? atoi(e) : 7;
+        const char *e = getenv("INKLING2_CPU_THREADS");
+        if (!e || !*e) {
+            e = getenv("TUFF_CPU_THREADS");
+        }
+        if (e && *e) {
+            nthreads = atoi(e);
+        } else {
+            nthreads = phys_cores <= 8 ? phys_cores : 8;
+        }
     }
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 64) nthreads = 64;
@@ -1183,7 +1393,9 @@ inkling2_cpu_expert_t *inkling2_cpu_expert_create(int nthreads, int dim, int ffn
         return NULL;
     }
 
-    ce->pool = pool_create(nthreads);
+    const char *aff_env = getenv("INKLING2_CPU_AFFINITY");
+    const int use_affinity = (!aff_env || !*aff_env || atoi(aff_env) != 0);
+    ce->pool = pool_create(nthreads, use_affinity ? phys_cpus : NULL, use_affinity ? n_cpu_ids : 0);
     if (!ce->pool) {
         inkling2_cpu_expert_free(ce);
         return NULL;
