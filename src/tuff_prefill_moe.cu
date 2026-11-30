@@ -595,6 +595,7 @@ int tuff_prefill_moe_layer(
         !h_topk_ids || !h_topk_w ||
         desc->gate_bytes == 0 || desc->down_bytes == 0 ||
         (!desc->fused_gu && desc->up_bytes == 0)) {
+        fprintf(stderr, "[TPM] bad args S=%d max_S=%d\n", S, ctx->max_S);
         return -1;
     }
 
@@ -641,6 +642,7 @@ int tuff_prefill_moe_layer(
                 if (!desc->h_gate || !desc->h_gate[e] ||
                     !desc->h_down || !desc->h_down[e] ||
                     (!desc->fused_gu && (!desc->h_up || !desc->h_up[e]))) {
+                    fprintf(stderr, "[TPM] missing host ptrs e=%d\n", e);
                     return -1;
                 }
                 miss_exps[n_misses++] = e;
@@ -649,6 +651,7 @@ int tuff_prefill_moe_layer(
     }
 
     if (n_misses > 0 && exp_bank_bytes > ctx->bank_bytes) {
+        fprintf(stderr, "[TPM] exp_bank_bytes=%zu > bank_bytes=%zu\n", exp_bank_bytes, ctx->bank_bytes);
         return -1;
     }
 
@@ -723,6 +726,7 @@ int tuff_prefill_moe_layer(
         const int batch_n = (rem < max_per_batch) ? rem : max_per_batch;
         if (tpm_stage_miss_batch(ctx, pre, desc, miss_exps + offset, batch_n,
                                  g_al, u_al, exp_bank_bytes, &batch_layouts[pre]) != 0) {
+            fprintf(stderr, "[TPM] stage_miss_batch(pre) failed pre=%d\n", pre);
             return -1;
         }
         offset += batch_n;
@@ -765,6 +769,7 @@ int tuff_prefill_moe_layer(
             const int nxt_n   = (nxt_rem < max_per_batch) ? nxt_rem : max_per_batch;
             if (tpm_stage_miss_batch(ctx, cur, desc, miss_exps + offset, nxt_n,
                                      g_al, u_al, exp_bank_bytes, &batch_layouts[cur]) != 0) {
+                fprintf(stderr, "[TPM] stage_miss_batch(loop) failed b_idx=%d\n", b_idx);
                 return -1;
             }
             offset += nxt_n;

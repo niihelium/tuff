@@ -1603,7 +1603,7 @@ size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t by
 void inkling2_expert_cache_regrow(inkling2_expert_cache_t *c) {
     if (!c) return;
     const double t0 = cache_now_ms();
-    const size_t keep_free = 64ULL << 20;
+    const size_t keep_free = 224ULL << 20;
 
     int old0 = c->pools[0].n_slots;
     int old1 = c->pools[1].n_slots;

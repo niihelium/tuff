@@ -2937,6 +2937,7 @@ typedef struct {
     const void            **d_down_ptrs;
     const void            **h_gate_ptrs;
     const void            **h_down_ptrs;
+    int                    *h_pf_counts;
     tuff_prefill_moe_ctx_t *moe_ctx;
 } inkling2_prefill_ws_t;
 
@@ -2955,22 +2956,42 @@ static void prefill_ws_free(inkling2_prefill_ws_t *ws) {
     free(ws->d_down_ptrs);
     free(ws->h_gate_ptrs);
     free(ws->h_down_ptrs);
+    free(ws->h_pf_counts);
     memset(ws, 0, sizeof(*ws));
 }
 
-static int prefill_ws_alloc(
-        inkling2_prefill_ws_t  *ws,
+static size_t prefill_ws_slab_bytes(
         const inkling2_model_t *m,
         int                     chunk_cap,
-        int                     dspark_on) {
-    memset(ws, 0, sizeof(*ws));
-    ws->chunk_cap = chunk_cap;
-
-    int max_blocks = compute_final_n_blocks(m);
-    if (max_blocks < 1) max_blocks = 1;
-    if (max_blocks > INKLING2_MAX_BLOCKS_HIST) max_blocks = INKLING2_MAX_BLOCKS_HIST;
-    ws->max_blocks = max_blocks;
-
+        int                     dspark_on,
+        int                     max_blocks,
+        size_t                 *out_off_cur,
+        size_t                 *out_off_prelude,
+        size_t                 *out_off_bank_out,
+        size_t                 *out_off_blocks,
+        size_t                 *out_off_bank,
+        size_t                 *out_off_messages,
+        size_t                 *out_off_inp0,
+        size_t                 *out_off_inp1,
+        size_t                 *out_off_inp2,
+        size_t                 *out_off_tau,
+        size_t                 *out_off_ctrl,
+        size_t                 *out_off_mix,
+        size_t                 *out_off_mixed_att,
+        size_t                 *out_off_stage_union,
+        size_t                 *out_off_taps,
+        size_t                 *out_r_q,
+        size_t                 *out_r_k,
+        size_t                 *out_r_v,
+        size_t                 *out_r_r,
+        size_t                 *out_r_k_dyn,
+        size_t                 *out_r_v_dyn,
+        size_t                 *out_r_sinks,
+        size_t                 *out_r_gate,
+        size_t                 *out_r_tmp,
+        size_t                 *out_r_ffn_inp,
+        size_t                 *out_r_norm_x,
+        size_t                 *out_r_rlogits) {
     const size_t S        = (size_t)chunk_cap;
     const size_t n_embd   = (size_t)m->embedding_length;
     const size_t n_head   = (size_t)m->head_count;
@@ -2981,7 +3002,6 @@ static int prefill_ws_alloc(
     const size_t n_rel    = (size_t)m->relative_length;
     const size_t n_conv   = (size_t)m->shortconv_l_cache;
     const size_t n_exp    = (size_t)m->expert_count;
-    const size_t k_used   = (size_t)m->expert_used_count;
     const size_t rank     = (size_t)m->loop_gate_rank;
 
     size_t off = 0;
@@ -2999,15 +3019,11 @@ static int prefill_ws_alloc(
     const size_t off_ctrl     = off; off += WS_ALIGN(8u * (2u * n_embd + rank) * sizeof(float));
     const size_t off_mix      = off; off += WS_ALIGN(S * (32u + 4u * 32u) * sizeof(float));
 
-    // Overlaid buffers across mutually exclusive Attention vs FFN lifetimes:
-    //  1) d_mixed (pre-QKV & FFN mix) aliases d_attn_out (post-attention -> wo)
     const size_t mix_bytes     = WS_ALIGN(3u * S * n_embd * sizeof(float));
     const size_t attnout_bytes = WS_ALIGN(S * q_dim * sizeof(float));
     const size_t off_mixed_att = off;
     off += (mix_bytes > attnout_bytes) ? mix_bytes : attnout_bytes;
 
-    //  2) Attn projections (d_q, d_k, d_v, d_r, d_k_dyn, d_v_dyn, d_sinks, d_gate) alias
-    //     post-wo FFN buffers (d_tmp/d_moe_out, d_ffn_inp, d_norm_x, d_router_logits)
     size_t attn_off = 0;
     const size_t r_q      = attn_off; attn_off += WS_ALIGN(S * q_dim * sizeof(float));
     const size_t r_k      = attn_off; attn_off += WS_ALIGN(S * kv_dim * sizeof(float));
@@ -3027,11 +3043,94 @@ static int prefill_ws_alloc(
     const size_t off_stage_union = off;
     off += (attn_off > ffn_off) ? attn_off : ffn_off;
 
-    const size_t off_taps     = off;
+    const size_t off_taps = off;
     if (dspark_on) {
         off += WS_ALIGN(4u * S * n_embd * sizeof(float));
     }
     #undef WS_ALIGN
+
+    if (out_off_cur)         *out_off_cur         = off_cur;
+    if (out_off_prelude)     *out_off_prelude     = off_prelude;
+    if (out_off_bank_out)    *out_off_bank_out    = off_bank_out;
+    if (out_off_blocks)      *out_off_blocks      = off_blocks;
+    if (out_off_bank)        *out_off_bank        = off_bank;
+    if (out_off_messages)    *out_off_messages    = off_messages;
+    if (out_off_inp0)        *out_off_inp0        = off_inp0;
+    if (out_off_inp1)        *out_off_inp1        = off_inp1;
+    if (out_off_inp2)        *out_off_inp2        = off_inp2;
+    if (out_off_tau)         *out_off_tau         = off_tau;
+    if (out_off_ctrl)        *out_off_ctrl        = off_ctrl;
+    if (out_off_mix)         *out_off_mix         = off_mix;
+    if (out_off_mixed_att)   *out_off_mixed_att   = off_mixed_att;
+    if (out_off_stage_union) *out_off_stage_union = off_stage_union;
+    if (out_off_taps)        *out_off_taps        = off_taps;
+    if (out_r_q)             *out_r_q             = r_q;
+    if (out_r_k)             *out_r_k             = r_k;
+    if (out_r_v)             *out_r_v             = r_v;
+    if (out_r_r)             *out_r_r             = r_r;
+    if (out_r_k_dyn)         *out_r_k_dyn         = r_k_dyn;
+    if (out_r_v_dyn)         *out_r_v_dyn         = r_v_dyn;
+    if (out_r_sinks)         *out_r_sinks         = r_sinks;
+    if (out_r_gate)          *out_r_gate          = r_gate;
+    if (out_r_tmp)           *out_r_tmp           = r_tmp;
+    if (out_r_ffn_inp)       *out_r_ffn_inp       = r_ffn_inp;
+    if (out_r_norm_x)        *out_r_norm_x        = r_norm_x;
+    if (out_r_rlogits)       *out_r_rlogits       = r_rlogits;
+    return off;
+}
+
+static size_t prefill_ws_bytes(const inkling2_model_t *m, int chunk_cap, int dspark_on) {
+    int max_blocks = compute_final_n_blocks(m);
+    if (max_blocks < 1) max_blocks = 1;
+    if (max_blocks > INKLING2_MAX_BLOCKS_HIST) max_blocks = INKLING2_MAX_BLOCKS_HIST;
+    size_t slab = prefill_ws_slab_bytes(m, chunk_cap, dspark_on, max_blocks,
+                                        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, NULL, NULL, NULL);
+    size_t max_exp_bytes = 0;
+    const size_t n_exp = (size_t)m->expert_count;
+    for (uint32_t l = 0; l < m->block_count; ++l) {
+        const inkling2_layer_t *L = &m->layers[l];
+        size_t tot = (L->ffn_gate_up_exps.info.size_bytes / n_exp) +
+                     (L->ffn_down_exps.info.size_bytes / n_exp);
+        if (tot > max_exp_bytes) max_exp_bytes = tot;
+    }
+    size_t act_bytes  = (size_t)chunk_cap * (size_t)m->expert_used_count * (size_t)m->expert_ffn_length * sizeof(float);
+    size_t bank_bytes = ((max_exp_bytes + 255u) & ~((size_t)255u)) + 768u;
+    return slab + act_bytes + 2u * bank_bytes + (48ULL << 20);
+}
+
+static int prefill_ws_alloc(
+        inkling2_prefill_ws_t  *ws,
+        const inkling2_model_t *m,
+        int                     chunk_cap,
+        int                     dspark_on) {
+    memset(ws, 0, sizeof(*ws));
+    ws->chunk_cap = chunk_cap;
+
+    int max_blocks = compute_final_n_blocks(m);
+    if (max_blocks < 1) max_blocks = 1;
+    if (max_blocks > INKLING2_MAX_BLOCKS_HIST) max_blocks = INKLING2_MAX_BLOCKS_HIST;
+    ws->max_blocks = max_blocks;
+
+    const size_t S        = (size_t)chunk_cap;
+    const size_t n_embd   = (size_t)m->embedding_length;
+    const size_t n_exp    = (size_t)m->expert_count;
+    const size_t k_used   = (size_t)m->expert_used_count;
+
+    size_t off_cur, off_prelude, off_bank_out, off_blocks, off_bank, off_messages;
+    size_t off_inp0, off_inp1, off_inp2, off_tau, off_ctrl, off_mix;
+    size_t off_mixed_att, off_stage_union, off_taps;
+    size_t r_q, r_k, r_v, r_r, r_k_dyn, r_v_dyn, r_sinks, r_gate;
+    size_t r_tmp, r_ffn_inp, r_norm_x, r_rlogits;
+    size_t off = prefill_ws_slab_bytes(
+        m, chunk_cap, dspark_on, max_blocks,
+        &off_cur, &off_prelude, &off_bank_out, &off_blocks, &off_bank, &off_messages,
+        &off_inp0, &off_inp1, &off_inp2, &off_tau, &off_ctrl, &off_mix,
+        &off_mixed_att, &off_stage_union, &off_taps,
+        &r_q, &r_k, &r_v, &r_r, &r_k_dyn, &r_v_dyn, &r_sinks, &r_gate,
+        &r_tmp, &r_ffn_inp, &r_norm_x, &r_rlogits);
 
     if (cudaMalloc(&ws->d_slab, off) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -3096,12 +3195,13 @@ static int prefill_ws_alloc(
     ws->h_topk_w    = (float *)malloc(S * k_used * sizeof(float));
     ws->h_slots     = (int *)malloc(S * k_used * sizeof(int));
     ws->h_miss_ids  = (int *)malloc(n_exp * sizeof(int));
-    ws->d_gate_ptrs = (const void **)malloc(n_exp * sizeof(void *));
-    ws->d_down_ptrs = (const void **)malloc(n_exp * sizeof(void *));
-    ws->h_gate_ptrs = (const void **)malloc(n_exp * sizeof(void *));
-    ws->h_down_ptrs = (const void **)malloc(n_exp * sizeof(void *));
+    ws->d_gate_ptrs = (const void **)calloc(n_exp, sizeof(void *));
+    ws->d_down_ptrs = (const void **)calloc(n_exp, sizeof(void *));
+    ws->h_gate_ptrs = (const void **)calloc(n_exp, sizeof(void *));
+    ws->h_down_ptrs = (const void **)calloc(n_exp, sizeof(void *));
+    ws->h_pf_counts = (int *)calloc((size_t)m->block_count * n_exp, sizeof(int));
     if (!ws->h_topk_ids || !ws->h_topk_w || !ws->h_slots || !ws->h_miss_ids ||
-        !ws->d_gate_ptrs || !ws->d_down_ptrs || !ws->h_gate_ptrs || !ws->h_down_ptrs) {
+        !ws->d_gate_ptrs || !ws->d_down_ptrs || !ws->h_gate_ptrs || !ws->h_down_ptrs || !ws->h_pf_counts) {
         prefill_ws_free(ws);
         return -1;
     }
@@ -3427,6 +3527,7 @@ static void run_prefill_layer(
         const int eid  = ws->h_topk_ids[i];
         const int slot = ws->h_slots[i];
         if (eid < 0 || eid >= n_exp) continue;
+        if (ws->h_pf_counts) ws->h_pf_counts[(size_t)phys * (size_t)n_exp + (size_t)eid]++;
         if (slot >= 0) {
             if (!ws->d_gate_ptrs[eid]) {
                 void *d_gu = NULL, *d_dn = NULL;
@@ -3492,7 +3593,9 @@ static void run_prefill_layer(
     memset((void *)ws->h_gate_ptrs, 0, (size_t)n_exp * sizeof(void *));
     memset((void *)ws->h_down_ptrs, 0, (size_t)n_exp * sizeof(void *));
     if (rc != 0) {
-        fprintf(stderr, "[INKLING2] ERROR: tuff_prefill_moe_layer failed at phys_layer=%d\n", phys);
+        cudaError_t ce = cudaGetLastError();
+        fprintf(stderr, "[INKLING2] ERROR: tuff_prefill_moe_layer failed at phys_layer=%d (c=%d, cuda=%s)\n",
+                phys, c, cudaGetErrorString(ce));
         abort();
     }
 
@@ -3535,7 +3638,7 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
         inkling2_dspark_reset();
     }
 
-    int chunk_cap = 1024;
+    int chunk_cap = 4096;
     const char *chunk_env = getenv("TUFF_PREFILL_CHUNK");
     const int has_env = (chunk_env && *chunk_env);
     if (has_env) {
@@ -3543,8 +3646,15 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
         if (v > 0) chunk_cap = v;
     }
     if (chunk_cap < 16) chunk_cap = 16;
-    if (chunk_cap > 1024) chunk_cap = 1024;
+    if (chunk_cap > 4096) chunk_cap = 4096;
     if (n < chunk_cap) chunk_cap = n;
+
+    int pf_loan = 1;
+    {
+        const char *le = getenv("INKLING2_PF_LOAN");
+        if (le && *le) pf_loan = atoi(le);
+    }
+    int did_loan = 0;
 
     inkling2_prefill_ws_t ws;
     int alloc_ok = 0;
@@ -3553,6 +3663,20 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
             chunk_cap = try_cap;
             alloc_ok = 1;
             break;
+        }
+        if (pf_loan && eng->expert_cache && !did_loan) {
+            size_t free_b = 0, total_b = 0;
+            (void)cudaMemGetInfo(&free_b, &total_b);
+            size_t need_b = prefill_ws_bytes(m, try_cap, dspark_on);
+            size_t shortfall = (need_b > free_b) ? (need_b - free_b) : (64ULL << 20);
+            if (inkling2_expert_cache_release_bytes(eng->expert_cache, shortfall + (64ULL << 20)) > 0) {
+                did_loan = 1;
+                if (prefill_ws_alloc(&ws, m, try_cap, dspark_on) == 0) {
+                    chunk_cap = try_cap;
+                    alloc_ok = 1;
+                    break;
+                }
+            }
         }
         if (try_cap == 16) break;
     }
@@ -3724,7 +3848,24 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    int *pf_counts_copy = NULL;
+    if (did_loan && eng->expert_cache && ws.h_pf_counts) {
+        size_t cnt_bytes = (size_t)m->block_count * (size_t)m->expert_count * sizeof(int);
+        pf_counts_copy = (int *)malloc(cnt_bytes);
+        if (pf_counts_copy) memcpy(pf_counts_copy, ws.h_pf_counts, cnt_bytes);
+    }
     prefill_ws_free(&ws);
+    if (did_loan && eng->expert_cache) {
+        inkling2_expert_cache_regrow(eng->expert_cache);
+        if (pf_counts_copy) {
+            const int n_exp = (int)m->expert_count;
+            for (int l = 0; l < n_phys; ++l) {
+                inkling2_expert_cache_prefill_replan(
+                    eng->expert_cache, l, pf_counts_copy + (size_t)l * n_exp, n_exp, 64);
+            }
+            free(pf_counts_copy);
+        }
+    }
     {
         static int debug_shrink_done = 0;
         const char *ds = getenv("INKLING2_DEBUG_SHRINK");
