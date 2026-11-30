@@ -86,6 +86,7 @@ set(SOURCES
     src/qwen_cpu_expert.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
+    src/tuff_vmm.c
     src/tuff_moe_router.c
     src/tuff_moe_dispatch.c
     src/tuff_prefill_gemm.cu
@@ -140,6 +141,7 @@ add_executable(tuff-server
     src/qwen_cpu_expert.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
+    src/tuff_vmm.c
     src/tuff_moe_router.c
     src/tuff_moe_dispatch.c
     src/tuff_prefill_gemm.cu
@@ -446,6 +448,16 @@ target_compile_options(qwen-batch-test PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${TUFF_CUDA_STREAM_FLAG}>
 )
 target_link_libraries(qwen-batch-test PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cupti OpenMP::OpenMP_C Threads::Threads llama ggml ggml-cpu ggml-cuda ggml-base m)
+
+add_executable(tuff-vmm-test
+    src/tuff_vmm.c
+    tests/test_tuff_vmm.cu
+)
+target_compile_options(tuff-vmm-test PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-g -O2 -Wall -Wextra -march=native -mfma -mavx2 -mf16c>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${TUFF_CUDA_STREAM_FLAG}>
+)
+target_link_libraries(tuff-vmm-test PRIVATE CUDA::cudart CUDA::cuda_driver)
 
 
 
