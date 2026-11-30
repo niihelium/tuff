@@ -3573,6 +3573,16 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     prefill_ws_free(&ws);
+    {
+        static int debug_shrink_done = 0;
+        const char *ds = getenv("INKLING2_DEBUG_SHRINK");
+        if (!debug_shrink_done && ds && atoi(ds) > 0 && eng->expert_cache) {
+            debug_shrink_done = 1;
+            size_t req = (size_t)atoi(ds) << 20;
+            inkling2_expert_cache_release_bytes(eng->expert_cache, req);
+            inkling2_expert_cache_regrow(eng->expert_cache);
+        }
+    }
     return best_token;
 }
 

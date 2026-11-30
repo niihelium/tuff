@@ -87,6 +87,10 @@ int inkling2_expert_cache_nvfp4_slots(const inkling2_expert_cache_t *c);
 int inkling2_expert_cache_q8_slots(const inkling2_expert_cache_t *c);
 void inkling2_expert_cache_print_stats(const inkling2_expert_cache_t *c);
 
+// Elastic VMM pool tail release / regrow (lossless; preserves base VA pointers).
+size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t bytes);
+void   inkling2_expert_cache_regrow(inkling2_expert_cache_t *c);
+
 // Query immutable pool base pointers and strides for `phys_layer` (H73 device dispatch).
 void inkling2_expert_cache_pool_info(
     const inkling2_expert_cache_t *c,

@@ -2,6 +2,7 @@
 #include "inkling2_expert_cache.h"
 #include "moe_policy.h"
 #include "cuda_check.h"
+#include "tuff_vmm.h"
 
 #include <cuda_runtime.h>
 #include <math.h>
@@ -44,16 +45,20 @@ typedef struct {
 } bgfill_req_t;
 
 typedef struct {
-    int         pool_id;     // 0 = NVFP4, 1 = Q8_0
-    int         n_slots;
-    int         n_used;
-    int         free_cursor;
-    size_t      gu_bytes;
-    size_t      down_bytes;
-    size_t      gu_stride;
-    size_t      down_stride;
-    char       *d_gu;
-    char       *d_down;
+    int           pool_id;     // 0 = NVFP4, 1 = Q8_0
+    int           n_slots;
+    int           n_slots_max;
+    int           n_used;
+    int           free_cursor;
+    size_t        gu_bytes;
+    size_t        down_bytes;
+    size_t        gu_stride;
+    size_t        down_stride;
+    char         *d_gu;
+    char         *d_down;
+    int           is_vmm;
+    tuff_vrange_t v_gu;
+    tuff_vrange_t v_down;
 
     int        *slot_key;      // [n_slots] -> layer * n_experts + expert, or -1
     uint64_t   *slot_prot;     // [n_slots] -> tick protecting slot from eviction
@@ -377,26 +382,46 @@ static void init_pool(cache_pool_t *p, int pool_id) {
     p->pool_id = pool_id;
     if (p->n_slots <= 0) {
         p->n_slots = 0;
+        p->n_slots_max = 0;
         return;
     }
 
+    p->n_slots_max = p->n_slots;
     p->gu_stride   = ALIGN256(p->gu_bytes);
     p->down_stride = ALIGN256(p->down_bytes);
 
-    CUDA_CHECK(cudaMalloc((void**)&p->d_gu,   (size_t)p->n_slots * p->gu_stride));
-    CUDA_CHECK(cudaMalloc((void**)&p->d_down, (size_t)p->n_slots * p->down_stride));
+    size_t gu_tot = (size_t)p->n_slots_max * p->gu_stride;
+    size_t dn_tot = (size_t)p->n_slots_max * p->down_stride;
+    p->is_vmm = 0;
+    if (tuff_vmm_available()) {
+        if (tuff_vrange_reserve(&p->v_gu, gu_tot) == 0 &&
+            tuff_vrange_reserve(&p->v_down, dn_tot) == 0 &&
+            tuff_vrange_map_range(&p->v_gu, 0, gu_tot) == 0 &&
+            tuff_vrange_map_range(&p->v_down, 0, dn_tot) == 0) {
+            p->d_gu   = (char *)tuff_vrange_ptr(&p->v_gu, 0);
+            p->d_down = (char *)tuff_vrange_ptr(&p->v_down, 0);
+            p->is_vmm = 1;
+        } else {
+            tuff_vrange_free(&p->v_gu);
+            tuff_vrange_free(&p->v_down);
+        }
+    }
+    if (!p->is_vmm) {
+        CUDA_CHECK(cudaMalloc((void**)&p->d_gu,   gu_tot));
+        CUDA_CHECK(cudaMalloc((void**)&p->d_down, dn_tot));
+    }
 
-    p->slot_key      = (int*)malloc((size_t)p->n_slots * sizeof(int));
-    p->slot_prot     = (uint64_t*)calloc((size_t)p->n_slots, sizeof(uint64_t));
-    p->slot_ready_ev = (cudaEvent_t*)malloc((size_t)p->n_slots * sizeof(cudaEvent_t));
-    p->slot_pending  = (uint8_t*)calloc((size_t)p->n_slots, sizeof(uint8_t));
-    p->slot_fill_seq = (uint64_t*)calloc((size_t)p->n_slots, sizeof(uint64_t));
+    p->slot_key      = (int*)malloc((size_t)p->n_slots_max * sizeof(int));
+    p->slot_prot     = (uint64_t*)calloc((size_t)p->n_slots_max, sizeof(uint64_t));
+    p->slot_ready_ev = (cudaEvent_t*)malloc((size_t)p->n_slots_max * sizeof(cudaEvent_t));
+    p->slot_pending  = (uint8_t*)calloc((size_t)p->n_slots_max, sizeof(uint8_t));
+    p->slot_fill_seq = (uint64_t*)calloc((size_t)p->n_slots_max, sizeof(uint64_t));
     if (!p->slot_key || !p->slot_prot || !p->slot_ready_ev || !p->slot_pending || !p->slot_fill_seq) {
         fprintf(stderr, "[INKLING2 CACHE] FATAL: OOM allocating metadata for pool %d\n", pool_id);
         exit(EXIT_FAILURE);
     }
 
-    for (int s = 0; s < p->n_slots; ++s) {
+    for (int s = 0; s < p->n_slots_max; ++s) {
         p->slot_key[s] = -1;
         CUDA_CHECK(cudaEventCreateWithFlags(&p->slot_ready_ev[s], cudaEventDisableTiming));
     }
@@ -405,12 +430,18 @@ static void init_pool(cache_pool_t *p, int pool_id) {
 
 static void free_pool(cache_pool_t *p) {
     if (p->slot_ready_ev) {
-        for (int s = 0; s < p->n_slots; ++s) {
+        int cnt = p->n_slots_max > 0 ? p->n_slots_max : p->n_slots;
+        for (int s = 0; s < cnt; ++s) {
             cudaEventDestroy(p->slot_ready_ev[s]);
         }
     }
-    if (p->d_gu)   cudaFree(p->d_gu);
-    if (p->d_down) cudaFree(p->d_down);
+    if (p->is_vmm) {
+        tuff_vrange_free(&p->v_gu);
+        tuff_vrange_free(&p->v_down);
+    } else {
+        if (p->d_gu)   cudaFree(p->d_gu);
+        if (p->d_down) cudaFree(p->d_down);
+    }
     free(p->slot_key);
     free(p->slot_prot);
     free(p->slot_ready_ev);
@@ -1477,5 +1508,139 @@ void inkling2_expert_cache_post_forward_visits(
                 inkling2_expert_cache_admit(c, phys, uniq_miss, n_uniq, max_inflight);
             }
         }
+    }
+}
+
+static double cache_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void drain_bgfill_and_copy(inkling2_expert_cache_t *c) {
+    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire);
+    while (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < prod) {
+        sched_yield();
+    }
+    if (c->copy_stream) {
+        (void)cudaStreamSynchronize(c->copy_stream);
+    }
+    for (int p = 0; p < 2; ++p) {
+        cache_pool_t *pool = &c->pools[p];
+        if (!pool->slot_pending) continue;
+        int cnt = pool->n_slots_max > 0 ? pool->n_slots_max : pool->n_slots;
+        for (int s = 0; s < cnt; ++s) {
+            pool->slot_pending[s] = 0;
+        }
+    }
+    c->has_consumer = 0;
+}
+
+static size_t pool_keep_bytes(size_t n_slots, size_t stride, size_t gran) {
+    if (n_slots == 0 || stride == 0 || gran == 0) return 0;
+    size_t b = n_slots * stride;
+    return ((b + gran - 1) / gran) * gran;
+}
+
+size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t bytes) {
+    if (!c || bytes == 0) return 0;
+    const double t0 = cache_now_ms();
+    drain_bgfill_and_copy(c);
+
+    size_t freed = 0;
+    for (int p = 0; p < 2 && freed < bytes; ++p) {
+        cache_pool_t *pool = &c->pools[p];
+        if (!pool->is_vmm || pool->n_slots <= 0) continue;
+
+        const size_t gran = pool->v_gu.gran ? pool->v_gu.gran : tuff_vmm_granularity();
+        const size_t need = bytes - freed;
+        const size_t cur_mapped = pool->v_gu.mapped_bytes + pool->v_down.mapped_bytes;
+
+        int n_new = pool->n_slots;
+        size_t gu_keep = pool->v_gu.mapped_bytes;
+        size_t dn_keep = pool->v_down.mapped_bytes;
+        size_t pool_freed = 0;
+        while (n_new > 0 && pool_freed < need) {
+            n_new--;
+            gu_keep = pool_keep_bytes((size_t)n_new, pool->gu_stride, gran);
+            dn_keep = pool_keep_bytes((size_t)n_new, pool->down_stride, gran);
+            size_t new_mapped = (gu_keep < pool->v_gu.mapped_bytes ? gu_keep : pool->v_gu.mapped_bytes)
+                              + (dn_keep < pool->v_down.mapped_bytes ? dn_keep : pool->v_down.mapped_bytes);
+            pool_freed = (cur_mapped > new_mapped) ? (cur_mapped - new_mapped) : 0;
+        }
+        if (pool_freed == 0 || n_new == pool->n_slots) continue;
+
+        const int old_slots = pool->n_slots;
+        for (int s = n_new; s < old_slots; ++s) {
+            int key = pool->slot_key[s];
+            if (key >= 0) {
+                if (c->slot_of) c->slot_of[key] = -1;
+                pool->slot_key[s] = -1;
+                if (pool->n_used > 0) pool->n_used--;
+            }
+            pool->slot_pending[s] = 0;
+            pool->slot_prot[s]    = 0;
+        }
+        pool->n_slots = n_new;
+        if (n_new == 0 || pool->free_cursor >= n_new) pool->free_cursor = 0;
+
+        if (pool->v_gu.reserved > gu_keep) {
+            tuff_vrange_unmap_range(&pool->v_gu, gu_keep, pool->v_gu.reserved - gu_keep);
+        }
+        if (pool->v_down.reserved > dn_keep) {
+            tuff_vrange_unmap_range(&pool->v_down, dn_keep, pool->v_down.reserved - dn_keep);
+        }
+        const size_t after_mapped = pool->v_gu.mapped_bytes + pool->v_down.mapped_bytes;
+        const size_t actual = (cur_mapped > after_mapped) ? (cur_mapped - after_mapped) : 0;
+        freed += actual;
+
+        fprintf(stderr, "[INKLING2 CACHE] shrink pool%d: %d -> %d slots (freed %.1f MiB, %.1f ms)\n",
+                p, old_slots, n_new, (double)actual / 1048576.0, cache_now_ms() - t0);
+    }
+    return freed;
+}
+
+void inkling2_expert_cache_regrow(inkling2_expert_cache_t *c) {
+    if (!c) return;
+    const double t0 = cache_now_ms();
+    const size_t keep_free = 64ULL << 20;
+
+    int old0 = c->pools[0].n_slots;
+    int old1 = c->pools[1].n_slots;
+
+    for (int p = 0; p < 2; ++p) {
+        cache_pool_t *pool = &c->pools[p];
+        if (!pool->is_vmm || pool->n_slots >= pool->n_slots_max) continue;
+
+        const size_t gran = pool->v_gu.gran ? pool->v_gu.gran : tuff_vmm_granularity();
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) continue;
+        size_t avail = (free_b > keep_free) ? (free_b - keep_free) : 0;
+
+        while (pool->n_slots < pool->n_slots_max) {
+            int next_n = pool->n_slots + 1;
+            size_t gu_need = pool_keep_bytes((size_t)next_n, pool->gu_stride, gran);
+            size_t dn_need = pool_keep_bytes((size_t)next_n, pool->down_stride, gran);
+            size_t add_gu  = (gu_need > pool->v_gu.mapped_bytes)   ? (gu_need - pool->v_gu.mapped_bytes)   : 0;
+            size_t add_dn  = (dn_need > pool->v_down.mapped_bytes) ? (dn_need - pool->v_down.mapped_bytes) : 0;
+            if (add_gu + add_dn > avail) break;
+
+            if (tuff_vrange_map_range(&pool->v_gu, 0, (size_t)next_n * pool->gu_stride) != 0 ||
+                tuff_vrange_map_range(&pool->v_down, 0, (size_t)next_n * pool->down_stride) != 0) {
+                /* Roll back partial granule if only one succeeded cleanly? Next check stops anyway. */
+                break;
+            }
+            avail -= (add_gu + add_dn);
+            int s = pool->n_slots;
+            pool->slot_key[s]     = -1;
+            pool->slot_pending[s] = 0;
+            pool->slot_prot[s]    = 0;
+            pool->n_slots         = next_n;
+        }
+    }
+
+    if (c->pools[0].n_slots != old0 || c->pools[1].n_slots != old1) {
+        fprintf(stderr, "[INKLING2 CACHE] regrow: pool0 %d->%d, pool1 %d->%d (%.1f ms)\n",
+                old0, c->pools[0].n_slots, old1, c->pools[1].n_slots, cache_now_ms() - t0);
     }
 }
