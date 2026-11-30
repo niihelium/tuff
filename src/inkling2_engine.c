@@ -177,7 +177,17 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
     const uint32_t rank     = model->loop_gate_rank;
     const uint32_t vocab_u  = model->vocab_size_unpadded;
 
-    // 1. 48-slot F16 KV cache (40 SWA slots @ sliding_window + 8 global slots @ max_context_len)
+    // 1. 48-slot KV cache (40 SWA slots @ sliding_window F16 + 8 global slots @ max_context_len in kv_type)
+    int kv_type = INKLING2_KV_F16;
+    {
+        const char *kt = getenv("INKLING2_KV_TYPE");
+        if (kt && *kt) {
+            if (strcmp(kt, "q8") == 0 || strcmp(kt, "q8_0") == 0) kv_type = INKLING2_KV_Q8;
+            else if (strcmp(kt, "k8v4") == 0) kv_type = INKLING2_KV_K8V4;
+        }
+    }
+    eng->kv_type = kv_type;
+
     size_t total_kv_bytes = 0;
     size_t k_off[INKLING2_MAX_SLOTS];
     size_t v_off[INKLING2_MAX_SLOTS];
@@ -188,19 +198,33 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
     }
     const size_t vmm_gran = tuff_vmm_available() ? tuff_vmm_granularity() : 0;
     const size_t f16_row_bytes = (size_t)head_dim * sizeof(uint16_t);
-    int use_elastic_kv = (vmm_gran > 0 && kv_grow_env != 0 &&
-                          (eng->max_context_len > 8192 || kv_grow_env == 1)) ? 1 : 0;
+    int use_elastic_kv = (vmm_gran > 0 &&
+                          ((kv_type != INKLING2_KV_F16) ||
+                           (kv_grow_env != 0 && (eng->max_context_len > 8192 || kv_grow_env == 1)))) ? 1 : 0;
 
     if (use_elastic_kv) {
-        const size_t pos_step = vmm_gran / f16_row_bytes;
+        const size_t k_row_b  = (kv_type == INKLING2_KV_F16) ? f16_row_bytes : (size_t)head_dim;
+        const size_t ks_row_b = (kv_type == INKLING2_KV_F16) ? 0u : sizeof(uint16_t);
+        const size_t v_row_b  = (kv_type == INKLING2_KV_F16) ? f16_row_bytes
+                              : (kv_type == INKLING2_KV_Q8)  ? (size_t)head_dim
+                              : (size_t)(head_dim / 2);
+        const size_t vs_row_b = (kv_type == INKLING2_KV_F16) ? 0u
+                              : (kv_type == INKLING2_KV_Q8)  ? sizeof(uint16_t)
+                              : 4u * sizeof(uint16_t);
+        const size_t min_row_b = (ks_row_b > 0) ? ks_row_b : f16_row_bytes;
+        const size_t pos_step  = vmm_gran / min_row_b;
         const int cap_max = (int)(((size_t)eng->max_context_len + pos_step - 1) / pos_step * pos_step);
-        const size_t head_region = kv_round_up_gran((size_t)cap_max * f16_row_bytes, vmm_gran);
+
+        const size_t k_head_reg  = kv_round_up_gran((size_t)cap_max * k_row_b, vmm_gran);
+        const size_t ks_head_reg = ks_row_b ? kv_round_up_gran((size_t)cap_max * ks_row_b, vmm_gran) : 0u;
+        const size_t v_head_reg  = kv_round_up_gran((size_t)cap_max * v_row_b, vmm_gran);
+        const size_t vs_head_reg = vs_row_b ? kv_round_up_gran((size_t)cap_max * vs_row_b, vmm_gran) : 0u;
 
         size_t swa_bytes = 0;
         size_t global_off = 0;
         int n_planes = 0;
-        int global_slot_k_plane[INKLING2_MAX_SLOTS];
-        int global_slot_v_plane[INKLING2_MAX_SLOTS];
+        int gk_pl[INKLING2_MAX_SLOTS], gks_pl[INKLING2_MAX_SLOTS];
+        int gv_pl[INKLING2_MAX_SLOTS], gvs_pl[INKLING2_MAX_SLOTS];
         for (uint32_t il = 0; il < model->n_slots; ++il) {
             int phys = inkling2_layer_phys(model, (int)il);
             if (model->layers[phys].is_swa) {
@@ -209,16 +233,29 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
                 size_t slot_bytes = ALIGN256((size_t)n_kv * (size_t)cap * f16_row_bytes);
                 k_off[il] = swa_bytes; swa_bytes += slot_bytes;
                 v_off[il] = swa_bytes; swa_bytes += slot_bytes;
-                global_slot_k_plane[il] = -1;
-                global_slot_v_plane[il] = -1;
+                gk_pl[il] = gks_pl[il] = gv_pl[il] = gvs_pl[il] = -1;
             } else {
                 eng->kv_cap[il] = cap_max;
-                global_slot_k_plane[il] = n_planes;
-                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, head_region, f16_row_bytes };
-                global_off += (size_t)n_kv * head_region;
-                global_slot_v_plane[il] = n_planes;
-                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, head_region, f16_row_bytes };
-                global_off += (size_t)n_kv * head_region;
+                gk_pl[il] = n_planes;
+                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, k_head_reg, k_row_b };
+                global_off += (size_t)n_kv * k_head_reg;
+                if (ks_row_b > 0) {
+                    gks_pl[il] = n_planes;
+                    eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, ks_head_reg, ks_row_b };
+                    global_off += (size_t)n_kv * ks_head_reg;
+                } else {
+                    gks_pl[il] = -1;
+                }
+                gv_pl[il] = n_planes;
+                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, v_head_reg, v_row_b };
+                global_off += (size_t)n_kv * v_head_reg;
+                if (vs_row_b > 0) {
+                    gvs_pl[il] = n_planes;
+                    eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, vs_head_reg, vs_row_b };
+                    global_off += (size_t)n_kv * vs_head_reg;
+                } else {
+                    gvs_pl[il] = -1;
+                }
             }
         }
         if (tuff_vrange_reserve(&eng->kv_vrange, global_off) == 0) {
@@ -229,12 +266,14 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
             CUDA_CHECK(cudaMalloc(&eng->d_kv_pool, swa_bytes));
             CUDA_CHECK(cudaMemset(eng->d_kv_pool, 0, swa_bytes));
             for (uint32_t il = 0; il < model->n_slots; ++il) {
-                if (global_slot_k_plane[il] < 0) {
+                if (gk_pl[il] < 0) {
                     eng->d_k_slots[il] = (char *)eng->d_kv_pool + k_off[il];
                     eng->d_v_slots[il] = (char *)eng->d_kv_pool + v_off[il];
                 } else {
-                    eng->d_k_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[global_slot_k_plane[il]].offset);
-                    eng->d_v_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[global_slot_v_plane[il]].offset);
+                    eng->d_k_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[gk_pl[il]].offset);
+                    eng->d_v_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[gv_pl[il]].offset);
+                    if (gks_pl[il] >= 0) eng->d_k_scale_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[gks_pl[il]].offset);
+                    if (gvs_pl[il] >= 0) eng->d_v_scale_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[gvs_pl[il]].offset);
                 }
             }
             if (inkling2_kv_ensure(eng, 0) != 0) {
@@ -1097,10 +1136,13 @@ static void run_layer_pre_moe(
     inkling2_mat_vec_bf16_f32(L->attn_sink_proj.dev, norm_in[0], eng->d_sinks, n_embd, n_head);
 
     // Attention + KV store + output sigmoid gate (reads device-resident d_pos)
-    inkling2_attn_f32_dev(
+    inkling2_attn_f32_dev_kv(
         eng->d_q, eng->d_k, eng->d_v, eng->d_r,
         (const float *)L->attn_rel_bias.dev, eng->d_sinks, eng->d_gate,
-        eng->d_k_slots[il], eng->d_v_slots[il], eng->d_attn_out,
+        eng->d_k_slots[il], eng->d_v_slots[il],
+        eng->d_k_scale_slots[il], eng->d_v_scale_slots[il],
+        eng->kv_type,
+        eng->d_attn_out,
         n_head, n_kv, head_dim, n_rel, n_extent, eng->kv_cap[il], is_swa ? 1 : 0, eng->d_pos);
 
     // Output projection + post-attention shortconv
@@ -2272,10 +2314,13 @@ static void run_batch_layer_pre_moe(
     inkling2_mat_vec_bf16_f32_ncols(L->attn_sink_proj.dev, norm_in[0], eng->d_b_sinks, n_embd, n_head, ncols);
 
     // Causal attention + KV store + output sigmoid gate across columns (reads device-resident d_pos)
-    inkling2_attn_f32_ncols_dev(
+    inkling2_attn_f32_ncols_dev_kv(
         eng->d_b_q, eng->d_b_k, eng->d_b_v, eng->d_b_r,
         (const float *)L->attn_rel_bias.dev, eng->d_b_sinks, eng->d_b_gate,
-        eng->d_k_slots[il], eng->d_v_slots[il], eng->d_b_attn_out,
+        eng->d_k_slots[il], eng->d_v_slots[il],
+        eng->d_k_scale_slots[il], eng->d_v_scale_slots[il],
+        eng->kv_type,
+        eng->d_b_attn_out,
         n_head, n_kv, head_dim, n_rel, n_extent, eng->kv_cap[il], is_swa ? 1 : 0, eng->d_pos, ncols);
 
     // Output projection + post-attention shortconv
@@ -3439,10 +3484,13 @@ static void run_prefill_layer(
 
     // Causal attention + KV store (pos0 passed as chunk start position)
     const int chunk_pos0 = (int)*eng->h_pos;
-    inkling2_attn_prefill_f32(
+    inkling2_attn_prefill_f32_kv(
         ws->d_q, ws->d_k, ws->d_v, ws->d_r,
         (const float *)L->attn_rel_bias.dev, ws->d_sinks, ws->d_gate,
-        eng->d_k_slots[il], eng->d_v_slots[il], ws->d_attn_out,
+        eng->d_k_slots[il], eng->d_v_slots[il],
+        eng->d_k_scale_slots[il], eng->d_v_scale_slots[il],
+        eng->kv_type,
+        ws->d_attn_out,
         n_head, n_kv, head_dim, n_rel, n_extent, eng->kv_cap[il], is_swa ? 1 : 0, chunk_pos0, c);
 
     // Output projection + post-attn shortconv

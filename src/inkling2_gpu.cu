@@ -1,4 +1,5 @@
 #include "inkling2_gpu.h"
+#include "inkling2_kvq.cuh"
 #include "cuda_check.h"
 #include <cuda/atomic>
 #include <cuda_fp16.h>
@@ -1720,14 +1721,60 @@ __global__ void inkling2_kv_write_f16_kernel(
     v_cache[dst_idx] = __float2half(v[src_idx]);
 }
 
+template <int KVF>
+__global__ void inkling2_kv_write_q_kernel(
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        void * __restrict__ k_cache,
+        void * __restrict__ v_cache,
+        void * __restrict__ k_scale,
+        void * __restrict__ v_scale,
+        int n_head_kv,
+        int kv_cap,
+        int is_swa,
+        int pos0_val,
+        const int * __restrict__ d_pos0,
+        int ncols) {
+    constexpr int HD = 128;
+    const int kv_h = blockIdx.x;
+    const int c    = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (kv_h >= n_head_kv || c >= ncols) return;
+    if (is_swa && c < ncols - kv_cap) return;
+
+    const int pos0      = d_pos0 ? *d_pos0 : pos0_val;
+    const int pos       = pos0 + c;
+    const int write_idx = is_swa ? (pos % kv_cap) : pos;
+
+    const size_t src_off = ((size_t)c * n_head_kv + kv_h) * HD + lane * 4;
+    const float *kp = k + src_off;
+    const float *vp = v + src_off;
+    float k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
+    float v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3];
+
+    wht128_warp_f4(k0, k1, k2, k3);
+    wht128_warp_f4(v0, v1, v2, v3);
+
+    const size_t row_idx = (size_t)kv_h * kv_cap + (size_t)write_idx;
+    kvq_write_q8_f4((int8_t *)k_cache + row_idx * HD, (__half *)k_scale + row_idx, k0, k1, k2, k3);
+    if constexpr (KVF == INKLING2_KV_Q8) {
+        kvq_write_q8_f4((int8_t *)v_cache + row_idx * HD, (__half *)v_scale + row_idx, v0, v1, v2, v3);
+    } else {
+        kvq_write_q4_f4((uint8_t *)v_cache + row_idx * 64u, (__half *)v_scale + row_idx * 4u, v0, v1, v2, v3);
+    }
+}
+
+template <int KVF = INKLING2_KV_F16>
 __global__ void inkling2_attn_decode_f16_kernel(
         const float * __restrict__ q,
         const float * __restrict__ r,
         const float * __restrict__ rel_bias,
         const float * __restrict__ sinks,
         const float * __restrict__ gate,
-        const __half * __restrict__ k_cache,
-        const __half * __restrict__ v_cache,
+        const void * __restrict__ k_cache,
+        const void * __restrict__ v_cache,
+        const void * __restrict__ k_scale,
+        const void * __restrict__ v_scale,
         float * __restrict__ out,
         int n_head,
         int n_head_kv,
@@ -1761,13 +1808,21 @@ __global__ void inkling2_attn_decode_f16_kernel(
     __syncthreads();
 
     const float *qh = q + (size_t)h * HD;
-    const float q0 = qh[lane +  0];
-    const float q1 = qh[lane + 32];
-    const float q2 = qh[lane + 64];
-    const float q3 = qh[lane + 96];
+    float q0 = qh[lane +  0];
+    float q1 = qh[lane + 32];
+    float q2 = qh[lane + 64];
+    float q3 = qh[lane + 96];
+    if constexpr (KVF != INKLING2_KV_F16) {
+        wht128_warp_strided(q0, q1, q2, q3);
+    }
 
-    const __half *k_base = k_cache + (size_t)kv_h * kv_cap * HD;
-    const __half *v_base = v_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *k_base_h = (const __half *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *v_base_h = (const __half *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const int8_t *k_base_q8 = (const int8_t *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *ks_base   = (const __half *)k_scale + (size_t)kv_h * kv_cap;
+    const int8_t *v_base_q8 = (const int8_t *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const uint8_t *v_base_q4 = (const uint8_t *)v_cache + (size_t)kv_h * kv_cap * 64u;
+    const __half *vs_base   = (const __half *)v_scale + (size_t)kv_h * kv_cap * ((KVF == INKLING2_KV_K8V4) ? 4u : 1u);
 
     // Virtual 0 sink lives in warp 0's initial state (m=0, l=1, o=0).
     float m_w = (warp == 0) ? 0.0f : -INFINITY;
@@ -1779,12 +1834,26 @@ __global__ void inkling2_attn_decode_f16_kernel(
     for (int step = warp; step < kv_len; step += NW) {
         const int kv_pos   = ring_start + step;
         const int read_idx = is_swa ? (kv_pos % kv_cap) : kv_pos;
-        const size_t off = (size_t)read_idx * HD + lane;
-
-        const float k0 = __half2float(k_base[off +  0]);
-        const float k1 = __half2float(k_base[off + 32]);
-        const float k2 = __half2float(k_base[off + 64]);
-        const float k3 = __half2float(k_base[off + 96]);
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if constexpr (KVF == INKLING2_KV_F16) {
+            const size_t off = (size_t)read_idx * HD + lane;
+            k0 = __half2float(k_base_h[off +  0]);
+            k1 = __half2float(k_base_h[off + 32]);
+            k2 = __half2float(k_base_h[off + 64]);
+            k3 = __half2float(k_base_h[off + 96]);
+            v0 = __half2float(v_base_h[off +  0]);
+            v1 = __half2float(v_base_h[off + 32]);
+            v2 = __half2float(v_base_h[off + 64]);
+            v3 = __half2float(v_base_h[off + 96]);
+        } else {
+            kvq_read_q8_strided(k_base_q8 + (size_t)read_idx * HD, ks_base + read_idx, k0, k1, k2, k3);
+            if constexpr (KVF == INKLING2_KV_Q8) {
+                kvq_read_q8_strided(v_base_q8 + (size_t)read_idx * HD, vs_base + read_idx, v0, v1, v2, v3);
+            } else {
+                kvq_read_q4_strided(v_base_q4 + (size_t)read_idx * 64u, vs_base + (size_t)read_idx * 4u, v0, v1, v2, v3);
+            }
+        }
 
         float kq_dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
         kq_dot = warp_reduce_sum_f(kq_dot);
@@ -1802,10 +1871,10 @@ __global__ void inkling2_attn_decode_f16_kernel(
         const float beta   = expf(score - m_next);
 
         l_w = l_w * alpha + beta;
-        o0  = o0 * alpha + beta * __half2float(v_base[off +  0]);
-        o1  = o1 * alpha + beta * __half2float(v_base[off + 32]);
-        o2  = o2 * alpha + beta * __half2float(v_base[off + 64]);
-        o3  = o3 * alpha + beta * __half2float(v_base[off + 96]);
+        o0  = o0 * alpha + beta * v0;
+        o1  = o1 * alpha + beta * v1;
+        o2  = o2 * alpha + beta * v2;
+        o3  = o3 * alpha + beta * v3;
         m_w = m_next;
     }
 
@@ -1823,25 +1892,55 @@ __global__ void inkling2_attn_decode_f16_kernel(
     s_o[warp][lane + 96] = o3;
     __syncthreads();
 
-    if (tid < HD) {
-        float m_glob = s_m[0];
-        for (int w = 1; w < NW; ++w) {
-            if (s_l[w] > 0.0f && s_m[w] > m_glob) {
-                m_glob = s_m[w];
+    if constexpr (KVF == INKLING2_KV_F16) {
+        if (tid < HD) {
+            float m_glob = s_m[0];
+            for (int w = 1; w < NW; ++w) {
+                if (s_l[w] > 0.0f && s_m[w] > m_glob) {
+                    m_glob = s_m[w];
+                }
             }
-        }
-        float l_glob = 0.0f;
-        float o_glob = 0.0f;
-        for (int w = 0; w < NW; ++w) {
-            if (s_l[w] > 0.0f) {
-                const float sc = expf(s_m[w] - m_glob);
-                l_glob += s_l[w] * sc;
-                o_glob += s_o[w][tid] * sc;
+            float l_glob = 0.0f;
+            float o_glob = 0.0f;
+            for (int w = 0; w < NW; ++w) {
+                if (s_l[w] > 0.0f) {
+                    const float sc = expf(s_m[w] - m_glob);
+                    l_glob += s_l[w] * sc;
+                    o_glob += s_o[w][tid] * sc;
+                }
             }
+            const float out_val = o_glob / l_glob;
+            const float g_val   = 1.0f / (1.0f + expf(-gate[(size_t)h * HD + tid]));
+            out[(size_t)h * HD + tid] = out_val * g_val;
         }
-        const float out_val = o_glob / l_glob;
-        const float g_val   = 1.0f / (1.0f + expf(-gate[(size_t)h * HD + tid]));
-        out[(size_t)h * HD + tid] = out_val * g_val;
+    } else {
+        if (warp == 0) {
+            float m_glob = s_m[0];
+            for (int w = 1; w < NW; ++w) {
+                if (s_l[w] > 0.0f && s_m[w] > m_glob) {
+                    m_glob = s_m[w];
+                }
+            }
+            float l_glob = 0.0f;
+            float ov0 = 0.0f, ov1 = 0.0f, ov2 = 0.0f, ov3 = 0.0f;
+            for (int w = 0; w < NW; ++w) {
+                if (s_l[w] > 0.0f) {
+                    const float sc = expf(s_m[w] - m_glob);
+                    l_glob += s_l[w] * sc;
+                    ov0 += s_o[w][lane +  0] * sc;
+                    ov1 += s_o[w][lane + 32] * sc;
+                    ov2 += s_o[w][lane + 64] * sc;
+                    ov3 += s_o[w][lane + 96] * sc;
+                }
+            }
+            ov0 /= l_glob; ov1 /= l_glob; ov2 /= l_glob; ov3 /= l_glob;
+            wht128_warp_strided(ov0, ov1, ov2, ov3);
+            const size_t base_out = (size_t)h * HD;
+            out[base_out + lane +  0] = ov0 * (1.0f / (1.0f + expf(-gate[base_out + lane +  0])));
+            out[base_out + lane + 32] = ov1 * (1.0f / (1.0f + expf(-gate[base_out + lane + 32])));
+            out[base_out + lane + 64] = ov2 * (1.0f / (1.0f + expf(-gate[base_out + lane + 64])));
+            out[base_out + lane + 96] = ov3 * (1.0f / (1.0f + expf(-gate[base_out + lane + 96])));
+        }
     }
 }
 
@@ -1926,7 +2025,7 @@ static int inkling2_attn_compute_splits(int n_head_kv, int kv_cap, int is_swa, i
     return n_splits;
 }
 
-template <int GQA_G, int NCOLS, bool KV_PREWRITTEN>
+template <int GQA_G, int NCOLS, bool KV_PREWRITTEN, int KVF = INKLING2_KV_F16>
 __launch_bounds__(128, 2)
 __global__ void inkling2_attn_split_gqa_kernel(
         const float * __restrict__ q,
@@ -1935,8 +2034,10 @@ __global__ void inkling2_attn_split_gqa_kernel(
         const float * __restrict__ r,
         const float * __restrict__ rel_bias,
         const float * __restrict__ sinks,
-        const __half * __restrict__ k_cache,
-        const __half * __restrict__ v_cache,
+        const void * __restrict__ k_cache,
+        const void * __restrict__ v_cache,
+        const void * __restrict__ k_scale,
+        const void * __restrict__ v_scale,
         float * __restrict__ part_m,
         float * __restrict__ part_l,
         float * __restrict__ part_o,
@@ -1985,9 +2086,14 @@ __global__ void inkling2_attn_split_gqa_kernel(
     }
 
     const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
-    const __half *k_base = k_cache + (size_t)kv_h * kv_cap * HD;
-    const __half *v_base = v_cache + (size_t)kv_h * kv_cap * HD;
-    const bool kv_cache_aligned = ((((uintptr_t)k_base | (uintptr_t)v_base) & 7u) == 0);
+    const __half *k_base = (const __half *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *v_base = (const __half *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const int8_t *k_base_q8 = (const int8_t *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *ks_base   = (const __half *)k_scale + (size_t)kv_h * kv_cap;
+    const int8_t *v_base_q8 = (const int8_t *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const uint8_t *v_base_q4 = (const uint8_t *)v_cache + (size_t)kv_h * kv_cap * 64u;
+    const __half *vs_base   = (const __half *)v_scale + (size_t)kv_h * kv_cap * ((KVF == INKLING2_KV_K8V4) ? 4u : 1u);
+    const bool kv_cache_aligned = (KVF == INKLING2_KV_F16) && ((((uintptr_t)k_base | (uintptr_t)v_base) & 7u) == 0);
 
     __shared__ __align__(16) union {
         float q[NCOLS][GQA_G][HD];
@@ -2010,6 +2116,9 @@ __global__ void inkling2_attn_split_gqa_kernel(
             q_reg[g] = (((uintptr_t)qp & 15u) == 0)
                        ? *(const float4 *)qp
                        : make_float4(qp[0], qp[1], qp[2], qp[3]);
+            if constexpr (KVF != INKLING2_KV_F16) {
+                wht128_warp_f4(q_reg[g].x, q_reg[g].y, q_reg[g].z, q_reg[g].w);
+            }
             r_reg[g]    = (lane < n_rel) ? r[(size_t)h * n_rel + lane] : 0.0f;
             sink_reg[g] = sinks[h];
         }
@@ -2022,9 +2131,13 @@ __global__ void inkling2_attn_split_gqa_kernel(
             const int l   = rem & 31;
             const int h   = kv_h * GQA_G + g;
             const float *qp = q + ((size_t)c * n_head + h) * HD + l * 4;
-            ((float4 *)s_buf.q[c][g])[l] = (((uintptr_t)qp & 15u) == 0)
-                                           ? *(const float4 *)qp
-                                           : make_float4(qp[0], qp[1], qp[2], qp[3]);
+            float4 qv = (((uintptr_t)qp & 15u) == 0)
+                        ? *(const float4 *)qp
+                        : make_float4(qp[0], qp[1], qp[2], qp[3]);
+            if constexpr (KVF != INKLING2_KV_F16) {
+                wht128_warp_f4(qv.x, qv.y, qv.z, qv.w);
+            }
+            ((float4 *)s_buf.q[c][g])[l] = qv;
             s_R[c][g][l] = (l < n_rel) ? r[((size_t)c * n_head + h) * n_rel + l] : 0.0f;
         }
         for (int idx = tid; idx < NCOLS * GQA_G; idx += NW * 32) {
@@ -2063,26 +2176,35 @@ __global__ void inkling2_attn_split_gqa_kernel(
 
         if (KV_PREWRITTEN || kv_pos < pos0) {
             const int read_idx = is_swa ? (kv_pos % kv_cap) : kv_pos;
-            const size_t off   = (size_t)read_idx * HD + lane * 4;
-            if (kv_cache_aligned) {
-                union { uint2 u; __half2 h[2]; } uk, uv;
-                uk.u = *(const uint2 *)(k_base + off);
-                uv.u = *(const uint2 *)(v_base + off);
-                const float2 kf0 = __half22float2(uk.h[0]);
-                const float2 kf1 = __half22float2(uk.h[1]);
-                const float2 vf0 = __half22float2(uv.h[0]);
-                const float2 vf1 = __half22float2(uv.h[1]);
-                k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
-                v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+            if constexpr (KVF == INKLING2_KV_F16) {
+                const size_t off   = (size_t)read_idx * HD + lane * 4;
+                if (kv_cache_aligned) {
+                    union { uint2 u; __half2 h[2]; } uk, uv;
+                    uk.u = *(const uint2 *)(k_base + off);
+                    uv.u = *(const uint2 *)(v_base + off);
+                    const float2 kf0 = __half22float2(uk.h[0]);
+                    const float2 kf1 = __half22float2(uk.h[1]);
+                    const float2 vf0 = __half22float2(uv.h[0]);
+                    const float2 vf1 = __half22float2(uv.h[1]);
+                    k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+                    v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+                } else {
+                    k0 = __half2float(k_base[off + 0]);
+                    k1 = __half2float(k_base[off + 1]);
+                    k2 = __half2float(k_base[off + 2]);
+                    k3 = __half2float(k_base[off + 3]);
+                    v0 = __half2float(v_base[off + 0]);
+                    v1 = __half2float(v_base[off + 1]);
+                    v2 = __half2float(v_base[off + 2]);
+                    v3 = __half2float(v_base[off + 3]);
+                }
             } else {
-                k0 = __half2float(k_base[off + 0]);
-                k1 = __half2float(k_base[off + 1]);
-                k2 = __half2float(k_base[off + 2]);
-                k3 = __half2float(k_base[off + 3]);
-                v0 = __half2float(v_base[off + 0]);
-                v1 = __half2float(v_base[off + 1]);
-                v2 = __half2float(v_base[off + 2]);
-                v3 = __half2float(v_base[off + 3]);
+                kvq_read_q8_f4(k_base_q8 + (size_t)read_idx * HD, ks_base + read_idx, k0, k1, k2, k3);
+                if constexpr (KVF == INKLING2_KV_Q8) {
+                    kvq_read_q8_f4(v_base_q8 + (size_t)read_idx * HD, vs_base + read_idx, v0, v1, v2, v3);
+                } else {
+                    kvq_read_q4_f4(v_base_q4 + (size_t)read_idx * 64u, vs_base + (size_t)read_idx * 4u, v0, v1, v2, v3);
+                }
             }
         } else {
             const int src_c     = kv_pos - pos0;
@@ -2199,6 +2321,7 @@ __global__ void inkling2_attn_split_gqa_kernel(
     }
 }
 
+template <int KVF = INKLING2_KV_F16>
 __global__ void inkling2_attn_split_join_kernel(
         const float * __restrict__ part_m,
         const float * __restrict__ part_l,
@@ -2224,24 +2347,52 @@ __global__ void inkling2_attn_split_join_kernel(
         }
     }
 
-    float l_glob = 0.0f;
-    float o_glob = 0.0f;
-    for (int sp = 0; sp < n_splits; ++sp) {
-        const float lsp = part_l[base_sp + sp];
-        if (lsp > 0.0f) {
-            const float sc = expf(part_m[base_sp + sp] - m_glob);
-            l_glob += lsp * sc;
-            o_glob += part_o[(base_sp + sp) * HD + tid] * sc;
+    if constexpr (KVF == INKLING2_KV_F16) {
+        float l_glob = 0.0f;
+        float o_glob = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const float lsp = part_l[base_sp + sp];
+            if (lsp > 0.0f) {
+                const float sc = expf(part_m[base_sp + sp] - m_glob);
+                l_glob += lsp * sc;
+                o_glob += part_o[(base_sp + sp) * HD + tid] * sc;
+            }
+        }
+        const float out_val = (l_glob > 0.0f) ? (o_glob / l_glob) : 0.0f;
+        const size_t idx    = ((size_t)c * n_head + h) * HD + tid;
+        const float g_val   = 1.0f / (1.0f + expf(-gate[idx]));
+        out[idx] = out_val * g_val;
+    } else {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        if (warp == 0) {
+            float l_glob = 0.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            for (int sp = 0; sp < n_splits; ++sp) {
+                const float lsp = part_l[base_sp + sp];
+                if (lsp > 0.0f) {
+                    const float sc = expf(part_m[base_sp + sp] - m_glob);
+                    l_glob += lsp * sc;
+                    const float4 ow = *(const float4 *)(part_o + (base_sp + sp) * HD + lane * 4);
+                    o0 += ow.x * sc; o1 += ow.y * sc; o2 += ow.z * sc; o3 += ow.w * sc;
+                }
+            }
+            const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+            o0 *= inv_l; o1 *= inv_l; o2 *= inv_l; o3 *= inv_l;
+            wht128_warp_f4(o0, o1, o2, o3);
+            const size_t base_idx = ((size_t)c * n_head + h) * HD + lane * 4;
+            const float4 gf = *(const float4 *)(gate + base_idx);
+            float4 res;
+            res.x = o0 * (1.0f / (1.0f + expf(-gf.x)));
+            res.y = o1 * (1.0f / (1.0f + expf(-gf.y)));
+            res.z = o2 * (1.0f / (1.0f + expf(-gf.z)));
+            res.w = o3 * (1.0f / (1.0f + expf(-gf.w)));
+            *(float4 *)(out + base_idx) = res;
         }
     }
-
-    const float out_val = (l_glob > 0.0f) ? (o_glob / l_glob) : 0.0f;
-    const size_t idx    = ((size_t)c * n_head + h) * HD + tid;
-    const float g_val   = 1.0f / (1.0f + expf(-gate[idx]));
-    out[idx] = out_val * g_val;
 }
 
-template <int NCOLS, bool KV_PREWRITTEN>
+template <int NCOLS, bool KV_PREWRITTEN, int KVF = INKLING2_KV_F16>
 static bool inkling2_attn_try_launch_split_gqa(
         const float *d_q,
         const float *d_k,
@@ -2250,8 +2401,10 @@ static bool inkling2_attn_try_launch_split_gqa(
         const float *d_rel_bias,
         const float *d_sinks,
         const float *d_gate,
-        const __half *d_k_cache,
-        const __half *d_v_cache,
+        const void *d_k_cache,
+        const void *d_v_cache,
+        const void *d_k_scale,
+        const void *d_v_scale,
         float       *d_out,
         int          n_head,
         int          n_head_kv,
@@ -2278,19 +2431,67 @@ static bool inkling2_attn_try_launch_split_gqa(
     }
 
     dim3 grid_split((unsigned)n_head_kv, (unsigned)n_splits, 1);
-    inkling2_attn_split_gqa_kernel<3, NCOLS, KV_PREWRITTEN><<<grid_split, 128, 0, g_stream>>>(
+    inkling2_attn_split_gqa_kernel<3, NCOLS, KV_PREWRITTEN, KVF><<<grid_split, 128, 0, g_stream>>>(
         d_q, d_k, d_v, d_r, d_rel_bias, d_sinks,
-        d_k_cache, d_v_cache,
+        d_k_cache, d_v_cache, d_k_scale, d_v_scale,
         g_attn_split_m, g_attn_split_l, g_attn_split_o,
         n_head, n_head_kv, n_rel, n_extent, kv_cap, is_swa, pos0_val, d_pos0);
     CUDA_CHECK_LAST();
 
     dim3 grid_join((unsigned)n_head, (unsigned)NCOLS, 1);
-    inkling2_attn_split_join_kernel<<<grid_join, 128, 0, g_stream>>>(
+    inkling2_attn_split_join_kernel<KVF><<<grid_join, (KVF == INKLING2_KV_F16) ? 128 : 32, 0, g_stream>>>(
         g_attn_split_m, g_attn_split_l, g_attn_split_o,
         d_gate, d_out, n_head, n_splits, NCOLS);
     CUDA_CHECK_LAST();
     return true;
+}
+
+template <int KVF>
+static void inkling2_attn_launch_typed(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache_slot,
+        void        *d_v_cache_slot,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        float       *d_out,
+        int          n_head,
+        int          n_head_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        int          pos_val,
+        const int   *d_pos) {
+    if constexpr (KVF == INKLING2_KV_F16) {
+        inkling2_kv_write_f16_kernel<<<n_head_kv, head_dim, 0, g_stream>>>(
+            d_k, d_v, (__half *)d_k_cache_slot, (__half *)d_v_cache_slot,
+            n_head_kv, head_dim, kv_cap, is_swa, pos_val, d_pos);
+    } else {
+        inkling2_kv_write_q_kernel<KVF><<<n_head_kv, 32, 0, g_stream>>>(
+            d_k, d_v, d_k_cache_slot, d_v_cache_slot, d_k_scale, d_v_scale,
+            n_head_kv, kv_cap, is_swa, pos_val, d_pos, 1);
+    }
+    CUDA_CHECK_LAST();
+
+    if (inkling2_attn_try_launch_split_gqa<1, true, KVF>(
+            d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache_slot, d_v_cache_slot, d_k_scale, d_v_scale,
+            d_out, n_head, n_head_kv, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos)) {
+        return;
+    }
+
+    inkling2_attn_decode_f16_kernel<KVF><<<n_head, 256, 0, g_stream>>>(
+        d_q, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache_slot, d_v_cache_slot, d_k_scale, d_v_scale,
+        d_out, n_head, n_head_kv, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos);
+    CUDA_CHECK_LAST();
 }
 
 static void inkling2_attn_launch(
@@ -2303,6 +2504,9 @@ static void inkling2_attn_launch(
         const float *d_gate,
         void        *d_k_cache_slot,
         void        *d_v_cache_slot,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        int          kv_type,
         float       *d_out,
         int          n_head,
         int          n_head_kv,
@@ -2318,23 +2522,23 @@ static void inkling2_attn_launch(
                 d_pos ? "attn_f32_dev" : "attn_f32", head_dim, n_rel);
         abort();
     }
-    inkling2_kv_write_f16_kernel<<<n_head_kv, head_dim, 0, g_stream>>>(
-        d_k, d_v, (__half *)d_k_cache_slot, (__half *)d_v_cache_slot,
-        n_head_kv, head_dim, kv_cap, is_swa, pos_val, d_pos);
-    CUDA_CHECK_LAST();
-
-    if (inkling2_attn_try_launch_split_gqa<1, true>(
-            d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate,
-            (const __half *)d_k_cache_slot, (const __half *)d_v_cache_slot,
-            d_out, n_head, n_head_kv, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos)) {
-        return;
+    const int eff = is_swa ? INKLING2_KV_F16 : kv_type;
+    if (eff == INKLING2_KV_Q8) {
+        inkling2_attn_launch_typed<INKLING2_KV_Q8>(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache_slot, d_v_cache_slot, d_k_scale, d_v_scale,
+            d_out, n_head, n_head_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos);
+    } else if (eff == INKLING2_KV_K8V4) {
+        inkling2_attn_launch_typed<INKLING2_KV_K8V4>(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache_slot, d_v_cache_slot, d_k_scale, d_v_scale,
+            d_out, n_head, n_head_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos);
+    } else {
+        inkling2_attn_launch_typed<INKLING2_KV_F16>(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache_slot, d_v_cache_slot, nullptr, nullptr,
+            d_out, n_head, n_head_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos);
     }
-
-    inkling2_attn_decode_f16_kernel<<<n_head, 256, 0, g_stream>>>(
-        d_q, d_r, d_rel_bias, d_sinks, d_gate,
-        (const __half *)d_k_cache_slot, (const __half *)d_v_cache_slot,
-        d_out, n_head, n_head_kv, n_rel, n_extent, kv_cap, is_swa, pos_val, d_pos);
-    CUDA_CHECK_LAST();
 }
 
 void inkling2_attn_f32(
@@ -2358,8 +2562,36 @@ void inkling2_attn_f32(
         int          pos) {
     inkling2_attn_launch(
         d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
-        d_k_cache_slot, d_v_cache_slot, d_out,
+        d_k_cache_slot, d_v_cache_slot, nullptr, nullptr, INKLING2_KV_F16, d_out,
         n_head, n_head_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos, nullptr);
+}
+
+void inkling2_attn_f32_dev_kv(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        int          kv_type,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        const int   *d_pos) {
+    inkling2_attn_launch(
+        d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache, d_v_cache, d_k_scale, d_v_scale, kv_type, d_out,
+        n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, 0, d_pos);
 }
 
 void inkling2_attn_f32_dev(
@@ -2383,7 +2615,7 @@ void inkling2_attn_f32_dev(
         const int   *d_pos) {
     inkling2_attn_launch(
         d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
-        d_k_cache, d_v_cache, d_out,
+        d_k_cache, d_v_cache, nullptr, nullptr, INKLING2_KV_F16, d_out,
         n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, 0, d_pos);
 }
 
@@ -4801,13 +5033,13 @@ void inkling2_attn_f32_ncols(
             // Decode BEFORE writing K/V so SWA ring wraparound never clobbers an earlier column's window.
             bool launched_split = false;
             switch (step) {
-                case 2: launched_split = inkling2_attn_try_launch_split_gqa<2, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 3: launched_split = inkling2_attn_try_launch_split_gqa<3, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 4: launched_split = inkling2_attn_try_launch_split_gqa<4, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 5: launched_split = inkling2_attn_try_launch_split_gqa<5, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 6: launched_split = inkling2_attn_try_launch_split_gqa<6, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 7: launched_split = inkling2_attn_try_launch_split_gqa<7, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
-                case 8: launched_split = inkling2_attn_try_launch_split_gqa<8, false>(q, k, v, r, d_rel_bias, sinks, gate, (const __half *)d_k_cache, (const __half *)d_v_cache, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 2: launched_split = inkling2_attn_try_launch_split_gqa<2, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 3: launched_split = inkling2_attn_try_launch_split_gqa<3, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 4: launched_split = inkling2_attn_try_launch_split_gqa<4, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 5: launched_split = inkling2_attn_try_launch_split_gqa<5, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 6: launched_split = inkling2_attn_try_launch_split_gqa<6, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 7: launched_split = inkling2_attn_try_launch_split_gqa<7, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
+                case 8: launched_split = inkling2_attn_try_launch_split_gqa<8, false>(q, k, v, r, d_rel_bias, sinks, gate, d_k_cache, d_v_cache, nullptr, nullptr, out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, cur_pos, nullptr); break;
             }
             if (!launched_split) {
                 if (is_swa && cur_pos + step - 1 >= kv_cap) {
@@ -5069,6 +5301,107 @@ static void launch_attn_decode_f16_ncols_dev(
     CUDA_CHECK_LAST();
 }
 
+template <int KVF>
+static void inkling2_attn_ncols_dev_kv_typed(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        const int   *d_pos0,
+        int          ncols) {
+    dim3 grid_kv((unsigned)n_kv, (unsigned)ncols, 1);
+    inkling2_kv_write_q_kernel<KVF><<<grid_kv, 32, 0, g_stream>>>(
+        d_k, d_v, d_k_cache, d_v_cache, d_k_scale, d_v_scale,
+        n_kv, kv_cap, is_swa, 0, d_pos0, ncols);
+    CUDA_CHECK_LAST();
+
+    bool launched_split = false;
+    switch (ncols) {
+        case 2: launched_split = inkling2_attn_try_launch_split_gqa<2, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 3: launched_split = inkling2_attn_try_launch_split_gqa<3, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 4: launched_split = inkling2_attn_try_launch_split_gqa<4, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 5: launched_split = inkling2_attn_try_launch_split_gqa<5, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 6: launched_split = inkling2_attn_try_launch_split_gqa<6, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 7: launched_split = inkling2_attn_try_launch_split_gqa<7, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 8: launched_split = inkling2_attn_try_launch_split_gqa<8, true, KVF>(d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+    }
+    if (!launched_split) {
+        fprintf(stderr, "[INKLING2 GPU] ERROR: split_gqa required for quantized KV ncols\n");
+        abort();
+    }
+}
+
+void inkling2_attn_f32_ncols_dev_kv(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        int          kv_type,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        const int   *d_pos0,
+        int          ncols) {
+    if (ncols <= 0) return;
+    if (head_dim != 128 || n_rel > 32 || ncols > INKLING2_MAX_NCOLS) {
+        fprintf(stderr, "[INKLING2 GPU] attn_f32_ncols_dev_kv: unsupported head_dim=%d n_rel=%d ncols=%d\n",
+                head_dim, n_rel, ncols);
+        abort();
+    }
+    if (ncols == 1) {
+        inkling2_attn_f32_dev_kv(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache, d_v_cache, d_k_scale, d_v_scale, kv_type, d_out,
+            n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, d_pos0);
+        return;
+    }
+    const int eff = is_swa ? INKLING2_KV_F16 : kv_type;
+    if (eff == INKLING2_KV_Q8) {
+        inkling2_attn_ncols_dev_kv_typed<INKLING2_KV_Q8>(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out,
+            n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0, ncols);
+        return;
+    }
+    if (eff == INKLING2_KV_K8V4) {
+        inkling2_attn_ncols_dev_kv_typed<INKLING2_KV_K8V4>(
+            d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+            d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out,
+            n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, d_pos0, ncols);
+        return;
+    }
+    inkling2_attn_f32_ncols_dev(
+        d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache, d_v_cache, d_out,
+        n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, d_pos0, ncols);
+}
+
 void inkling2_attn_f32_ncols_dev(
         const float *d_q,
         const float *d_k,
@@ -5105,13 +5438,13 @@ void inkling2_attn_f32_ncols_dev(
     // Decode BEFORE writing K/V so SWA ring wraparound never clobbers an earlier column's window.
     bool launched_split = false;
     switch (ncols) {
-        case 2: launched_split = inkling2_attn_try_launch_split_gqa<2, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 3: launched_split = inkling2_attn_try_launch_split_gqa<3, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 4: launched_split = inkling2_attn_try_launch_split_gqa<4, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 5: launched_split = inkling2_attn_try_launch_split_gqa<5, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 6: launched_split = inkling2_attn_try_launch_split_gqa<6, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 7: launched_split = inkling2_attn_try_launch_split_gqa<7, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
-        case 8: launched_split = inkling2_attn_try_launch_split_gqa<8, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, (const __half *)d_k_cache, (const __half *)d_v_cache, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 2: launched_split = inkling2_attn_try_launch_split_gqa<2, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 3: launched_split = inkling2_attn_try_launch_split_gqa<3, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 4: launched_split = inkling2_attn_try_launch_split_gqa<4, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 5: launched_split = inkling2_attn_try_launch_split_gqa<5, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 6: launched_split = inkling2_attn_try_launch_split_gqa<6, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 7: launched_split = inkling2_attn_try_launch_split_gqa<7, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
+        case 8: launched_split = inkling2_attn_try_launch_split_gqa<8, false>(d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate, d_k_cache, d_v_cache, nullptr, nullptr, d_out, n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, 0, d_pos0); break;
     }
     if (!launched_split) {
         switch (ncols) {
@@ -7005,7 +7338,7 @@ void inkling2_doorbell_moe_step(
 // -----------------------------------------------------------------------------
 // Chunked prefill tiled causal GQA attention (attends before writing F16 KV)
 // -----------------------------------------------------------------------------
-template <int GQA_G, int BQ>
+template <int GQA_G, int BQ, int KVF = INKLING2_KV_F16>
 __launch_bounds__(128, 2)
 __global__ void inkling2_attn_prefill_gqa_kernel(
         const float * __restrict__ q,
@@ -7015,8 +7348,10 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
         const float * __restrict__ rel_bias,
         const float * __restrict__ sinks,
         const float * __restrict__ gate,
-        const __half * __restrict__ k_cache,
-        const __half * __restrict__ v_cache,
+        const void * __restrict__ k_cache,
+        const void * __restrict__ v_cache,
+        const void * __restrict__ k_scale,
+        const void * __restrict__ v_scale,
         float * __restrict__ out,
         int n_head,
         int n_head_kv,
@@ -7044,9 +7379,14 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
     const int max_kv_len = (pos_end + 1) - min_start;
 
     const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
-    const __half *k_base = k_cache + (size_t)kv_h * kv_cap * HD;
-    const __half *v_base = v_cache + (size_t)kv_h * kv_cap * HD;
-    const bool kv_cache_aligned = ((((uintptr_t)k_base | (uintptr_t)v_base) & 7u) == 0);
+    const __half *k_base = (const __half *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *v_base = (const __half *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const int8_t *k_base_q8 = (const int8_t *)k_cache + (size_t)kv_h * kv_cap * HD;
+    const __half *ks_base   = (const __half *)k_scale + (size_t)kv_h * kv_cap;
+    const int8_t *v_base_q8 = (const int8_t *)v_cache + (size_t)kv_h * kv_cap * HD;
+    const uint8_t *v_base_q4 = (const uint8_t *)v_cache + (size_t)kv_h * kv_cap * 64u;
+    const __half *vs_base   = (const __half *)v_scale + (size_t)kv_h * kv_cap * ((KVF == INKLING2_KV_K8V4) ? 4u : 1u);
+    const bool kv_cache_aligned = (KVF == INKLING2_KV_F16) && ((((uintptr_t)k_base | (uintptr_t)v_base) & 7u) == 0);
     const bool kv_in_aligned    = ((((uintptr_t)k | (uintptr_t)v) & 15u) == 0);
 
     __shared__ __align__(16) union {
@@ -7066,9 +7406,13 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
         const int l   = rem & 31;
         const int h   = kv_h * GQA_G + g;
         const float *qp = q + ((size_t)(c0 + c) * n_head + h) * HD + l * 4;
-        ((float4 *)s_buf.q[c][g])[l] = (((uintptr_t)qp & 15u) == 0)
-                                       ? *(const float4 *)qp
-                                       : make_float4(qp[0], qp[1], qp[2], qp[3]);
+        float4 qv = (((uintptr_t)qp & 15u) == 0)
+                    ? *(const float4 *)qp
+                    : make_float4(qp[0], qp[1], qp[2], qp[3]);
+        if constexpr (KVF != INKLING2_KV_F16) {
+            wht128_warp_f4(qv.x, qv.y, qv.z, qv.w);
+        }
+        ((float4 *)s_buf.q[c][g])[l] = qv;
         s_R[c][g][l] = (l < n_rel) ? r[((size_t)(c0 + c) * n_head + h) * n_rel + l] : 0.0f;
     }
     for (int idx = tid; idx < nc * GQA_G; idx += NW * 32) {
@@ -7102,28 +7446,37 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
         float k0, k1, k2, k3;
         float v0, v1, v2, v3;
 
-        if (kv_pos < pos0) {
+        if (KVF != INKLING2_KV_F16 || kv_pos < pos0) {
             const int read_idx = is_swa ? (kv_pos % kv_cap) : kv_pos;
-            const size_t off   = (size_t)read_idx * HD + lane * 4;
-            if (kv_cache_aligned) {
-                union { uint2 u; __half2 h[2]; } uk, uv;
-                uk.u = *(const uint2 *)(k_base + off);
-                uv.u = *(const uint2 *)(v_base + off);
-                const float2 kf0 = __half22float2(uk.h[0]);
-                const float2 kf1 = __half22float2(uk.h[1]);
-                const float2 vf0 = __half22float2(uv.h[0]);
-                const float2 vf1 = __half22float2(uv.h[1]);
-                k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
-                v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+            if constexpr (KVF == INKLING2_KV_F16) {
+                const size_t off   = (size_t)read_idx * HD + lane * 4;
+                if (kv_cache_aligned) {
+                    union { uint2 u; __half2 h[2]; } uk, uv;
+                    uk.u = *(const uint2 *)(k_base + off);
+                    uv.u = *(const uint2 *)(v_base + off);
+                    const float2 kf0 = __half22float2(uk.h[0]);
+                    const float2 kf1 = __half22float2(uk.h[1]);
+                    const float2 vf0 = __half22float2(uv.h[0]);
+                    const float2 vf1 = __half22float2(uv.h[1]);
+                    k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+                    v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+                } else {
+                    k0 = __half2float(k_base[off + 0]);
+                    k1 = __half2float(k_base[off + 1]);
+                    k2 = __half2float(k_base[off + 2]);
+                    k3 = __half2float(k_base[off + 3]);
+                    v0 = __half2float(v_base[off + 0]);
+                    v1 = __half2float(v_base[off + 1]);
+                    v2 = __half2float(v_base[off + 2]);
+                    v3 = __half2float(v_base[off + 3]);
+                }
             } else {
-                k0 = __half2float(k_base[off + 0]);
-                k1 = __half2float(k_base[off + 1]);
-                k2 = __half2float(k_base[off + 2]);
-                k3 = __half2float(k_base[off + 3]);
-                v0 = __half2float(v_base[off + 0]);
-                v1 = __half2float(v_base[off + 1]);
-                v2 = __half2float(v_base[off + 2]);
-                v3 = __half2float(v_base[off + 3]);
+                kvq_read_q8_f4(k_base_q8 + (size_t)read_idx * HD, ks_base + read_idx, k0, k1, k2, k3);
+                if constexpr (KVF == INKLING2_KV_Q8) {
+                    kvq_read_q8_f4(v_base_q8 + (size_t)read_idx * HD, vs_base + read_idx, v0, v1, v2, v3);
+                } else {
+                    kvq_read_q4_f4(v_base_q4 + (size_t)read_idx * 64u, vs_base + (size_t)read_idx * 4u, v0, v1, v2, v3);
+                }
             }
         } else {
             const int src_c     = kv_pos - pos0;
@@ -7226,16 +7579,20 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
                 }
             }
             const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+            o_glob.x *= inv_l; o_glob.y *= inv_l; o_glob.z *= inv_l; o_glob.w *= inv_l;
+            if constexpr (KVF != INKLING2_KV_F16) {
+                wht128_warp_f4(o_glob.x, o_glob.y, o_glob.z, o_glob.w);
+            }
             float *out_p = out + ((size_t)(c0 + c) * n_head + h) * HD + lane * 4;
             const float *gate_p = gate + ((size_t)(c0 + c) * n_head + h) * HD + lane * 4;
             const float4 gf = (((uintptr_t)gate_p & 15u) == 0)
                               ? *(const float4 *)gate_p
                               : make_float4(gate_p[0], gate_p[1], gate_p[2], gate_p[3]);
             float4 res;
-            res.x = (o_glob.x * inv_l) * (1.0f / (1.0f + expf(-gf.x)));
-            res.y = (o_glob.y * inv_l) * (1.0f / (1.0f + expf(-gf.y)));
-            res.z = (o_glob.z * inv_l) * (1.0f / (1.0f + expf(-gf.z)));
-            res.w = (o_glob.w * inv_l) * (1.0f / (1.0f + expf(-gf.w)));
+            res.x = o_glob.x * (1.0f / (1.0f + expf(-gf.x)));
+            res.y = o_glob.y * (1.0f / (1.0f + expf(-gf.y)));
+            res.z = o_glob.z * (1.0f / (1.0f + expf(-gf.z)));
+            res.w = o_glob.w * (1.0f / (1.0f + expf(-gf.w)));
             if (((uintptr_t)out_p & 15u) == 0) {
                 *(float4 *)out_p = res;
             } else {
@@ -7246,6 +7603,92 @@ __global__ void inkling2_attn_prefill_gqa_kernel(
             __syncthreads();
         }
     }
+}
+
+template <int KVF>
+static void inkling2_attn_prefill_q_launch(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        int          pos0,
+        int          ncols) {
+    dim3 grid_kv((unsigned)n_kv, (unsigned)ncols, 1);
+    inkling2_kv_write_q_kernel<KVF><<<grid_kv, 32, 0, g_stream>>>(
+        d_k, d_v, d_k_cache, d_v_cache, d_k_scale, d_v_scale,
+        n_kv, kv_cap, is_swa, pos0, nullptr, ncols);
+    CUDA_CHECK_LAST();
+
+    constexpr int BQ = 8;
+    dim3 grid_attn((unsigned)n_kv, (unsigned)((ncols + BQ - 1) / BQ), 1);
+    inkling2_attn_prefill_gqa_kernel<3, BQ, KVF><<<grid_attn, 128, 0, g_stream>>>(
+        d_q, nullptr, nullptr, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out,
+        n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
+    CUDA_CHECK_LAST();
+}
+
+void inkling2_attn_prefill_f32_kv(
+        const float *d_q,
+        const float *d_k,
+        const float *d_v,
+        const float *d_r,
+        const float *d_rel_bias,
+        const float *d_sinks,
+        const float *d_gate,
+        void        *d_k_cache,
+        void        *d_v_cache,
+        void        *d_k_scale,
+        void        *d_v_scale,
+        int          kv_type,
+        float       *d_out,
+        int          n_head,
+        int          n_kv,
+        int          head_dim,
+        int          n_rel,
+        int          n_extent,
+        int          kv_cap,
+        int          is_swa,
+        int          pos0,
+        int          ncols) {
+    if (ncols <= 0) return;
+    const int eff = is_swa ? INKLING2_KV_F16 : kv_type;
+    if (eff != INKLING2_KV_F16) {
+        if (head_dim != 128 || n_rel > 32 || n_kv <= 0 || (n_head % n_kv) != 0 || (n_head / n_kv) != 3) {
+            fprintf(stderr, "[INKLING2 GPU] prefill_f32_kv: unsupported shape\n");
+            abort();
+        }
+        if (eff == INKLING2_KV_Q8) {
+            inkling2_attn_prefill_q_launch<INKLING2_KV_Q8>(
+                d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+                d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out,
+                n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
+        } else {
+            inkling2_attn_prefill_q_launch<INKLING2_KV_K8V4>(
+                d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+                d_k_cache, d_v_cache, d_k_scale, d_v_scale, d_out,
+                n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
+        }
+        return;
+    }
+    inkling2_attn_prefill_f32(
+        d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
+        d_k_cache, d_v_cache, d_out,
+        n_head, n_kv, head_dim, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
 }
 
 void inkling2_attn_prefill_f32(
@@ -7280,9 +7723,9 @@ void inkling2_attn_prefill_f32(
 
     constexpr int BQ = 8;
     dim3 grid_attn((unsigned)n_kv, (unsigned)((ncols + BQ - 1) / BQ), 1);
-    inkling2_attn_prefill_gqa_kernel<3, BQ><<<grid_attn, 128, 0, g_stream>>>(
+    inkling2_attn_prefill_gqa_kernel<3, BQ, INKLING2_KV_F16><<<grid_attn, 128, 0, g_stream>>>(
         d_q, d_k, d_v, d_r, d_rel_bias, d_sinks, d_gate,
-        (const __half *)d_k_cache, (const __half *)d_v_cache, d_out,
+        d_k_cache, d_v_cache, nullptr, nullptr, d_out,
         n_head, n_kv, n_rel, n_extent, kv_cap, is_swa, pos0, ncols);
     CUDA_CHECK_LAST();
 

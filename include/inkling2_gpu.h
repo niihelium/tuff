@@ -134,6 +134,10 @@ void inkling2_shortconv_step_f32(
 // Store Kcur/Vcur into F16 KV cache slot and run causal attention with relative-position bias,
 // virtual-zero sink logit (`sink_h` subtracted from score), and output sigmoid gate.
 // `d_k_cache_slot` / `d_v_cache_slot` are F16 buffers of [n_head_kv, kv_cap, head_dim].
+#define INKLING2_KV_F16  0
+#define INKLING2_KV_Q8   1
+#define INKLING2_KV_K8V4 2
+
 void inkling2_attn_f32(
     const float *d_q,
     const float *d_k,
@@ -166,6 +170,29 @@ void inkling2_attn_f32_dev(
     const float *d_gate,
     void        *d_k_cache,
     void        *d_v_cache,
+    float       *d_out,
+    int          n_head,
+    int          n_kv,
+    int          head_dim,
+    int          n_rel,
+    int          n_extent,
+    int          kv_cap,
+    int          is_swa,
+    const int   *d_pos);
+
+void inkling2_attn_f32_dev_kv(
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    const float *d_r,
+    const float *d_rel_bias,
+    const float *d_sinks,
+    const float *d_gate,
+    void        *d_k_cache,
+    void        *d_v_cache,
+    void        *d_k_scale,
+    void        *d_v_scale,
+    int          kv_type,
     float       *d_out,
     int          n_head,
     int          n_kv,
@@ -372,6 +399,30 @@ void inkling2_attn_prefill_f32(
     int          pos0,
     int          ncols);
 
+void inkling2_attn_prefill_f32_kv(
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    const float *d_r,
+    const float *d_rel_bias,
+    const float *d_sinks,
+    const float *d_gate,
+    void        *d_k_cache,
+    void        *d_v_cache,
+    void        *d_k_scale,
+    void        *d_v_scale,
+    int          kv_type,
+    float       *d_out,
+    int          n_head,
+    int          n_kv,
+    int          head_dim,
+    int          n_rel,
+    int          n_extent,
+    int          kv_cap,
+    int          is_swa,
+    int          pos0,
+    int          ncols);
+
 // Device-pointer variant of `inkling2_attn_f32_ncols` (graph-capturable):
 // reads `*d_pos0` on device in both decode and KV write kernels.
 void inkling2_attn_f32_ncols_dev(
@@ -384,6 +435,30 @@ void inkling2_attn_f32_ncols_dev(
     const float *d_gate,
     void        *d_k_cache,
     void        *d_v_cache,
+    float       *d_out,
+    int          n_head,
+    int          n_kv,
+    int          head_dim,
+    int          n_rel,
+    int          n_extent,
+    int          kv_cap,
+    int          is_swa,
+    const int   *d_pos0,
+    int          ncols);
+
+void inkling2_attn_f32_ncols_dev_kv(
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    const float *d_r,
+    const float *d_rel_bias,
+    const float *d_sinks,
+    const float *d_gate,
+    void        *d_k_cache,
+    void        *d_v_cache,
+    void        *d_k_scale,
+    void        *d_v_scale,
+    int          kv_type,
     float       *d_out,
     int          n_head,
     int          n_kv,

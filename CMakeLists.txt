@@ -459,6 +459,14 @@ target_compile_options(tuff-vmm-test PRIVATE
 )
 target_link_libraries(tuff-vmm-test PRIVATE CUDA::cudart CUDA::cuda_driver)
 
+add_executable(inkling2-kvq-test
+    tests/test_inkling2_kvq.cu
+)
+target_compile_options(inkling2-kvq-test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${TUFF_CUDA_STREAM_FLAG}>
+)
+target_link_libraries(inkling2-kvq-test PRIVATE CUDA::cudart)
+
 
 
 # ---------------------------------------------------------------------------

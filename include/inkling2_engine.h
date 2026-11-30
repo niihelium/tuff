@@ -35,7 +35,10 @@ typedef struct {
     void *d_kv_pool;
     void *d_k_slots[INKLING2_MAX_SLOTS];
     void *d_v_slots[INKLING2_MAX_SLOTS];
+    void *d_k_scale_slots[INKLING2_MAX_SLOTS];
+    void *d_v_scale_slots[INKLING2_MAX_SLOTS];
     int   kv_cap[INKLING2_MAX_SLOTS];
+    int   kv_type;
 
     // Phase 2: VMM elastic global KV backing
     int                 kv_elastic;
