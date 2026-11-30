@@ -62,8 +62,86 @@ static int resolve_global_ctx_len(int requested) {
         int v = atoi(env);
         if (v > 0) cap = v;
     }
+    if (cap > 262144) cap = 262144;
     if (requested <= 0) return cap;
     return requested < cap ? requested : cap;
+}
+
+static size_t kv_round_up_gran(size_t bytes, size_t gran) {
+    if (gran == 0) return bytes;
+    return ((bytes + gran - 1) / gran) * gran;
+}
+
+int inkling2_kv_ensure(inkling2_engine_t *eng, int need_pos) {
+    if (!eng || !eng->kv_elastic) return 0;
+    if (need_pos < eng->kv_mapped_pos) return 0;
+
+    int target_pos = need_pos + 256;
+    if (target_pos > eng->kv_cap_max) target_pos = eng->kv_cap_max;
+    if (target_pos <= need_pos) target_pos = need_pos + 1;
+    if (target_pos > eng->kv_cap_max) {
+        fprintf(stderr, "[INKLING2] ERROR: context full at pos=%d (cap_max=%d)\n", need_pos, eng->kv_cap_max);
+        return -1;
+    }
+
+    const int n_kv = (int)eng->model->head_count_kv;
+    const size_t gran = eng->kv_vrange.gran;
+    const size_t prev_mapped = eng->kv_vrange.mapped_bytes;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int failed = 0;
+        for (int p = 0; p < eng->n_kv_planes && !failed; ++p) {
+            const inkling2_kv_plane_t *pl = &eng->kv_planes[p];
+            size_t len = (size_t)target_pos * pl->row_bytes;
+            for (int h = 0; h < n_kv; ++h) {
+                size_t off = pl->offset + (size_t)h * pl->head_region_bytes;
+                if (tuff_vrange_map_range(&eng->kv_vrange, off, len) != 0) {
+                    failed = 1;
+                    break;
+                }
+            }
+        }
+        if (!failed) {
+            int old_pos = eng->kv_mapped_pos;
+            int min_pos = eng->kv_cap_max;
+            for (int p = 0; p < eng->n_kv_planes; ++p) {
+                const inkling2_kv_plane_t *pl = &eng->kv_planes[p];
+                size_t len = kv_round_up_gran((size_t)target_pos * pl->row_bytes, gran);
+                if (len > pl->head_region_bytes) len = pl->head_region_bytes;
+                int p_pos = (int)(len / pl->row_bytes);
+                if (p_pos < min_pos) min_pos = p_pos;
+            }
+            eng->kv_mapped_pos = min_pos;
+            if (eng->kv_vrange.mapped_bytes != prev_mapped) {
+                fprintf(stderr, "[INKLING2 KV] mapped pos %d -> %d (%.1f / %.1f MiB)\n",
+                        old_pos, eng->kv_mapped_pos,
+                        (double)eng->kv_vrange.mapped_bytes / 1048576.0,
+                        (double)eng->kv_vrange.reserved / 1048576.0);
+            }
+            return 0;
+        }
+
+        if (attempt == 0 && eng->expert_cache) {
+            size_t target_total = 0;
+            for (int p = 0; p < eng->n_kv_planes; ++p) {
+                const inkling2_kv_plane_t *pl = &eng->kv_planes[p];
+                size_t len = kv_round_up_gran((size_t)target_pos * pl->row_bytes, gran);
+                if (len > pl->head_region_bytes) len = pl->head_region_bytes;
+                target_total += (size_t)n_kv * len;
+            }
+            size_t shortfall = (target_total > eng->kv_vrange.mapped_bytes)
+                               ? (target_total - eng->kv_vrange.mapped_bytes)
+                               : gran;
+            size_t freed = inkling2_expert_cache_release_bytes(eng->expert_cache, shortfall + (64ULL << 20));
+            if (freed == 0) break;
+        } else {
+            break;
+        }
+    }
+
+    fprintf(stderr, "[INKLING2] ERROR: context full at pos=%d (mapped=%.1f MiB)\n",
+            need_pos, (double)eng->kv_vrange.mapped_bytes / 1048576.0);
+    return -1;
 }
 
 inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context_len) {
@@ -103,21 +181,88 @@ inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context
     size_t total_kv_bytes = 0;
     size_t k_off[INKLING2_MAX_SLOTS];
     size_t v_off[INKLING2_MAX_SLOTS];
-    for (uint32_t il = 0; il < model->n_slots; ++il) {
-        int phys = inkling2_layer_phys(model, (int)il);
-        int cap  = model->layers[phys].is_swa ? (int)model->sliding_window : eng->max_context_len;
-        eng->kv_cap[il] = cap;
-        size_t slot_bytes = ALIGN256((size_t)n_kv * (size_t)cap * (size_t)head_dim * sizeof(uint16_t));
-        k_off[il] = total_kv_bytes;
-        total_kv_bytes += slot_bytes;
-        v_off[il] = total_kv_bytes;
-        total_kv_bytes += slot_bytes;
+    int kv_grow_env = -1;
+    {
+        const char *ge = getenv("INKLING2_KV_GROW");
+        if (ge && *ge) kv_grow_env = atoi(ge);
     }
-    CUDA_CHECK(cudaMalloc(&eng->d_kv_pool, total_kv_bytes));
-    CUDA_CHECK(cudaMemset(eng->d_kv_pool, 0, total_kv_bytes));
-    for (uint32_t il = 0; il < model->n_slots; ++il) {
-        eng->d_k_slots[il] = (char *)eng->d_kv_pool + k_off[il];
-        eng->d_v_slots[il] = (char *)eng->d_kv_pool + v_off[il];
+    const size_t vmm_gran = tuff_vmm_available() ? tuff_vmm_granularity() : 0;
+    const size_t f16_row_bytes = (size_t)head_dim * sizeof(uint16_t);
+    int use_elastic_kv = (vmm_gran > 0 && kv_grow_env != 0 &&
+                          (eng->max_context_len > 8192 || kv_grow_env == 1)) ? 1 : 0;
+
+    if (use_elastic_kv) {
+        const size_t pos_step = vmm_gran / f16_row_bytes;
+        const int cap_max = (int)(((size_t)eng->max_context_len + pos_step - 1) / pos_step * pos_step);
+        const size_t head_region = kv_round_up_gran((size_t)cap_max * f16_row_bytes, vmm_gran);
+
+        size_t swa_bytes = 0;
+        size_t global_off = 0;
+        int n_planes = 0;
+        int global_slot_k_plane[INKLING2_MAX_SLOTS];
+        int global_slot_v_plane[INKLING2_MAX_SLOTS];
+        for (uint32_t il = 0; il < model->n_slots; ++il) {
+            int phys = inkling2_layer_phys(model, (int)il);
+            if (model->layers[phys].is_swa) {
+                int cap = (int)model->sliding_window;
+                eng->kv_cap[il] = cap;
+                size_t slot_bytes = ALIGN256((size_t)n_kv * (size_t)cap * f16_row_bytes);
+                k_off[il] = swa_bytes; swa_bytes += slot_bytes;
+                v_off[il] = swa_bytes; swa_bytes += slot_bytes;
+                global_slot_k_plane[il] = -1;
+                global_slot_v_plane[il] = -1;
+            } else {
+                eng->kv_cap[il] = cap_max;
+                global_slot_k_plane[il] = n_planes;
+                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, head_region, f16_row_bytes };
+                global_off += (size_t)n_kv * head_region;
+                global_slot_v_plane[il] = n_planes;
+                eng->kv_planes[n_planes++] = (inkling2_kv_plane_t){ global_off, head_region, f16_row_bytes };
+                global_off += (size_t)n_kv * head_region;
+            }
+        }
+        if (tuff_vrange_reserve(&eng->kv_vrange, global_off) == 0) {
+            eng->kv_elastic   = 1;
+            eng->kv_cap_max   = cap_max;
+            eng->kv_mapped_pos = 0;
+            eng->n_kv_planes  = n_planes;
+            CUDA_CHECK(cudaMalloc(&eng->d_kv_pool, swa_bytes));
+            CUDA_CHECK(cudaMemset(eng->d_kv_pool, 0, swa_bytes));
+            for (uint32_t il = 0; il < model->n_slots; ++il) {
+                if (global_slot_k_plane[il] < 0) {
+                    eng->d_k_slots[il] = (char *)eng->d_kv_pool + k_off[il];
+                    eng->d_v_slots[il] = (char *)eng->d_kv_pool + v_off[il];
+                } else {
+                    eng->d_k_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[global_slot_k_plane[il]].offset);
+                    eng->d_v_slots[il] = tuff_vrange_ptr(&eng->kv_vrange, eng->kv_planes[global_slot_v_plane[il]].offset);
+                }
+            }
+            if (inkling2_kv_ensure(eng, 0) != 0) {
+                inkling2_engine_free(eng);
+                return NULL;
+            }
+            total_kv_bytes = swa_bytes + eng->kv_vrange.mapped_bytes;
+        } else {
+            use_elastic_kv = 0;
+        }
+    }
+    if (!use_elastic_kv) {
+        for (uint32_t il = 0; il < model->n_slots; ++il) {
+            int phys = inkling2_layer_phys(model, (int)il);
+            int cap  = model->layers[phys].is_swa ? (int)model->sliding_window : eng->max_context_len;
+            eng->kv_cap[il] = cap;
+            size_t slot_bytes = ALIGN256((size_t)n_kv * (size_t)cap * f16_row_bytes);
+            k_off[il] = total_kv_bytes;
+            total_kv_bytes += slot_bytes;
+            v_off[il] = total_kv_bytes;
+            total_kv_bytes += slot_bytes;
+        }
+        CUDA_CHECK(cudaMalloc(&eng->d_kv_pool, total_kv_bytes));
+        CUDA_CHECK(cudaMemset(eng->d_kv_pool, 0, total_kv_bytes));
+        for (uint32_t il = 0; il < model->n_slots; ++il) {
+            eng->d_k_slots[il] = (char *)eng->d_kv_pool + k_off[il];
+            eng->d_v_slots[il] = (char *)eng->d_kv_pool + v_off[il];
+        }
     }
 
     // 2. 48-slot F32 shortconv history [n_slots, sconv_channels, n_conv - 1]
@@ -428,6 +573,7 @@ void inkling2_engine_free(inkling2_engine_t *eng) {
     sampler_free(&eng->sampler);
 
     if (eng->d_kv_pool)      cudaFree(eng->d_kv_pool);
+    if (eng->kv_elastic)     tuff_vrange_free(&eng->kv_vrange);
     if (eng->d_conv_state)   cudaFree(eng->d_conv_state);
     if (eng->d_cur)          cudaFree(eng->d_cur);
     if (eng->d_inpSA)        cudaFree(eng->d_inpSA);
@@ -1505,6 +1651,7 @@ static int32_t forward_token_internal(
         fprintf(stderr, "[INKLING2] ERROR: pos=%d outside [0, %d)\n", pos, eng->max_context_len);
         return -1;
     }
+    if (inkling2_kv_ensure(eng, pos) != 0) return -1;
     if (token < 0 || (uint32_t)token >= m->vocab_size) {
         fprintf(stderr, "[INKLING2] ERROR: token=%d outside [0, %u)\n", token, m->vocab_size);
         return -1;
@@ -2687,6 +2834,7 @@ int inkling2_engine_forward_batch(
         eng->last_batch_n = 1;
         return 0;
     }
+    if (inkling2_kv_ensure(eng, pos0 + n - 1) != 0) return -1;
 
     const size_t vocab_u = (size_t)m->vocab_size_unpadded;
     const int is_spec_verify = (argmax_out != NULL && n <= INKLING2_MAX_BATCH) ? 1 : 0;
@@ -3439,6 +3587,10 @@ int32_t inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, i
 
     for (int p = 0; p < n; p += chunk_cap) {
         const int c = (n - p < chunk_cap) ? (n - p) : chunk_cap;
+        if (inkling2_kv_ensure(eng, pos0 + p + c - 1) != 0) {
+            prefill_ws_free(&ws);
+            return -1;
+        }
         if (prof_on) { cudaStreamSynchronize(stream); ip_t0 = ink2_prof_now(); }
         const int chunk_pos0 = pos0 + p;
         const int is_last_chunk = (p + c == n);

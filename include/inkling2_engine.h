@@ -7,6 +7,7 @@
 #include "inkling2_doorbell.h"
 #include "sampler.h"
 #include "tuff_vtable.h"
+#include "tuff_vmm.h"
 #include <cuda_runtime.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -18,6 +19,13 @@ extern "C" {
 
 #define INKLING2_MAX_BLOCKS_HIST 16
 #define INKLING2_MAX_BATCH       8
+#define INKLING2_MAX_GLOBAL_PLANES 64
+
+typedef struct {
+    size_t offset;
+    size_t head_region_bytes;
+    size_t row_bytes;
+} inkling2_kv_plane_t;
 
 typedef struct {
     inkling2_model_t *model;
@@ -28,6 +36,14 @@ typedef struct {
     void *d_k_slots[INKLING2_MAX_SLOTS];
     void *d_v_slots[INKLING2_MAX_SLOTS];
     int   kv_cap[INKLING2_MAX_SLOTS];
+
+    // Phase 2: VMM elastic global KV backing
+    int                 kv_elastic;
+    int                 kv_cap_max;
+    int                 kv_mapped_pos;
+    tuff_vrange_t       kv_vrange;
+    inkling2_kv_plane_t kv_planes[INKLING2_MAX_GLOBAL_PLANES];
+    int                 n_kv_planes;
 
     // 48-slot F32 shortconv history: [n_slots, sconv_channels, n_conv - 1]
     float *d_conv_state;
@@ -196,6 +212,7 @@ typedef struct {
 
 inkling2_engine_t* inkling2_engine_init(inkling2_model_t *model, int max_context_len);
 void               inkling2_engine_free(inkling2_engine_t *eng);
+int                inkling2_kv_ensure(inkling2_engine_t *eng, int need_pos);
 void               inkling2_engine_set_sampler(inkling2_engine_t *eng, const sampler_params_t *params);
 int32_t            inkling2_engine_forward_token(inkling2_engine_t *eng, int32_t token, int pos);
 int32_t            inkling2_engine_prefill(inkling2_engine_t *eng, const int32_t *tokens, int n, int pos0);
