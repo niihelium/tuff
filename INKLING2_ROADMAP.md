@@ -252,9 +252,15 @@ order-balanced A/B (`scripts/marginal_ab.sh`, AC power locked).
 |---|---|---|---|---|
 | H70 | **Loop-pass routing locality.** The 3 passes over layers 6–17 largely re-select the same experts, so the 288 core fetches per token collapse onto far fewer distinct expert-layers | distinct core expert-layers per token ≪ 288; cache hit rate at 760 slots ≥ our 71.9% at 2,500 | instrument mainline to dump per-pass expert ids over ≥500 tokens of code and of chat | ✅ **confirmed & landed** (two-tier NVFP4/Q8_0 cache + DSpark live at `9fbe535`) |
 | H71 | **NVFP4 unpack is not the bottleneck.** Software NVFP4 unpack on sm_86 and AVX2 reaches the same effective bandwidth class as our Q4_K path | within ~15% of Q4_K GEMV bandwidth | microbench against `microbench_gpu.cu` / `cpu_expert_bench.c` numbers | ✅ **confirmed & landed** (`__byte_perm`/`__dp4a` GPU MMVQ + AVX2 `ncols` dedup kernels in `tuff` at `9fbe535`) |
-| H72 | **Windowed layers make 128k cheap.** Ring KV over the 40 windowed applications plus q8_0 on the 8 global ones holds 128k inside the budget in §6 | 128k at ~2.3 GB KV, ≥700 expert slots retained | VRAM accounting + oracle at 128k | open — see `PLAN.md` H72 / lossy note (`basalt` INT8 144 B/row KV) |
+| H72 | **Windowed layers make 128k cheap.** Ring KV over the 40 windowed applications plus q8_0 on the 8 global ones holds 128k inside the budget in §6 | 128k at ~2.3 GB KV, ≥700 expert slots retained | VRAM accounting + oracle at 128k | ✅ **landed (`H82`+`H85`):** VMM elastic global KV up to 262k + opt-in WHT `q8`/`k8v4` (`1280`/`1024 MiB` global KV at 64k, `706`/`766` pool0 slots, `needle_64k` pass) |
 
-Follow-up optimization hypotheses **H73–H81** (cross-runtime audit of `basalt`, `colibri`, `Strata`, `llama-modchip`, `HyperQwen`, `megakernels`) are tracked in `PLAN.md`.
+Follow-up optimization hypotheses **H73–H85** (cross-runtime audit of `basalt`, `colibri`, `Strata`, `llama-modchip`, `HyperQwen`, `megakernels`, and `betelgeuse`) are tracked in `PLAN.md`. New Inkling-2 VMM/KV env knobs:
+- `TUFF_VMM=0`: disable CUDA VMM globally.
+- `INKLING2_MAX_GLOBAL_CTX=<n>`: clamp global context (default `4096`, max `262144`).
+- `INKLING2_KV_GROW=0|1`: force/disable VMM elastic global KV (auto-on for `>8192` or quantized KV).
+- `INKLING2_PF_LOAN=0|1`: loan expert-pool tail VRAM to chunked prefill (`1` default, `TUFF_PREFILL_CHUNK=4096` default).
+- `INKLING2_KV_TYPE=f16|q8|k8v4`: global KV format (`f16` default; `q8`/`k8v4` apply 128-point WHT).
+- `INKLING2_DEBUG_SHRINK=<MiB>`: test hook to shrink and regrow the expert pool once after first prefill.
 
 ## 10. Deliberately not doing
 

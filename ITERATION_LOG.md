@@ -385,6 +385,13 @@ open-ledger. What they established, in one line each:
     one, and the verify lost its two-column shared misses. **Verdict**: correctness first, landed;
     speed recovery is the next item.
 
+- **96**: Betelgeuse VMM & WHT KV borrow for Inkling-2 (`H82–H85`, 2026-11-30).
+  - Shared CUDA VMM helper (`include/tuff_vmm.h`, `src/tuff_vmm.c`, `tests/test_tuff_vmm.cu`) with per-2-MiB-granule handle tracking.
+  - **H82 (elastic global KV):** `kv_vrange` reserves VA up to `INKLING2_MAX_GLOBAL_CTX` (raised to `262144`) and maps 2 MiB granules on demand via `inkling2_kv_ensure()`, auto-enabled for `>8192` context or `INKLING2_KV_GROW=1`. `p16k -c 262144` maps `768 / 8192 MiB` (24,576 positions) instead of OOMing.
+  - **H83 (elastic expert pool):** `Pool0`/`Pool1` (`d_gu`, `d_down`) backed by `tuff_vrange_t` with CUDA-graph-invariant base VAs; `inkling2_expert_cache_release_bytes` / `regrow` (224 MiB regrow headroom) unmap/remap tail granules cleanly (`TUFF_EXACT=1` 0-diff under `INKLING2_DEBUG_SHRINK=256`, `compute-sanitizer` clean).
+  - **H84 (prefill VRAM loan + chunk=4096):** Raised `chunk_cap` 1024→4096 (`INKLING2_PF_LOAN=1` default) with post-prefill `regrow` + `prefill_replan` (and fixed `ws->h_gate_ptrs`/`h_down_ptrs` `malloc`→`calloc`). 4K prefill `217.6 -> 299.9 tok/s` (+37.8%), 16K prefill `173.1 -> 224.7 tok/s` (+29.8%), `p4k` 0-diff vs baseline.
+  - **H85 (WHT-rotated quantized global KV, opt-in `INKLING2_KV_TYPE=f16|q8|k8v4`, default `f16`):** `include/inkling2_kvq.cuh` + templated writers/split-GQA/prefill-GQA/decode kernels. `inkling2-kvq-test` PASS (`WHT err 0.0`, `q8 rel 0.0076`, `k8v4 rel 0.1032`). `needle_64k` (`57,496` tokens) passed (`7341-ALP...`) across all 3: global KV `2048 MiB` (`f16`, 519 regrown pool0 slots) vs `1280 MiB` (`q8`, 706 slots) vs `1024 MiB` (`k8v4`, 766 slots); `p4k` 0-diff for `q8`, first divergence at token 2 for `k8v4`.
+
 ## How to log a new iteration
 
 One entry per landed change: hypothesis → change → order-balanced measurement → gates → verdict.
