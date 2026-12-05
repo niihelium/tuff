@@ -1477,9 +1477,9 @@ static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int 
     c->slot_ev   = (int *)malloc((size_t)n_slots * sizeof(int));
     for (int s = 0; s < n_slots; ++s) { c->slot_key[s] = -1; c->slot_ev[s] = -1; }
 
-    c->use_2gen = 1;
+    c->use_2gen = 0;
     const char *env_2gen = getenv("TUFF_QWEN4_LFRU_2GEN");
-    if (env_2gen && strcmp(env_2gen, "0") == 0) c->use_2gen = 0;
+    if (env_2gen && strcmp(env_2gen, "1") == 0) c->use_2gen = 1;
     c->old_cap  = (n_slots * 7) / 10;
     c->slot_gen = (uint8_t *)calloc((size_t)n_slots, sizeof(uint8_t));
     c->slot_age = (uint16_t *)calloc((size_t)n_slots, sizeof(uint16_t));
