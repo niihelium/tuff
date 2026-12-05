@@ -1333,6 +1333,13 @@ typedef struct {
     uint64_t  tick;
     uint64_t  since_decay;
 
+    int       use_2gen;
+    uint8_t  *slot_gen;
+    uint16_t *slot_age;
+    int       n_old;
+    int       old_cap;
+    uint64_t  since_old_decay;
+
     cudaStream_t copy_stream;
     cudaEvent_t  ring[Q4_EV_RING];
     int          ring_head;
@@ -1470,6 +1477,13 @@ static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int 
     c->slot_ev   = (int *)malloc((size_t)n_slots * sizeof(int));
     for (int s = 0; s < n_slots; ++s) { c->slot_key[s] = -1; c->slot_ev[s] = -1; }
 
+    c->use_2gen = 1;
+    const char *env_2gen = getenv("TUFF_QWEN4_LFRU_2GEN");
+    if (env_2gen && strcmp(env_2gen, "0") == 0) c->use_2gen = 0;
+    c->old_cap  = (n_slots * 7) / 10;
+    c->slot_gen = (uint8_t *)calloc((size_t)n_slots, sizeof(uint8_t));
+    c->slot_age = (uint16_t *)calloc((size_t)n_slots, sizeof(uint16_t));
+
     cudaStreamCreateWithFlags(&c->copy_stream, cudaStreamNonBlocking);
     for (int i = 0; i < Q4_EV_RING; ++i) cudaEventCreateWithFlags(&c->ring[i], cudaEventDisableTiming);
 
@@ -1511,6 +1525,7 @@ static void q4_cache_free(q4_exp_cache_t *c) {
     cudaFree(c->d_gate); cudaFree(c->d_up); cudaFree(c->d_down);
     free(c->map); free(c->heat); free(c->in_flight); free(c->slot_key); free(c->slot_use);
     free(c->slot_prot); free(c->slot_cnt); free(c->slot_ev);
+    free(c->slot_gen); free(c->slot_age);
     free(c);
 }
 
@@ -1527,18 +1542,53 @@ static int q4_cache_pick_victim(q4_exp_cache_t *c, uint16_t cand_heat) {
 
     uint64_t prot = c->tick;
     int best_s = -1;
-    uint32_t best_cnt = 0xffffffffU;
-    uint64_t best_use = 0xffffffffffffffffULL;
-    for (int s = 0; s < c->n_slots; ++s) {
-        if (c->slot_key[s] < 0) continue; // skip pending (-2)
-        if (c->slot_prot[s] >= prot) continue;
-        if (c->slot_cnt[s] < best_cnt || (c->slot_cnt[s] == best_cnt && c->slot_use[s] < best_use)) {
-            best_cnt = c->slot_cnt[s];
-            best_use = c->slot_use[s];
-            best_s = s;
+    if (c->use_2gen) {
+        int best_y_s = -1;
+        uint32_t best_y_cnt = 0xffffffffU;
+        uint64_t best_y_use = 0xffffffffffffffffULL;
+        int best_o_s = -1;
+        uint32_t best_o_cnt = 0xffffffffU;
+        uint64_t best_o_use = 0xffffffffffffffffULL;
+        for (int s = 0; s < c->n_slots; ++s) {
+            if (c->slot_key[s] < 0) continue; // skip pending (-2)
+            if (c->slot_prot[s] >= prot) continue;
+            if (c->slot_gen[s] == 0) {
+                if (c->slot_cnt[s] < best_y_cnt || (c->slot_cnt[s] == best_y_cnt && c->slot_use[s] < best_y_use)) {
+                    best_y_cnt = c->slot_cnt[s];
+                    best_y_use = c->slot_use[s];
+                    best_y_s = s;
+                }
+            } else {
+                if (c->slot_cnt[s] < best_o_cnt || (c->slot_cnt[s] == best_o_cnt && c->slot_use[s] < best_o_use)) {
+                    best_o_cnt = c->slot_cnt[s];
+                    best_o_use = c->slot_use[s];
+                    best_o_s = s;
+                }
+            }
         }
+        if (best_y_s >= 0 && best_y_cnt <= cand_heat) {
+            best_s = best_y_s;
+        } else if (best_o_s >= 0 && cand_heat >= 4 && (uint64_t)best_o_cnt * 2ULL <= (uint64_t)cand_heat) {
+            best_s = best_o_s;
+            c->n_old--;
+            c->slot_gen[best_s] = 0;
+        } else {
+            return -1;
+        }
+    } else {
+        uint32_t best_cnt = 0xffffffffU;
+        uint64_t best_use = 0xffffffffffffffffULL;
+        for (int s = 0; s < c->n_slots; ++s) {
+            if (c->slot_key[s] < 0) continue; // skip pending (-2)
+            if (c->slot_prot[s] >= prot) continue;
+            if (c->slot_cnt[s] < best_cnt || (c->slot_cnt[s] == best_cnt && c->slot_use[s] < best_use)) {
+                best_cnt = c->slot_cnt[s];
+                best_use = c->slot_use[s];
+                best_s = s;
+            }
+        }
+        if (best_s < 0 || best_cnt > cand_heat) return -1;
     }
-    if (best_s < 0 || best_cnt > cand_heat) return -1;
     int old_key = c->slot_key[best_s];
     if (old_key >= 0) c->map[old_key] = -1;
     c->slot_key[best_s] = -2;
@@ -1550,9 +1600,21 @@ static unsigned q4_cache_lookup_cpu(q4_exp_cache_t *c, int layer, const int *ids
     c->tick++;
     if (++c->since_decay >= 256) {
         c->since_decay = 0;
-        for (int s = 0; s < c->n_slots; ++s) c->slot_cnt[s] >>= 1;
+        if (c->use_2gen) {
+            for (int s = 0; s < c->n_slots; ++s) {
+                if (c->slot_gen[s] == 0) c->slot_cnt[s] >>= 1;
+            }
+        } else {
+            for (int s = 0; s < c->n_slots; ++s) c->slot_cnt[s] >>= 1;
+        }
         int total_exp = c->n_layers * c->n_experts;
         for (int k = 0; k < total_exp; ++k) c->heat[k] >>= 1;
+    }
+    if (c->use_2gen && ++c->since_old_decay >= 2048) {
+        c->since_old_decay = 0;
+        for (int s = 0; s < c->n_slots; ++s) {
+            if (c->slot_gen[s] == 1) c->slot_cnt[s] >>= 1;
+        }
     }
     unsigned miss_mask = 0;
     for (int i = 0; i < n; ++i) {
@@ -1564,6 +1626,13 @@ static unsigned q4_cache_lookup_cpu(q4_exp_cache_t *c, int layer, const int *ids
             c->slot_use[s] = c->tick;
             c->slot_prot[s] = c->tick;
             c->slot_cnt[s]++;
+            if (c->use_2gen) {
+                if (c->slot_age[s] < 65535) c->slot_age[s]++;
+                if (c->slot_gen[s] == 0 && c->slot_age[s] >= 2 && c->n_old < c->old_cap) {
+                    c->slot_gen[s] = 1;
+                    c->n_old++;
+                }
+            }
             if (c->slot_ev[s] >= 0) {
                 cudaStreamWaitEvent(consumer, c->ring[c->slot_ev[s]], 0);
                 c->slot_ev[s] = -1;
@@ -1599,6 +1668,10 @@ static void q4_cache_admit(q4_exp_cache_t *c, const q4_layer_t *l, int layer, co
         c->slot_prot[s] = c->tick;
         c->slot_cnt[s] = c->heat[key];
         c->slot_ev[s] = -1;
+        if (c->use_2gen) {
+            c->slot_gen[s] = 0;
+            c->slot_age[s] = 1;
+        }
         c->in_flight[key] = 1;
 
         c->q[c->q_tail] = (q4_admit_job_t){ layer, ex, s };
