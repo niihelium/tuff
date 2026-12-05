@@ -345,6 +345,30 @@ static void lfm25_enqueue_moe_ffn(lfm25_engine_t *eng, cudaStream_t stream, uint
     }
 }
 
+static int          g_lfm25_plato_capture = 0;
+static float       *g_lfm25_plato_capture_dst = NULL;
+static int          g_lfm25_plato_inject_layer = -1;
+static const float *g_lfm25_plato_inject_src = NULL;
+
+void lfm25_plato_set_capture(int active, float *dst_all_layers) {
+    g_lfm25_plato_capture = active;
+    g_lfm25_plato_capture_dst = dst_all_layers;
+}
+
+void lfm25_plato_set_inject(int layer_0idx, const float *src_vec) {
+    g_lfm25_plato_inject_layer = layer_0idx;
+    g_lfm25_plato_inject_src = src_vec;
+}
+
+void lfm25_engine_reset_context(lfm25_engine_t *eng) {
+    if (!eng || !eng->model) return;
+    if (eng->d_conv_state && eng->model->n_conv_layers > 0) {
+        size_t bytes = (size_t)eng->model->n_conv_layers * eng->model->conv_state_len * eng->model->embedding_length * sizeof(float);
+        CUDA_CHECK(cudaMemset(eng->d_conv_state, 0, bytes));
+    }
+    eng->batch_n = 0;
+}
+
 // Enqueue one decode step on the stream selected via lfm25_gpu_set_stream(). Reads (token,pos) from eng->d_tokpos,
 // so nothing in here depends on per-token host values; the sequence is identical for every token and capturable.
 static void lfm25_enqueue_step(lfm25_engine_t *eng, cudaStream_t stream) {
@@ -420,6 +444,13 @@ static void lfm25_enqueue_step(lfm25_engine_t *eng, cudaStream_t stream) {
         } else {
             lfm25_enqueue_moe_ffn(eng, stream, l, eng->d_norm_x, eng->d_q8_x, eng->d_x);
         }
+
+        if (g_lfm25_plato_capture && g_lfm25_plato_capture_dst) {
+            CUDA_CHECK(cudaMemcpyAsync(g_lfm25_plato_capture_dst + (size_t)l * dim, eng->d_x, (size_t)dim * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+        if (g_lfm25_plato_inject_layer == (int)l && g_lfm25_plato_inject_src) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_x, g_lfm25_plato_inject_src, (size_t)dim * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
     }
 
     // Output Head + argmax; logits stay on the device unless capture asks for them (see forward_token)
@@ -445,7 +476,8 @@ int32_t lfm25_engine_forward_token(lfm25_engine_t *eng, int32_t token, int pos) 
     eng->h_tokpos[0] = token;
     eng->h_tokpos[1] = pos;
 
-    if (eng->graph_enabled) {
+    const int plato_active = (g_lfm25_plato_capture || g_lfm25_plato_inject_layer >= 0);
+    if (eng->graph_enabled && !plato_active) {
         if (!eng->graph_exec) {
             // First token: record the step into a graph (nothing executes during capture), then replay below.
             lfm25_gpu_set_stream(eng->stream);

@@ -8,6 +8,7 @@
 #include "cupti_profiler.h"
 #include "tuff_vtable.h"
 #include "lfm25.h"
+#include "qwen4.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,9 @@
 #include <ctype.h>
 #include <limits.h>
 #include "lfm25_model.h"
+#include "lfm25_engine.h"
+#include "inkling2_model.h"
+#include "inkling2_engine.h"
 #include "dflash.h"
 #include "inkling2_dspark.h"
 #include "inkling2_spec_policy.h"
@@ -1158,6 +1162,14 @@ typedef struct job_cfg {
     int g_spec_mtp, g_spec_draft, g_spec_draft_len, g_spec_ngram_n, g_spec_ngram_min;
     // job-only options (--jobs mode)
     const char *jobs_path, *out_path, *err_path, *status_path;
+    // Plato key capture & residual injection modes
+    const char *plato_extract_jobs, *plato_extract_hidden, *plato_extract_eval;
+    const char *plato_swap_spec, *plato_swap_vecs, *plato_swap_eval;
+    const char *plato_tok_in, *plato_tok_out;
+    const char *plato_fs_extract_seqs, *plato_fs_extract_hidden, *plato_fs_extract_ppl;
+    int plato_fs_extract_layer;
+    const char *plato_fs_eval_seqs, *plato_fs_eval_vecs, *plato_fs_eval_ppl;
+    int plato_fs_eval_layer;
     // derived by job_prepare()
     tuff_arch_t arch;
     const engine_vtable_t *vtable;
@@ -1250,11 +1262,14 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_mtp_mode = true;
             cfg->g_spec_mtp = 1;
             cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+            setenv("TUFF_QWEN4_CKPTS", "1", 0);
         } else if (strcmp(argv[i], "--spec-mtp") == 0) {
             cfg->spec_explicit = true;
             cfg->spec_mtp_mode = true;
             cfg->g_spec_mtp = 1;
             if (cfg->g_spec_draft == SPEC_DRAFT_NONE) cfg->g_spec_draft = SPEC_DRAFT_NGRAM;   // the pre-opt-in default
+            setenv("TUFF_QWEN4_MTP", "1", 0);
+            setenv("TUFF_QWEN4_CKPTS", "1", 0);
         } else if (strncmp(argv[i], "--spec-draft=", 13) == 0) {
             cfg->spec_explicit = true;
             cfg->spec_mtp_mode = true;
@@ -1263,12 +1278,18 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_ngram_requested = (strcmp(s, "ngram") == 0);
             if (strcmp(s, "ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "ngram+mtp") == 0 || strcmp(s, "mtp+ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "mtp") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "external") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0 || strcmp(s, "0") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NONE;
                 cfg->spec_mtp_mode = false;
@@ -1291,12 +1312,18 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_ngram_requested = (strcmp(s, "ngram") == 0);
             if (strcmp(s, "ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "ngram+mtp") == 0 || strcmp(s, "mtp+ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "mtp") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "external") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0 || strcmp(s, "0") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NONE;
                 cfg->spec_mtp_mode = false;
@@ -1346,6 +1373,27 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
         } else if (strcmp(argv[i], "--dump-logits") == 0) {
             fprintf(stderr, "Error: --dump-logits requires a path argument\n");
             print_usage(argv[0]);
+        } else if (strcmp(argv[i], "--plato-extract") == 0 && i + 3 < argc) {
+            cfg->plato_extract_jobs = argv[++i];
+            cfg->plato_extract_hidden = argv[++i];
+            cfg->plato_extract_eval = argv[++i];
+        } else if (strcmp(argv[i], "--plato-swap") == 0 && i + 3 < argc) {
+            cfg->plato_swap_spec = argv[++i];
+            cfg->plato_swap_vecs = argv[++i];
+            cfg->plato_swap_eval = argv[++i];
+        } else if (strcmp(argv[i], "--plato-tokenize") == 0 && i + 2 < argc) {
+            cfg->plato_tok_in = argv[++i];
+            cfg->plato_tok_out = argv[++i];
+        } else if (strcmp(argv[i], "--plato-fs-extract") == 0 && i + 4 < argc) {
+            cfg->plato_fs_extract_seqs = argv[++i];
+            cfg->plato_fs_extract_layer = atoi(argv[++i]);
+            cfg->plato_fs_extract_hidden = argv[++i];
+            cfg->plato_fs_extract_ppl = argv[++i];
+        } else if (strcmp(argv[i], "--plato-fs-eval") == 0 && i + 4 < argc) {
+            cfg->plato_fs_eval_seqs = argv[++i];
+            cfg->plato_fs_eval_layer = atoi(argv[++i]);
+            cfg->plato_fs_eval_vecs = argv[++i];
+            cfg->plato_fs_eval_ppl = argv[++i];
         } else if (strncmp(argv[i], "--kv-quant=", 11) == 0) {
             const char *s = argv[i] + 11;
             if (strcmp(s, "f32") == 0 || strcmp(s, "fp32") == 0) {
@@ -1431,7 +1479,10 @@ static int job_prepare(job_cfg_t *cfg) {
     }
 
     if (!cfg->prompt_specified && !cfg->inspect_mode && !cfg->bench_dense_batch &&
-        !cfg->dump_tokens_mode && !cfg->dump_logits_path && !cfg->teacher_force_path) {
+        !cfg->dump_tokens_mode && !cfg->dump_logits_path && !cfg->teacher_force_path &&
+        !cfg->plato_extract_jobs && !cfg->plato_swap_spec &&
+        !cfg->plato_tok_in &&
+        !cfg->plato_fs_extract_seqs && !cfg->plato_fs_eval_seqs) {
         cfg->chat_mode = true;
     }
 
@@ -1479,7 +1530,10 @@ static int job_prepare(job_cfg_t *cfg) {
     // for greedy generation when the DFlash2 drafter GGUF is present (falls back to n-gram spec
     // otherwise). --no-spec / any --spec-* flag overrides; TUFF_NO_SPEC=1 or --dflash none too.
     if (cfg->arch == TUFF_ARCH_QWEN35MOE && !cfg->spec_explicit && !getenv("TUFF_NO_SPEC") &&
-        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode) {
+        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode &&
+        !cfg->plato_extract_jobs && !cfg->plato_swap_spec &&
+        !cfg->plato_tok_in &&
+        !cfg->plato_fs_extract_seqs && !cfg->plato_fs_eval_seqs) {
         if (!tuff_exact() && !getenv("TUFF_DFLASH")) {
             const char *def_df = "/run/media/nii/pohjola/models/incoai/Qwen3.6-35B-A3B-DFlash2/Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf";
             if (access(def_df, R_OK) == 0) setenv("TUFF_DFLASH", def_df, 0);
@@ -1625,6 +1679,449 @@ static void unload_model(loaded_model_t *lm) {
 }
 
 
+static void plato_eval_logits(const float *logits, uint32_t V, int32_t target_id,
+                              int *top1_hit, int *top5_hit, double *logp, int32_t *top1_id) {
+    float top5_val[5] = { -1e30f, -1e30f, -1e30f, -1e30f, -1e30f };
+    int32_t top5_idx[5] = { -1, -1, -1, -1, -1 };
+    float max_v = -1e30f;
+    for (uint32_t v = 0; v < V; ++v) {
+        float x = logits[v];
+        if (x > max_v) max_v = x;
+        if (x > top5_val[4]) {
+            int pos = 4;
+            while (pos > 0 && x > top5_val[pos - 1]) {
+                top5_val[pos] = top5_val[pos - 1];
+                top5_idx[pos] = top5_idx[pos - 1];
+                pos--;
+            }
+            top5_val[pos] = x;
+            top5_idx[pos] = (int32_t)v;
+        }
+    }
+    double sum_exp = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+        sum_exp += exp((double)logits[v] - (double)max_v);
+    }
+    double lse = (double)max_v + log(sum_exp);
+    *top1_id = top5_idx[0];
+    *top1_hit = (top5_idx[0] == target_id) ? 1 : 0;
+    int hit5 = 0;
+    for (int k = 0; k < 5; ++k) if (top5_idx[k] == target_id) hit5 = 1;
+    *top5_hit = hit5;
+    *logp = (target_id >= 0 && (uint32_t)target_id < V) ? ((double)logits[target_id] - lse) : -1e9;
+}
+
+static void plato_get_dims(const job_cfg_t *cfg, void *model, uint32_t *n_layers_out, uint32_t *dim_out, uint32_t *vocab_out) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) {
+        model_t *m = (model_t*)model;
+        *n_layers_out = m->block_count - m->nextn_predict_layers;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size;
+    } else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) {
+        lfm25_model_t *m = (lfm25_model_t*)model;
+        *n_layers_out = m->block_count;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size;
+    } else {
+        inkling2_model_t *m = (inkling2_model_t*)model;
+        *n_layers_out = m->n_slots;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size_unpadded;
+    }
+}
+
+static void plato_reset_ctx(const job_cfg_t *cfg, void *eng) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_reset_context((engine_t*)eng);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_engine_reset_context((lfm25_engine_t*)eng);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_engine_reset_context((inkling2_engine_t*)eng);
+}
+
+static void plato_set_cap(const job_cfg_t *cfg, int active, float *dst) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_plato_set_capture(active, dst);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_plato_set_capture(active, dst);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_plato_set_capture(active, dst);
+}
+
+static void plato_set_inj(const job_cfg_t *cfg, int layer_0idx, const float *src) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_plato_set_inject(layer_0idx, src);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_plato_set_inject(layer_0idx, src);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_plato_set_inject(layer_0idx, src);
+}
+
+static int run_plato_extract(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE && cfg->arch != TUFF_ARCH_LFM2 &&
+        cfg->arch != TUFF_ARCH_LFM2MOE && cfg->arch != TUFF_ARCH_INKLING2_LOOP) {
+        fprintf(stderr, "[Plato] ERROR: --plato-extract unsupported arch %d\n", (int)cfg->arch);
+        return 2;
+    }
+    uint32_t n_layers = 0, dim = 0, vocab_size = 0;
+    plato_get_dims(cfg, model, &n_layers, &dim, &vocab_size);
+
+    FILE *fj = fopen(cfg->plato_extract_jobs, "r");
+    FILE *fh = fopen(cfg->plato_extract_hidden, "wb");
+    FILE *fe = fopen(cfg->plato_extract_eval, "w");
+    if (!fj || !fh || !fe) {
+        fprintf(stderr, "[Plato] ERROR: failed to open extract I/O files\n");
+        if (fj) fclose(fj);
+        if (fh) fclose(fh);
+        if (fe) fclose(fe);
+        return 3;
+    }
+    fprintf(fe, "job_idx\ttop1_hit\ttop5_hit\tlogp\ttop1_id\n");
+
+    int ctx_len = cfg->max_context_len < 256 ? cfg->max_context_len : 256;
+    if (ctx_len < 64) ctx_len = 64;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fj); fclose(fh); fclose(fe); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *hidden_buf = (float*)malloc((size_t)n_layers * dim * sizeof(float));
+    char line[4096];
+    int job_idx = 0;
+    double t0 = omp_get_wtime();
+
+    while (fgets(line, sizeof(line), fj)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int subj_pos = (int)strtol(p, &p, 10);
+        int32_t target_id = (int32_t)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks <= 0 || n_toks > 256 || subj_pos <= 0 || subj_pos >= n_toks) {
+            fprintf(stderr, "[Plato] ERROR: invalid extract job %d (subj_pos=%d, n_toks=%d)\n", job_idx, subj_pos, n_toks);
+            free(hidden_buf); vtable->engine_free(eng); fclose(fj); fclose(fh); fclose(fe);
+            return 2;
+        }
+        int32_t toks[256];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        plato_reset_ctx(cfg, eng);
+        int run_len = (target_id >= 0) ? n_toks : (subj_pos + 1);
+        for (int pos = 0; pos < run_len; ++pos) {
+            plato_set_cap(cfg, pos == subj_pos ? 1 : 0, pos == subj_pos ? hidden_buf : NULL);
+            int want_logits = (target_id >= 0 && pos == run_len - 1);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = vtable->engine_forward_token(eng, toks[pos], pos);
+            if (next < 0) { fprintf(stderr, "[Plato] ERROR: forward failed\n"); return 3; }
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) {
+                    fprintf(stderr, "[Plato] ERROR: logit capture failed (%u vs %u)\n", nv, vocab_size);
+                    return 3;
+                }
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, target_id, &h1, &h5, &lp, &t1);
+                fprintf(fe, "%d\t%d\t%d\t%.6f\t%d\n", job_idx, h1, h5, lp, t1);
+            }
+        }
+        plato_set_cap(cfg, 0, NULL);
+        if (fwrite(hidden_buf, sizeof(float), (size_t)n_layers * dim, fh) != (size_t)n_layers * dim) {
+            fprintf(stderr, "[Plato] ERROR: failed writing hidden_buf\n");
+            return 3;
+        }
+        job_idx++;
+        if (job_idx % 100 == 0) {
+            fprintf(stderr, "[Plato] --plato-extract: %d jobs (%.1fs)\n", job_idx, omp_get_wtime() - t0);
+        }
+    }
+    tuff_logit_capture_enable(0);
+    fprintf(stderr, "[Plato] --plato-extract done: %d jobs in %.2fs\n", job_idx, omp_get_wtime() - t0);
+    free(hidden_buf);
+    vtable->engine_free(eng);
+    fclose(fj); fclose(fh); fclose(fe);
+    return 0;
+}
+
+static int run_plato_swap(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE && cfg->arch != TUFF_ARCH_LFM2 &&
+        cfg->arch != TUFF_ARCH_LFM2MOE && cfg->arch != TUFF_ARCH_INKLING2_LOOP) {
+        fprintf(stderr, "[Plato] ERROR: --plato-swap unsupported arch %d\n", (int)cfg->arch);
+        return 2;
+    }
+    uint32_t n_layers_unused = 0, dim = 0, vocab_size = 0;
+    plato_get_dims(cfg, model, &n_layers_unused, &dim, &vocab_size);
+
+    FILE *fs = fopen(cfg->plato_swap_spec, "r");
+    FILE *fv = fopen(cfg->plato_swap_vecs, "rb");
+    FILE *fe = fopen(cfg->plato_swap_eval, "w");
+    if (!fs || !fv || !fe) {
+        fprintf(stderr, "[Plato] ERROR: failed to open swap I/O files\n");
+        if (fs) fclose(fs);
+        if (fv) fclose(fv);
+        if (fe) fclose(fe);
+        return 3;
+    }
+    char line[4096];
+    if (!fgets(line, sizeof(line), fs)) {
+        fprintf(stderr, "[Plato] ERROR: empty spec file\n");
+        return 2;
+    }
+    char *p = line;
+    int placeholder_pos = (int)strtol(p, &p, 10);
+    int n_toks = (int)strtol(p, &p, 10);
+    if (n_toks <= 0 || n_toks > 256 || placeholder_pos <= 0 || placeholder_pos >= n_toks) {
+        fprintf(stderr, "[Plato] ERROR: invalid header (placeholder_pos=%d, n_toks=%d)\n", placeholder_pos, n_toks);
+        return 2;
+    }
+    int32_t toks[256];
+    for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+    fprintf(fe, "config_id\trow_idx\ttop1_hit\ttop5_hit\tlogp\ttop1_id\n");
+
+    int ctx_len = cfg->max_context_len < 256 ? cfg->max_context_len : 256;
+    if (ctx_len < 64) ctx_len = 64;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fv); fclose(fe); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    int count = 0;
+    double t0 = omp_get_wtime();
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char config_id[128];
+        int row_idx = 0, layer_0idx = -1;
+        int32_t target_id = -1;
+        if (sscanf(line, "%127s %d %d %d", config_id, &row_idx, &layer_0idx, &target_id) != 4) {
+            fprintf(stderr, "[Plato] ERROR: bad swap spec line: %s", line);
+            return 2;
+        }
+        if (fread(vec, sizeof(float), dim, fv) != dim) {
+            fprintf(stderr, "[Plato] ERROR: short read from vecs.f32 at row %d\n", count);
+            return 3;
+        }
+
+        plato_reset_ctx(cfg, eng);
+        for (int pos = 0; pos < n_toks; ++pos) {
+            plato_set_inj(cfg, pos == placeholder_pos ? layer_0idx : -1,
+                          pos == placeholder_pos ? vec : NULL);
+            int want_logits = (pos == n_toks - 1);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = vtable->engine_forward_token(eng, toks[pos], pos);
+            if (next < 0) { fprintf(stderr, "[Plato] ERROR: swap forward failed\n"); return 3; }
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) {
+                    fprintf(stderr, "[Plato] ERROR: swap logit capture failed\n");
+                    return 3;
+                }
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, target_id, &h1, &h5, &lp, &t1);
+                fprintf(fe, "%s\t%d\t%d\t%d\t%.6f\t%d\n", config_id, row_idx, h1, h5, lp, t1);
+            }
+        }
+        plato_set_inj(cfg, -1, NULL);
+        count++;
+        if (count % 500 == 0) {
+            fprintf(stderr, "[Plato] --plato-swap: %d rows (%.1fs)\n", count, omp_get_wtime() - t0);
+        }
+    }
+    tuff_logit_capture_enable(0);
+    fprintf(stderr, "[Plato] --plato-swap done: %d rows in %.2fs\n", count, omp_get_wtime() - t0);
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fv); fclose(fe);
+    return 0;
+}
+
+static int run_plato_fs_extract(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE) {
+        fprintf(stderr, "[PlatoFS] ERROR: requires qwen35moe\n");
+        return 2;
+    }
+    model_t *m = (model_t*)model;
+    uint32_t dim = m->embedding_length;
+    uint32_t vocab_size = m->vocab_size;
+
+    FILE *fs = fopen(cfg->plato_fs_extract_seqs, "r");
+    FILE *fh = fopen(cfg->plato_fs_extract_hidden, "wb");
+    FILE *fp = fopen(cfg->plato_fs_extract_ppl, "w");
+    if (!fs || !fh || !fp) {
+        fprintf(stderr, "[PlatoFS] ERROR: failed opening files\n");
+        if (fs) fclose(fs);
+        if (fh) fclose(fh);
+        if (fp) fclose(fp);
+        return 3;
+    }
+    fprintf(fp, "seq_id\tn_eval\tmean_nll\tppl\ttop1_acc\telapsed_s\n");
+
+    int ctx_len = cfg->max_context_len < 512 ? cfg->max_context_len : 512;
+    if (ctx_len < 128) ctx_len = 128;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fh); fclose(fp); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    char line[16384];
+    double tot_nll = 0.0, tot_time = 0.0;
+    long tot_eval = 0, tot_hits = 0, tot_toks = 0;
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int seq_id = (int)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks < 2 || n_toks > 512) {
+            fprintf(stderr, "[PlatoFS] ERROR: invalid n_toks=%d\n", n_toks);
+            return 2;
+        }
+        int32_t toks[512];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        engine_reset_context((engine_t*)eng);
+        double seq_nll = 0.0;
+        int seq_hits = 0;
+        double t0 = omp_get_wtime();
+
+        for (int pos = 0; pos < n_toks; ++pos) {
+            engine_plato_set_single_capture(cfg->plato_fs_extract_layer, vec);
+            int want_logits = (pos + 1 < n_toks);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = engine_forward_token((engine_t*)eng, toks[pos], pos);
+            if (next < 0) return 3;
+            if (fwrite(vec, sizeof(float), dim, fh) != dim) return 3;
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) return 3;
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, toks[pos + 1], &h1, &h5, &lp, &t1);
+                seq_nll += -lp;
+                seq_hits += h1;
+            }
+        }
+        double dt = omp_get_wtime() - t0;
+        engine_plato_set_single_capture(-1, NULL);
+        int n_eval = n_toks - 1;
+        double mnll = seq_nll / (double)n_eval;
+        fprintf(fp, "%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\n",
+                seq_id, n_eval, mnll, exp(mnll), (double)seq_hits / (double)n_eval, dt);
+        tot_nll += seq_nll;
+        tot_hits += seq_hits;
+        tot_eval += n_eval;
+        tot_toks += n_toks;
+        tot_time += dt;
+    }
+    tuff_logit_capture_enable(0);
+    double g_nll = tot_nll / (double)tot_eval;
+    fprintf(stderr, "[PlatoFS-Extract L%d] toks=%ld eval=%ld PPL=%.4f top1=%.4f time=%.2fs (%.2f tok/s)\n",
+            cfg->plato_fs_extract_layer, tot_toks, tot_eval, exp(g_nll),
+            (double)tot_hits / (double)tot_eval, tot_time, (double)tot_toks / tot_time);
+
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fh); fclose(fp);
+    return 0;
+}
+
+static int run_plato_fs_eval(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE) {
+        fprintf(stderr, "[PlatoFS] ERROR: requires qwen35moe\n");
+        return 2;
+    }
+    model_t *m = (model_t*)model;
+    uint32_t dim = m->embedding_length;
+    uint32_t vocab_size = m->vocab_size;
+
+    FILE *fs = fopen(cfg->plato_fs_eval_seqs, "r");
+    FILE *fv = fopen(cfg->plato_fs_eval_vecs, "rb");
+    FILE *fp = fopen(cfg->plato_fs_eval_ppl, "w");
+    if (!fs || !fv || !fp) {
+        fprintf(stderr, "[PlatoFS] ERROR: failed opening eval files\n");
+        if (fs) fclose(fs);
+        if (fv) fclose(fv);
+        if (fp) fclose(fp);
+        return 3;
+    }
+    fprintf(fp, "seq_id\tn_eval\tmean_nll\tppl\ttop1_acc\telapsed_s\n");
+
+    int ctx_len = cfg->max_context_len < 512 ? cfg->max_context_len : 512;
+    if (ctx_len < 128) ctx_len = 128;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fv); fclose(fp); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    char line[16384];
+    double tot_nll = 0.0, tot_time = 0.0;
+    long tot_eval = 0, tot_hits = 0, tot_toks = 0;
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int seq_id = (int)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks < 2 || n_toks > 512) return 2;
+        int32_t toks[512];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        engine_reset_context((engine_t*)eng);
+        double seq_nll = 0.0;
+        int seq_hits = 0;
+        double t0 = omp_get_wtime();
+
+        for (int pos = 0; pos < n_toks; ++pos) {
+            if (fread(vec, sizeof(float), dim, fv) != dim) {
+                fprintf(stderr, "[PlatoFS] ERROR: short read vecs\n");
+                return 3;
+            }
+            engine_plato_set_skip_inject(cfg->plato_fs_eval_layer, vec);
+            int want_logits = (pos + 1 < n_toks);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = engine_forward_token((engine_t*)eng, toks[pos], pos);
+            if (next < 0) return 3;
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) return 3;
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, toks[pos + 1], &h1, &h5, &lp, &t1);
+                seq_nll += -lp;
+                seq_hits += h1;
+            }
+        }
+        double dt = omp_get_wtime() - t0;
+        engine_plato_set_skip_inject(0, NULL);
+        int n_eval = n_toks - 1;
+        double mnll = seq_nll / (double)n_eval;
+        fprintf(fp, "%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\n",
+                seq_id, n_eval, mnll, exp(mnll), (double)seq_hits / (double)n_eval, dt);
+        tot_nll += seq_nll;
+        tot_hits += seq_hits;
+        tot_eval += n_eval;
+        tot_toks += n_toks;
+        tot_time += dt;
+    }
+    tuff_logit_capture_enable(0);
+    double g_nll = tot_nll / (double)tot_eval;
+    fprintf(stderr, "[PlatoFS-Eval startL=%d] toks=%ld eval=%ld PPL=%.4f top1=%.4f time=%.2fs (%.2f tok/s)\n",
+            cfg->plato_fs_eval_layer, tot_toks, tot_eval, exp(g_nll),
+            (double)tot_hits / (double)tot_eval, tot_time, (double)tot_toks / tot_time);
+
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fv); fclose(fp);
+    return 0;
+}
+
 static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     const char *prompt = cfg->prompt;
     const char *system_prompt = cfg->system_prompt;
@@ -1658,6 +2155,46 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     if (cfg->inspect_mode) {
         vtable->model_print_inspection(model);
         return 0;
+    }
+    if (cfg->plato_tok_in) {
+        tokenizer_t *ptok = tokenizer_init(vtable->model_get_gguf(model));
+        if (!ptok) { fprintf(stderr, "[Plato] ERROR: tokenizer_init failed\n"); return 3; }
+        FILE *fi = fopen(cfg->plato_tok_in, "r");
+        FILE *fo = fopen(cfg->plato_tok_out, "w");
+        if (!fi || !fo) {
+            fprintf(stderr, "[Plato] ERROR: failed to open tokenize I/O files\n");
+            if (fi) fclose(fi);
+            if (fo) fclose(fo);
+            tokenizer_free(ptok);
+            return 3;
+        }
+        char buf[4096];
+        int32_t tids[512];
+        while (fgets(buf, sizeof(buf), fi)) {
+            size_t len = strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+            int n = tokenizer_tokenize(ptok, buf, tids, 512);
+            for (int k = 0; k < n; ++k) {
+                fprintf(fo, "%s%d", k ? " " : "", tids[k]);
+            }
+            fprintf(fo, "\n");
+        }
+        fclose(fi);
+        fclose(fo);
+        tokenizer_free(ptok);
+        return 0;
+    }
+    if (cfg->plato_extract_jobs) {
+        return run_plato_extract(vtable, model, cfg);
+    }
+    if (cfg->plato_swap_spec) {
+        return run_plato_swap(vtable, model, cfg);
+    }
+    if (cfg->plato_fs_extract_seqs) {
+        return run_plato_fs_extract(vtable, model, cfg);
+    }
+    if (cfg->plato_fs_eval_seqs) {
+        return run_plato_fs_eval(vtable, model, cfg);
     }
     if (n_runs < 1 || n_warmup < 0 || n_predict < 1) return 2;   // job_prepare() rejects these already
 
@@ -2279,6 +2816,27 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
                     }
                 }
                 curr_token = out[n - 1];
+                pos += n;
+                n_generated += n;
+                continue;
+            }
+
+            if (spec_mtp_mode && !spec_measure_mode &&
+                (arch == TUFF_ARCH_QWEN4_MOE || arch == TUFF_ARCH_QWEN4EXP_MOE)) {
+                int32_t emitted[4];
+                int d_inc = 0, a_inc = 0;
+                int n = qwen4_engine_spec_step((qwen4_engine_t*)eng, curr_token, pos, emitted, &d_inc, &a_inc);
+                sstat.steps++;
+                sstat.drafted += d_inc;
+                sstat.accepted += a_inc;
+                sstat.tokens_emitted += n;
+                if (run == 0) {
+                    for (int k = 0; k < n - 1; ++k) {
+                        fputs(tokenizer_decode(tok, emitted[k]), stdout);
+                        fflush(stdout);
+                    }
+                }
+                curr_token = emitted[n - 1];
                 pos += n;
                 n_generated += n;
                 continue;

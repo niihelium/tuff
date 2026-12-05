@@ -70,6 +70,9 @@ set(SOURCES
     src/drafter.c
     src/sampler.c
     src/engine.c
+    src/qwen4_engine.c
+    src/qwen4_gpu.cu
+    src/qwen4_cpu_expert.c
     src/tuff_vtable.c
     src/lfm25_model.c
     src/lfm25_gpu.cu
@@ -118,6 +121,7 @@ target_compile_options(tuff PRIVATE
 set_source_files_properties(src/cpu_ops.c PROPERTIES COMPILE_OPTIONS "-O3")
 # The CPU expert kernels must reproduce the GPU's float operation sequence bit for bit: no compiler-made contractions.
 set_source_files_properties(src/lfm25_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
+set_source_files_properties(src/qwen4_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3")
 set_source_files_properties(src/inkling2_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 set_source_files_properties(src/tuff_moe_router.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 
@@ -147,6 +151,9 @@ add_executable(tuff-server
     src/tuff_prefill_gemm.cu
     src/tuff_prefill_moe.cu
     src/engine.c
+    src/qwen4_engine.c
+    src/qwen4_gpu.cu
+    src/qwen4_cpu_expert.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
     src/qwen35/q35_json.c

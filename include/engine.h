@@ -179,6 +179,12 @@ int engine_spec_step(engine_t *eng, int32_t token, int pos,
 void engine_reset_context(engine_t *eng);
 void engine_free(engine_t *eng);
 
+// Plato key capture & residual injection hooks (opt-in; zero overhead when inactive)
+void engine_plato_set_capture(int active, float *dst_all_layers);
+void engine_plato_set_inject(int layer_0idx, const float *src_vec);
+void engine_plato_set_single_capture(int layer_0idx, float *dst_vec);
+void engine_plato_set_skip_inject(int start_layer_0idx, const float *src_vec);
+
 // State checkpointing & Prefix Caching
 void engine_state_save_to(const engine_t *eng, int pos, const int32_t *tokens, engine_state_t *st);
 void engine_state_restore_from(engine_t *eng, const engine_state_t *st);

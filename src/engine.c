@@ -866,6 +866,36 @@ static void host_miss_sum(float *moe_buf, const float *down_arr, const int *miss
     }
 }
 
+// Plato key capture & residual injection hooks (opt-in; zero overhead when inactive)
+static int          g_plato_capture = 0;
+static float       *g_plato_capture_dst = NULL;
+static int          g_plato_inject_layer = -1;
+static const float *g_plato_inject_src = NULL;
+static int          g_plato_single_cap_layer = -1;
+static float       *g_plato_single_cap_dst = NULL;
+static int          g_plato_skip_start = 0;
+static const float *g_plato_skip_src = NULL;
+
+void engine_plato_set_capture(int active, float *dst_all_layers) {
+    g_plato_capture = active;
+    g_plato_capture_dst = dst_all_layers;
+}
+
+void engine_plato_set_inject(int layer_0idx, const float *src_vec) {
+    g_plato_inject_layer = layer_0idx;
+    g_plato_inject_src = src_vec;
+}
+
+void engine_plato_set_single_capture(int layer_0idx, float *dst_vec) {
+    g_plato_single_cap_layer = layer_0idx;
+    g_plato_single_cap_dst = dst_vec;
+}
+
+void engine_plato_set_skip_inject(int start_layer_0idx, const float *src_vec) {
+    g_plato_skip_start = start_layer_0idx;
+    g_plato_skip_src = src_vec;
+}
+
 int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
     engine_settle(eng);
     model_t *m = eng->model;
@@ -884,7 +914,7 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
     // committed by the trunk; it is the last element the next draft matches against.
     if (eng->hist_tokens) engine_hist_append(eng, token_id);
 
-    g_dump_active = (pos == 0);
+    g_dump_active = (pos == 0) && !g_plato_capture && (g_plato_single_cap_layer < 0) && (g_plato_skip_start <= 0);
 
     if (pos < 0 || pos >= eng->max_seq_len) {
         fprintf(stderr, "[FATAL ERROR] Position %d out of range (max_seq_len=%d)!\n", pos, eng->max_seq_len);
@@ -943,7 +973,11 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
     // Runs when neither reference mode nor debug tensor dump is requested.
     // -----------------------------------------------------------------------
     if (!exact && !cpu_delta_flag() && !cpu_attn_flag() && !g_dump_active) {
-        gpu_residual_reset(x, (int)dim);
+        if (g_plato_skip_start > 0 && g_plato_skip_src != NULL) {
+            gpu_residual_reset(g_plato_skip_src, (int)dim);
+        } else {
+            gpu_residual_reset(x, (int)dim);
+        }
 
         float *d_res_x = gpu_get_d_res_x();
         const float *d_norm_x = gpu_get_d_norm_x();
@@ -951,12 +985,17 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
 
         uint32_t attn_layer_idx = 0;
         uint32_t delta_layer_idx = 0;
+        uint32_t l_start = (g_plato_skip_start > 0 && g_plato_skip_src != NULL) ? (uint32_t)g_plato_skip_start : 0;
+        for (uint32_t k = 0; k < l_start && k < m->block_count - m->nextn_predict_layers; ++k) {
+            if (m->layers[k].type == LAYER_TYPE_ATTENTION) attn_layer_idx++;
+            else delta_layer_idx++;
+        }
         int cache_on = gpu_expert_cache_active();
 
         gpu_set_device_pos(pos);
 
         const int df_on = dflash_active();
-        for (uint32_t l = 0; l < m->block_count - m->nextn_predict_layers; ++l) {
+        for (uint32_t l = l_start; l < m->block_count - m->nextn_predict_layers; ++l) {
             model_layer_t *layer = &m->layers[l];
 
             if (df_on) {   // DFlash2 taps: the residual entering this layer
@@ -969,7 +1008,7 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
                 if (!tuff_exact() && mmvq_dual_enabled()) {
                     gpu_set_norm_q8_valid(1);
                 }
-                if (l == 0 && tuff_bgfill_overlap()) {
+                if (l == l_start && tuff_bgfill_overlap()) {
                     gpu_expert_cache_bgfill_poll();
                 }
                 if (tuff_gpu_router()) {
@@ -1011,7 +1050,7 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
                 } else {
                     gpu_rms_norm_dev((float*)d_norm_x, d_res_x, (const float*)layer->post_attention_norm.dev, (int)dim, eps);
                 }
-                if (l == 0 && tuff_bgfill_overlap()) {
+                if (l == l_start && tuff_bgfill_overlap()) {
                     eng->t_attn += omp_get_wtime() - ta0;
                     gpu_expert_cache_bgfill_poll();
                     ta0 = omp_get_wtime();
@@ -1213,6 +1252,16 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
                         (int)n_expert_used, (int)dim, 0);
             eng->t_resid += omp_get_wtime() - tres0;
 
+            if (g_plato_capture && g_plato_capture_dst) {
+                gpu_memcpy_d2h(g_plato_capture_dst + (size_t)l * dim, d_res_x, (size_t)dim * sizeof(float));
+            }
+            if (g_plato_single_cap_layer == (int)l && g_plato_single_cap_dst) {
+                gpu_memcpy_d2h(g_plato_single_cap_dst, d_res_x, (size_t)dim * sizeof(float));
+            }
+            if (g_plato_inject_layer == (int)l && g_plato_inject_src) {
+                gpu_memcpy_h2d(d_res_x, g_plato_inject_src, (size_t)dim * sizeof(float));
+            }
+
             // 11. Queue background fills
             double tf0 = omp_get_wtime();
             if (cache_on && g_fill_budget > 0 && (l % (uint32_t)g_fill_stride) == 0) {
@@ -1221,6 +1270,10 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
             }
             eng->t_fill += omp_get_wtime() - tf0;
             eng->t_expert += omp_get_wtime() - te0;
+        }
+
+        if ((g_plato_capture && g_plato_capture_dst) || (g_plato_single_cap_layer >= 0 && g_plato_single_cap_dst)) {
+            gpu_stream_sync();
         }
 
         // 12. Commit background fills at token boundary

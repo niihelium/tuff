@@ -14,8 +14,29 @@ static bool bind_tensor(const gguf_context_t *gguf, tensor_t *t, const char *nam
         return false;
     }
     t->info = *info;
-    t->data = gguf->tensor_data_blob + info->offset;
+    t->data = tuff_gguf_tensor_data(gguf, info);
     return true;
+}
+
+// Resolve the metadata KV namespace for this file. Qwen4-Exp / Qwen4 MoE exports use their
+// own general.architecture strings but reuse the qwen35moe-family hparam schema, so probe
+// general.architecture first and fall back to a direct scan for known prefixes.
+static const char* resolve_arch_prefix(const gguf_context_t *gguf) {
+    static const char *const candidates[] = { "qwen35moe", "qwen4_moe", "qwen4exp" };
+    const gguf_kv_t *arch_kv = tuff_gguf_get_kv(gguf, "general.architecture");
+    if (arch_kv && arch_kv->type == GGUF_TYPE_STRING) {
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+            if (strcmp(arch_kv->val.str, candidates[i]) == 0) return candidates[i];
+        }
+    }
+    for (size_t i = 0; i < gguf->n_kv; ++i) {
+        size_t plen = strlen(candidates[i]);
+        if (strncmp(gguf->kv_pairs[i].key, candidates[i], plen) == 0 &&
+            gguf->kv_pairs[i].key[plen] == '.') {
+            return candidates[i];
+        }
+    }
+    return "qwen35moe"; // default: legacy unnamespaced / untagged files
 }
 
 model_t* model_load(const char *gguf_filepath) {
@@ -25,28 +46,44 @@ model_t* model_load(const char *gguf_filepath) {
     model_t *m = (model_t*)calloc(1, sizeof(model_t));
     m->gguf = gguf;
 
-    // Load Hyperparameters from Metadata KV
-    m->block_count              = tuff_gguf_get_kv_u32(gguf, "qwen35moe.block_count", 41);
-    m->embedding_length         = tuff_gguf_get_kv_u32(gguf, "qwen35moe.embedding_length", 2048);
-    m->context_length           = tuff_gguf_get_kv_u32(gguf, "qwen35moe.context_length", 262144);
-    m->head_count               = tuff_gguf_get_kv_u32(gguf, "qwen35moe.attention.head_count", 16);
-    m->head_count_kv            = tuff_gguf_get_kv_u32(gguf, "qwen35moe.attention.head_count_kv", 2);
-    m->key_length               = tuff_gguf_get_kv_u32(gguf, "qwen35moe.attention.key_length", 256);
-    m->value_length             = tuff_gguf_get_kv_u32(gguf, "qwen35moe.attention.value_length", 256);
-    m->rope_freq_base           = tuff_gguf_get_kv_f32(gguf, "qwen35moe.rope.freq_base", 1e7f);
-    m->rope_dim_count           = tuff_gguf_get_kv_u32(gguf, "qwen35moe.rope.dimension_count", 64);
-    m->full_attention_interval  = tuff_gguf_get_kv_u32(gguf, "qwen35moe.full_attention_interval", 4);
-    m->expert_count             = tuff_gguf_get_kv_u32(gguf, "qwen35moe.expert_count", 256);
-    m->expert_used_count        = tuff_gguf_get_kv_u32(gguf, "qwen35moe.expert_used_count", 8);
-    m->expert_ffn_length        = tuff_gguf_get_kv_u32(gguf, "qwen35moe.expert_feed_forward_length", 512);
-    m->expert_shared_ffn_len    = tuff_gguf_get_kv_u32(gguf, "qwen35moe.expert_shared_feed_forward_length", 512);
-    m->ssm_conv_kernel          = tuff_gguf_get_kv_u32(gguf, "qwen35moe.ssm.conv_kernel", 4);
-    m->ssm_state_size           = tuff_gguf_get_kv_u32(gguf, "qwen35moe.ssm.state_size", 128);
-    m->ssm_group_count          = tuff_gguf_get_kv_u32(gguf, "qwen35moe.ssm.group_count", 16);
-    m->ssm_time_step_rank       = tuff_gguf_get_kv_u32(gguf, "qwen35moe.ssm.time_step_rank", 32);
-    m->ssm_inner_size           = tuff_gguf_get_kv_u32(gguf, "qwen35moe.ssm.inner_size", 4096);
-    m->general_alignment        = gguf->alignment;
-    m->rms_norm_eps             = tuff_gguf_get_kv_f32(gguf, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    // Load Hyperparameters from Metadata KV. The KV namespace differs across the
+    // qwen35moe family (qwen35moe / qwen4_moe / qwen4exp); resolve it once and prefix
+    // every lookup with it.
+    const char *ns = resolve_arch_prefix(gguf);
+    snprintf(m->arch_prefix, sizeof(m->arch_prefix), "%s", ns);
+
+    char kv_name[160];
+    #define KV_U32(field, suffix, dflt) do { \
+        snprintf(kv_name, sizeof(kv_name), "%s." suffix, m->arch_prefix); \
+        m->field = tuff_gguf_get_kv_u32(gguf, kv_name, dflt); } while (0)
+    #define KV_F32(field, suffix, dflt) do { \
+        snprintf(kv_name, sizeof(kv_name), "%s." suffix, m->arch_prefix); \
+        m->field = tuff_gguf_get_kv_f32(gguf, kv_name, dflt); } while (0)
+
+    KV_U32(block_count,             "block_count", 41);
+    KV_U32(embedding_length,        "embedding_length", 2048);
+    KV_U32(context_length,          "context_length", 262144);
+    KV_U32(head_count,              "attention.head_count", 16);
+    KV_U32(head_count_kv,           "attention.head_count_kv", 2);
+    KV_U32(key_length,              "attention.key_length", 256);
+    KV_U32(value_length,            "attention.value_length", 256);
+    KV_F32(rope_freq_base,          "rope.freq_base", 1e7f);
+    KV_U32(rope_dim_count,          "rope.dimension_count", 64);
+    KV_U32(full_attention_interval, "full_attention_interval", 4);
+    KV_U32(expert_count,            "expert_count", 256);
+    KV_U32(expert_used_count,       "expert_used_count", 8);
+    KV_U32(expert_ffn_length,       "expert_feed_forward_length", 512);
+    KV_U32(expert_shared_ffn_len,   "expert_shared_feed_forward_length", 512);
+    KV_U32(ssm_conv_kernel,         "ssm.conv_kernel", 4);
+    KV_U32(ssm_state_size,          "ssm.state_size", 128);
+    KV_U32(ssm_group_count,         "ssm.group_count", 16);
+    KV_U32(ssm_time_step_rank,      "ssm.time_step_rank", 32);
+    KV_U32(ssm_inner_size,          "ssm.inner_size", 4096);
+    m->general_alignment            = gguf->alignment;
+    KV_F32(rms_norm_eps,            "attention.layer_norm_rms_epsilon", 1e-6f);
+    KV_U32(nextn_predict_layers,    "nextn_predict_layers", 0);
+    #undef KV_U32
+    #undef KV_F32
 
     // Derived gated delta-net dims (see llama.cpp src/models/qwen35moe.cpp load_block_trunk):
     //   head_k_dim = head_v_dim = ssm.state_size
@@ -62,10 +99,9 @@ model_t* model_load(const char *gguf_filepath) {
     m->ssm_value_dim  = m->ssm_head_v_dim * m->ssm_n_v_heads;
     m->ssm_qkv_dim    = 2 * m->ssm_key_dim + m->ssm_value_dim;
     m->ssm_conv_dim   = m->ssm_qkv_dim;
-    m->nextn_predict_layers = tuff_gguf_get_kv_u32(gguf, "qwen35moe.nextn_predict_layers", 0);
-
     // Load rope.dimension_sections if present
-    const gguf_kv_t *rope_sec = tuff_gguf_get_kv(gguf, "qwen35moe.rope.dimension_sections");
+    snprintf(kv_name, sizeof(kv_name), "%s.rope.dimension_sections", m->arch_prefix);
+    const gguf_kv_t *rope_sec = tuff_gguf_get_kv(gguf, kv_name);
     if (rope_sec && rope_sec->type == GGUF_TYPE_ARRAY && rope_sec->val.arr.len >= 4 && rope_sec->val.arr.data) {
         const uint32_t *arr = (const uint32_t*)rope_sec->val.arr.data;
         m->rope_dim_sections[0] = arr[0];
@@ -79,9 +115,13 @@ model_t* model_load(const char *gguf_filepath) {
         m->rope_dim_sections[3] = 0;
     }
 
+    bool is_qwen4 = (strcmp(m->arch_prefix, "qwen4exp") == 0 || strcmp(m->arch_prefix, "qwen4_moe") == 0);
+
     // Bind Global Tensors
     bind_tensor(gguf, &m->token_embd, "token_embd.weight", true);
-    bind_tensor(gguf, &m->output_norm, "output_norm.weight", true);
+    if (!bind_tensor(gguf, &m->output_norm, "output_norm.weight", !is_qwen4)) {
+        bind_tensor(gguf, &m->output_norm, "output_hc_norm.weight", true);
+    }
     bind_tensor(gguf, &m->output_weight, "output.weight", true);
 
     m->vocab_size = (uint32_t)m->token_embd.info.dims[1];
@@ -95,10 +135,16 @@ model_t* model_load(const char *gguf_filepath) {
         char name[128];
         // Norms
         snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", i);
-        bind_tensor(gguf, &l->attn_norm, name, true);
+        if (!bind_tensor(gguf, &l->attn_norm, name, !is_qwen4)) {
+            snprintf(name, sizeof(name), "blk.%u.hc_attn_norm.weight", i);
+            bind_tensor(gguf, &l->attn_norm, name, true);
+        }
 
         snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", i);
-        bind_tensor(gguf, &l->post_attention_norm, name, true);
+        if (!bind_tensor(gguf, &l->post_attention_norm, name, !is_qwen4)) {
+            snprintf(name, sizeof(name), "blk.%u.hc_ffn_norm.weight", i);
+            bind_tensor(gguf, &l->post_attention_norm, name, true);
+        }
 
         // MoE Tensors
         snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", i);
@@ -149,10 +195,13 @@ model_t* model_load(const char *gguf_filepath) {
         } else {
             l->type = LAYER_TYPE_DELTA_NET;
             snprintf(name, sizeof(name), "blk.%u.attn_qkv.weight", i);
-            bind_tensor(gguf, &l->attn_qkv, name, true);
+            if (!bind_tensor(gguf, &l->attn_qkv, name, !is_qwen4)) {
+                snprintf(name, sizeof(name), "blk.%u.attn_qkv_gate.weight", i);
+                bind_tensor(gguf, &l->attn_qkv, name, true);
+            }
 
             snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", i);
-            bind_tensor(gguf, &l->attn_gate, name, true);
+            bind_tensor(gguf, &l->attn_gate, name, !is_qwen4);
 
             snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", i);
             bind_tensor(gguf, &l->ssm_out, name, true);
@@ -161,10 +210,13 @@ model_t* model_load(const char *gguf_filepath) {
             bind_tensor(gguf, &l->ssm_conv1d, name, true);
 
             snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", i);
-            bind_tensor(gguf, &l->ssm_alpha, name, true);
+            if (!bind_tensor(gguf, &l->ssm_alpha, name, !is_qwen4)) {
+                snprintf(name, sizeof(name), "blk.%u.ssm_beta_alpha.weight", i);
+                bind_tensor(gguf, &l->ssm_alpha, name, true);
+            }
 
             snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", i);
-            bind_tensor(gguf, &l->ssm_beta, name, true);
+            bind_tensor(gguf, &l->ssm_beta, name, !is_qwen4);
 
             snprintf(name, sizeof(name), "blk.%u.ssm_a", i);
             bind_tensor(gguf, &l->ssm_a, name, true);
@@ -239,7 +291,7 @@ void model_print_inspection(const model_t *m) {
     printf("\n========================================================================\n");
     printf("                  TUFF MODEL INSPECTION REPORT                    \n");
     printf("========================================================================\n");
-    printf(" Architecture: qwen35moe\n");
+    printf(" Architecture: %s\n", m->arch_prefix[0] ? m->arch_prefix : "qwen35moe");
     printf(" Total Layers (block_count): %u  [Attention: %u | Delta-Net: %u]\n",
            m->block_count, n_attn, n_delta);
     printf(" Embedding Length:           %u\n", m->embedding_length);

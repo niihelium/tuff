@@ -1282,6 +1282,30 @@ static inline int dspark_tap_for_visit(int visit) {
     return -1;
 }
 
+static int          g_inkling2_plato_capture = 0;
+static float       *g_inkling2_plato_capture_dst = NULL;
+static int          g_inkling2_plato_inject_slot = -1;
+static const float *g_inkling2_plato_inject_src = NULL;
+
+void inkling2_plato_set_capture(int active, float *dst_all_slots) {
+    g_inkling2_plato_capture = active;
+    g_inkling2_plato_capture_dst = dst_all_slots;
+}
+
+void inkling2_plato_set_inject(int slot_0idx, const float *src_vec) {
+    g_inkling2_plato_inject_slot = slot_0idx;
+    g_inkling2_plato_inject_src = src_vec;
+}
+
+void inkling2_engine_reset_context(inkling2_engine_t *eng) {
+    if (!eng || !eng->model) return;
+    if (eng->d_conv_state) {
+        size_t conv_bytes = (size_t)eng->model->n_slots * eng->model->sconv_channels * (eng->model->shortconv_l_cache - 1) * sizeof(float);
+        CUDA_CHECK(cudaMemset(eng->d_conv_state, 0, conv_bytes));
+    }
+    eng->last_batch_n = 0;
+}
+
 static void run_layer(
         inkling2_engine_t           *eng,
         int                          visit,
@@ -1348,6 +1372,15 @@ static void run_layer(
         CUDA_CHECK(cudaGraphLaunch(eng->post_moe_graphs[visit], stream));
     } else {
         run_layer_post_moe(eng, il);
+    }
+
+    if (g_inkling2_plato_capture && g_inkling2_plato_capture_dst) {
+        const size_t n_embd = (size_t)m->embedding_length;
+        CUDA_CHECK(cudaMemcpyAsync(g_inkling2_plato_capture_dst + (size_t)visit * n_embd, eng->d_cur, n_embd * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    if (g_inkling2_plato_inject_slot == visit && g_inkling2_plato_inject_src) {
+        const size_t n_embd = (size_t)m->embedding_length;
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_cur, g_inkling2_plato_inject_src, n_embd * sizeof(float), cudaMemcpyHostToDevice, stream));
     }
 }
 
@@ -1874,7 +1907,8 @@ static int32_t forward_token_internal(
         }
     }
 
-    if (eng->use_doorbell) {
+    const int plato_active = (g_inkling2_plato_capture || g_inkling2_plato_inject_slot >= 0);
+    if (eng->use_doorbell && !plato_active) {
         if (!stream_synced) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
@@ -2828,7 +2862,8 @@ static int run_batch_chunk(
         }
     }
 
-    if (eng->use_doorbell) {
+    const int plato_active = (g_inkling2_plato_capture || g_inkling2_plato_inject_slot >= 0);
+    if (eng->use_doorbell && !plato_active) {
         if (!stream_synced) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
