@@ -167,7 +167,7 @@ static inline int q4_cpu_1bar(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("TUFF_QWEN4_CPU_1BAR");
-        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return on;
 }
