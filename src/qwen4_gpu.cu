@@ -833,6 +833,41 @@ __global__ void k_hc_combine(float * __restrict__ res_hc, const float * __restri
     res_hc[idx] += block_out[j] * w;
 }
 
+// Fused k_hc_combine + k_hc_norm: 4 blocks (1 per stream s=0..3), 256 threads/block
+__global__ void k_hc_combine_norm(
+    float * __restrict__ res_hc,
+    const float * __restrict__ block_out,
+    const float * __restrict__ inject,
+    const float * __restrict__ wn,
+    float * __restrict__ xn,
+    int n_embd,
+    float eps
+) {
+    int s = blockIdx.x;
+    float *x = res_hc + s * n_embd;
+    const float *w = wn + s * n_embd;
+    float *y = xn + s * n_embd;
+    float scale = 2.0f * d_sigmoid(inject[s]);
+
+    __shared__ float s_sum[256];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        float v = x[i] + block_out[i] * scale;
+        x[i] = v;
+        ss += v * v;
+    }
+    s_sum[threadIdx.x] = ss;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(s_sum[0] / (float)n_embd + eps);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        y[i] = x[i] * inv * w[i];
+    }
+}
+
 // PLE stage 1: key/query RMSNorm + dot + gate * val + norm_conv (4 blocks, 256 threads)
 __global__ void k_ple_norm_gate(
     const float * __restrict__ key,
@@ -1034,7 +1069,7 @@ __global__ void k_gdn_state_update(
 
 // Full GQA Attention: split qfull -> q + gate, RMSNorm Q/K, NeoX RoPE, write F16 KV cache
 // Launch (nh + nkv) blocks x 256 threads
-__global__ void k_attn_prep_rope_kv(
+__device__ __forceinline__ void d_attn_prep_rope_kv(
     const float * __restrict__ qfull,
     const float * __restrict__ kcur,
     const float * __restrict__ vcur,
@@ -1106,8 +1141,54 @@ __global__ void k_attn_prep_rope_kv(
     }
 }
 
+__global__ void k_attn_prep_rope_kv(
+    const float * __restrict__ qfull,
+    const float * __restrict__ kcur,
+    const float * __restrict__ vcur,
+    const float * __restrict__ qn_w,
+    const float * __restrict__ kn_w,
+    float * __restrict__ q_out,
+    float * __restrict__ gate_out,
+    __half * __restrict__ k_cache_pos,
+    __half * __restrict__ v_cache_pos,
+    int nh,
+    int nkv,
+    int hd,
+    int half_rot,
+    int pos,
+    float rope_base,
+    float eps
+) {
+    d_attn_prep_rope_kv(qfull, kcur, vcur, qn_w, kn_w, q_out, gate_out,
+                        k_cache_pos, v_cache_pos, nh, nkv, hd, half_rot, pos, rope_base, eps);
+}
+
+__global__ void k_attn_prep_rope_kv_dpos(
+    const float * __restrict__ qfull,
+    const float * __restrict__ kcur,
+    const float * __restrict__ vcur,
+    const float * __restrict__ qn_w,
+    const float * __restrict__ kn_w,
+    float * __restrict__ q_out,
+    float * __restrict__ gate_out,
+    __half * __restrict__ k_cache,
+    __half * __restrict__ v_cache,
+    int nh,
+    int nkv,
+    int hd,
+    int half_rot,
+    const int * __restrict__ d_pos,
+    float rope_base,
+    float eps
+) {
+    const int pos = *d_pos;
+    const size_t off = (size_t)pos * (size_t)(nkv * hd);
+    d_attn_prep_rope_kv(qfull, kcur, vcur, qn_w, kn_w, q_out, gate_out,
+                        k_cache + off, v_cache + off, nh, nkv, hd, half_rot, pos, rope_base, eps);
+}
+
 // Full GQA SDPA + sigmoid gate: nh blocks (16), 256 threads/block (d = 0..255)
-__global__ void k_attn_sdpa_gate(
+__device__ __forceinline__ void d_attn_sdpa_gate(
     const float * __restrict__ q,
     const float * __restrict__ gate,
     const __half * __restrict__ k_cache,
@@ -1149,6 +1230,34 @@ __global__ void k_attn_sdpa_gate(
     }
     float val = out_acc / sum_e;
     attn_pre[h * hd + d] = val * d_sigmoid(gate[h * hd + d]);
+}
+
+__global__ void k_attn_sdpa_gate(
+    const float * __restrict__ q,
+    const float * __restrict__ gate,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ attn_pre,
+    int nh,
+    int nkv,
+    int hd,
+    int seq_len
+) {
+    d_attn_sdpa_gate(q, gate, k_cache, v_cache, attn_pre, nh, nkv, hd, seq_len);
+}
+
+__global__ void k_attn_sdpa_gate_dpos(
+    const float * __restrict__ q,
+    const float * __restrict__ gate,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ attn_pre,
+    int nh,
+    int nkv,
+    int hd,
+    const int * __restrict__ d_pos
+) {
+    d_attn_sdpa_gate(q, gate, k_cache, v_cache, attn_pre, nh, nkv, hd, (*d_pos) + 1);
 }
 
 // Router softmax + top-k on device (1 block, 256 threads)
@@ -1211,6 +1320,13 @@ __global__ void k_shexp_accum(const float * __restrict__ sd, const float * __res
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         block_out[i] += d_sigmoid(sdot[0]) * sd[i];
+    }
+}
+
+__global__ void k_shexp_set(const float * __restrict__ sd, const float * __restrict__ sdot, float * __restrict__ block_out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        block_out[i] = d_sigmoid(sdot[0]) * sd[i];
     }
 }
 
@@ -1694,6 +1810,12 @@ struct qwen4_gpu_ctx {
     int         *d_pcie_slots, *d_pcie_tok;
     size_t       pcie_g_slot, pcie_u_slot, pcie_d_slot;
     int          pcie_ping, pcie_enabled;
+
+    // CUDA Graphs + device position scalar (TUFF_QWEN4_GRAPH, default 1)
+    int             *d_pos;
+    int              use_graph;
+    cudaGraphExec_t  graph_trunk[64];
+    cudaGraphExec_t  graph_shexp[64];
 };
 
 static int upload_tensor(const q4_tensor_t *src, q4_dev_t *dst) {
@@ -1886,6 +2008,11 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_top_idx, Q4_MAX_BATCH * 16 * sizeof(int)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_top_w, Q4_MAX_BATCH * 16 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_xq8, 512 * sizeof(q4_blk_q8_1)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_pos, sizeof(int)));
+    {
+        const char *gr_env = getenv("TUFF_QWEN4_GRAPH");
+        c->use_graph = (gr_env && strcmp(gr_env, "0") == 0) ? 0 : 1;
+    }
 
     c->d_conv_states = (float **)calloc(m->block_count, sizeof(float *));
     c->d_ssm_states  = (float **)calloc(m->block_count, sizeof(float *));
@@ -2064,6 +2191,11 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     cudaFree(c->d_logits); cudaFree(c->d_blk_val); cudaFree(c->d_blk_idx); cudaFree(c->d_best_tok);
     cudaFree(c->d_hit_slots); cudaFree(c->d_hit_tok); cudaFree(c->d_hit_w); cudaFree(c->d_top_idx); cudaFree(c->d_top_w);
     cudaFree(c->d_xq8);
+    if (c->d_pos) cudaFree(c->d_pos);
+    for (int i = 0; i < 64; ++i) {
+        if (c->graph_trunk[i]) cudaGraphExecDestroy(c->graph_trunk[i]);
+        if (c->graph_shexp[i]) cudaGraphExecDestroy(c->graph_shexp[i]);
+    }
 
     cudaFreeHost(c->h_inpL); cudaFreeHost(c->h_ple_emb); cudaFreeHost(c->h_cur);
     cudaFreeHost(c->h_miss_accum); cudaFreeHost(c->h_top_idx); cudaFreeHost(c->h_top_w);
@@ -2140,19 +2272,118 @@ static void launch_hc_mix(
     const q4_dev_t *w_norm,
     const q4_dev_t *w_down_inject,
     const q4_dev_t *w_up,
-    int has_inject
+    int has_inject,
+    int combine_first = 0
 ) {
     const qwen4_model_t *m = c->m;
     int hc = (int)m->hc_count;
     int n_embd = (int)m->n_embd;
     float inv_hc = 1.0f / (float)hc;
 
-    k_hc_norm<<<hc, 256, 0, c->stream>>>(c->d_res_hc, (const float *)w_norm->dev, c->d_xn, n_embd, m->rms_norm_eps);
+    if (combine_first) {
+        k_hc_combine_norm<<<hc, 256, 0, c->stream>>>(c->d_res_hc, c->d_block_out, c->d_inject, (const float *)w_norm->dev, c->d_xn, n_embd, m->rms_norm_eps);
+    } else {
+        k_hc_norm<<<hc, 256, 0, c->stream>>>(c->d_res_hc, (const float *)w_norm->dev, c->d_xn, n_embd, m->rms_norm_eps);
+    }
     launch_gemv(w_down_inject, c->d_xn, c->d_xq8, c->d_lo_inj, c->stream);
     int n_lo = w_down_inject->out_dim - (has_inject ? hc : 0);
     k_hc_lo_inject<<<(w_down_inject->out_dim + 255) / 256, 256, 0, c->stream>>>(c->d_lo_inj, c->d_inject, n_lo, hc, inv_hc, has_inject);
     launch_gemv(w_up, c->d_lo_inj, c->d_xq8, c->d_hc_gate, c->stream);
     k_hc_gate_reduce<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_xn, c->d_hc_gate, c->d_cur, n_embd, hc, inv_hc);
+}
+
+static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use_dpos) {
+    const qwen4_model_t *m = c->m;
+    const q4_layer_t *hl = &m->layers[il];
+    const q4_dev_layer_t *dl = &c->layers[il];
+
+    launch_hc_mix(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1);
+
+    if (hl->is_attn) {
+        launch_gemv(&dl->attn_q, c->d_cur, c->d_xq8, c->d_qfull, c->stream);
+        launch_gemv(&dl->attn_k, c->d_cur, c->d_xq8, c->d_kcur,  c->stream);
+        launch_gemv(&dl->attn_v, c->d_cur, c->d_xq8, c->d_vcur,  c->stream);
+
+        int hd = (int)m->key_length;
+        int nh = (int)m->head_count;
+        int nkv = (int)m->head_count_kv;
+        int half_rot = (int)m->rope_dim_count / 2;
+        if (use_dpos) {
+            k_attn_prep_rope_kv_dpos<<<nh + nkv, hd, 0, c->stream>>>(
+                c->d_qfull, c->d_kcur, c->d_vcur,
+                (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
+                c->d_q, c->d_gate,
+                c->d_k_caches[il], c->d_v_caches[il],
+                nh, nkv, hd, half_rot, c->d_pos, m->rope_freq_base, m->rms_norm_eps
+            );
+            k_attn_sdpa_gate_dpos<<<nh, hd, 0, c->stream>>>(
+                c->d_q, c->d_gate, c->d_k_caches[il], c->d_v_caches[il], c->d_attn_pre,
+                nh, nkv, hd, c->d_pos
+            );
+        } else {
+            int kv_dim = nkv * hd;
+            k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
+                c->d_qfull, c->d_kcur, c->d_vcur,
+                (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
+                c->d_q, c->d_gate,
+                c->d_k_caches[il] + (size_t)pos * kv_dim,
+                c->d_v_caches[il] + (size_t)pos * kv_dim,
+                nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
+            );
+            k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
+                c->d_q, c->d_gate, c->d_k_caches[il], c->d_v_caches[il], c->d_attn_pre,
+                nh, nkv, hd, pos + 1
+            );
+        }
+        launch_gemv(&dl->attn_output, c->d_attn_pre, c->d_xq8, c->d_block_out, c->stream);
+    } else {
+        launch_gemv(&dl->attn_qkv_gate,  c->d_cur, c->d_xq8, c->d_qkvz, c->stream);
+        launch_gemv(&dl->ssm_beta_alpha, c->d_cur, c->d_xq8, c->d_ba,   c->stream);
+
+        int hd = (int)m->ssm_state_size;
+        int nk = (int)m->ssm_group_count;
+        int nv = (int)m->ssm_time_step_rank;
+        int key_dim = nk * hd;
+        int val_dim = nv * hd;
+        int conv_ch = 2 * key_dim + val_dim;
+        int kern = (int)m->ssm_conv_kernel;
+        int hist = kern - 1;
+
+        k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
+            c->d_qkvz, (const float *)dl->ssm_conv1d.dev, c->d_conv_states[il], c->d_qkv_conv,
+            conv_ch, kern, hist
+        );
+        k_gdn_l2_norm<<<2 * nk, hd, 0, c->stream>>>(c->d_qkv_conv, hd, m->rms_norm_eps);
+        k_gdn_state_update<<<nv, hd, 0, c->stream>>>(
+            c->d_qkv_conv, c->d_qkv_conv + key_dim, c->d_qkv_conv + 2 * key_dim,
+            c->d_qkvz + conv_ch, c->d_ba,
+            (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
+            c->d_ssm_states[il], c->d_out_v,
+            nk, nv, hd, m->rms_norm_eps
+        );
+        launch_gemv(&dl->ssm_out, c->d_out_v, c->d_xq8, c->d_block_out, c->stream);
+    }
+
+    // Fused k_hc_combine + k_hc_norm followed by MoE FFN hc_mix and router
+    launch_hc_mix(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1, 1);
+
+    launch_gemv(&dl->ffn_gate_inp, c->d_cur, c->d_xq8, c->d_r_logits, c->stream);
+    int k_used = (int)m->expert_used_count;
+    k_moe_router_topk<<<1, 256, 0, c->stream>>>(c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used);
+}
+
+static void launch_layer_shexp(qwen4_gpu_ctx_t *c, uint32_t il) {
+    const qwen4_model_t *m = c->m;
+    const q4_dev_layer_t *dl = &c->layers[il];
+    int n_embd = (int)m->n_embd;
+    int inter = (int)m->expert_ffn_len;
+
+    launch_gemv(&dl->ffn_gate_shexp, c->d_cur, c->d_xq8, c->d_sg, c->stream);
+    launch_gemv(&dl->ffn_up_shexp,   c->d_cur, c->d_xq8, c->d_su, c->stream);
+    k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
+    launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
+    launch_gemv(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
+    k_shexp_set<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_sd, c->d_sdot, c->d_block_out, n_embd);
 }
 
 int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, float *logits_out) {
@@ -2170,6 +2401,9 @@ int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, floa
 
     host_dequant_row(&m->token_embd, token, c->h_inpL);
     cudaMemcpyAsync(c->d_cur, c->h_inpL, (size_t)n_embd * sizeof(float), cudaMemcpyHostToDevice, c->stream);
+    if (c->use_graph) {
+        cudaMemcpyAsync(c->d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, c->stream);
+    }
     k_hc_init<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(c->d_cur, c->d_res_hc, n_embd, hc);
     if (prof_on) { cudaStreamSynchronize(c->stream); t_emb += q4_now_ms() - tp0; }
 
@@ -2216,69 +2450,29 @@ int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, floa
             );
         }
 
-        // Attention / GDN block
+        // Attention / GDN block + FFN hc_mix + router
         double tp_tr = prof_on ? q4_now_ms() : 0.0;
-        launch_hc_mix(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1);
-
-        if (hl->is_attn) {
-            launch_gemv(&dl->attn_q, c->d_cur, c->d_xq8, c->d_qfull, c->stream);
-            launch_gemv(&dl->attn_k, c->d_cur, c->d_xq8, c->d_kcur,  c->stream);
-            launch_gemv(&dl->attn_v, c->d_cur, c->d_xq8, c->d_vcur,  c->stream);
-
-            int hd = (int)m->key_length;
-            int nh = (int)m->head_count;
-            int nkv = (int)m->head_count_kv;
-            int half_rot = (int)m->rope_dim_count / 2;
-            int kv_dim = nkv * hd;
-            k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
-                c->d_qfull, c->d_kcur, c->d_vcur,
-                (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
-                c->d_q, c->d_gate,
-                c->d_k_caches[il] + (size_t)pos * kv_dim,
-                c->d_v_caches[il] + (size_t)pos * kv_dim,
-                nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
-            );
-            k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
-                c->d_q, c->d_gate, c->d_k_caches[il], c->d_v_caches[il], c->d_attn_pre,
-                nh, nkv, hd, pos + 1
-            );
-            launch_gemv(&dl->attn_output, c->d_attn_pre, c->d_xq8, c->d_block_out, c->stream);
-        } else {
-            launch_gemv(&dl->attn_qkv_gate,  c->d_cur, c->d_xq8, c->d_qkvz, c->stream);
-            launch_gemv(&dl->ssm_beta_alpha, c->d_cur, c->d_xq8, c->d_ba,   c->stream);
-
-            int hd = (int)m->ssm_state_size;
-            int nk = (int)m->ssm_group_count;
-            int nv = (int)m->ssm_time_step_rank;
-            int key_dim = nk * hd;
-            int val_dim = nv * hd;
-            int conv_ch = 2 * key_dim + val_dim;
-            int kern = (int)m->ssm_conv_kernel;
-            int hist = kern - 1;
-
-            k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
-                c->d_qkvz, (const float *)dl->ssm_conv1d.dev, c->d_conv_states[il], c->d_qkv_conv,
-                conv_ch, kern, hist
-            );
-            k_gdn_l2_norm<<<2 * nk, hd, 0, c->stream>>>(c->d_qkv_conv, hd, m->rms_norm_eps);
-            k_gdn_state_update<<<nv, hd, 0, c->stream>>>(
-                c->d_qkv_conv, c->d_qkv_conv + key_dim, c->d_qkv_conv + 2 * key_dim,
-                c->d_qkvz + conv_ch, c->d_ba,
-                (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
-                c->d_ssm_states[il], c->d_out_v,
-                nk, nv, hd, m->rms_norm_eps
-            );
-            launch_gemv(&dl->ssm_out, c->d_out_v, c->d_xq8, c->d_block_out, c->stream);
-        }
-        k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
-
-        // MoE + Shared Expert block
-        launch_hc_mix(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1);
-
-        launch_gemv(&dl->ffn_gate_inp, c->d_cur, c->d_xq8, c->d_r_logits, c->stream);
         int k_used = (int)m->expert_used_count;
         int inter = (int)m->expert_ffn_len;
-        k_moe_router_topk<<<1, 256, 0, c->stream>>>(c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used);
+        if (c->use_graph && il < 64) {
+            if (!c->graph_trunk[il]) {
+                cudaGraph_t g = NULL;
+                if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    launch_layer_trunk(c, il, pos, 1);
+                    if (cudaStreamEndCapture(c->stream, &g) == cudaSuccess && g) {
+                        cudaGraphInstantiate(&c->graph_trunk[il], g, NULL, NULL, 0);
+                        cudaGraphDestroy(g);
+                    }
+                }
+            }
+            if (c->graph_trunk[il]) {
+                cudaGraphLaunch(c->graph_trunk[il], c->stream);
+            } else {
+                launch_layer_trunk(c, il, pos, 0);
+            }
+        } else {
+            launch_layer_trunk(c, il, pos, 0);
+        }
 
         // Fetch router top-k + cur (in case of cache misses)
         cudaMemcpyAsync(c->h_top_idx, c->d_top_idx, (size_t)k_used * sizeof(int), cudaMemcpyDeviceToHost, c->stream);
@@ -2287,14 +2481,25 @@ int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, floa
         cudaEventRecord(c->ev_router, c->stream);
 
         // Shared expert runs on GPU regardless of routed hits/misses
-        launch_gemv(&dl->ffn_gate_shexp, c->d_cur, c->d_xq8, c->d_sg, c->stream);
-        launch_gemv(&dl->ffn_up_shexp,   c->d_cur, c->d_xq8, c->d_su, c->stream);
-        k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
-        launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
-        launch_gemv(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
-
-        cudaMemsetAsync(c->d_block_out, 0, (size_t)n_embd * sizeof(float), c->stream);
-        k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_sd, c->d_sdot, c->d_block_out, n_embd);
+        if (c->use_graph && il < 64) {
+            if (!c->graph_shexp[il]) {
+                cudaGraph_t g = NULL;
+                if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    launch_layer_shexp(c, il);
+                    if (cudaStreamEndCapture(c->stream, &g) == cudaSuccess && g) {
+                        cudaGraphInstantiate(&c->graph_shexp[il], g, NULL, NULL, 0);
+                        cudaGraphDestroy(g);
+                    }
+                }
+            }
+            if (c->graph_shexp[il]) {
+                cudaGraphLaunch(c->graph_shexp[il], c->stream);
+            } else {
+                launch_layer_shexp(c, il);
+            }
+        } else {
+            launch_layer_shexp(c, il);
+        }
 
         // Wait only for router top_idx/top_w + cur so CPU misses overlap with GPU shared expert
         cudaEventSynchronize(c->ev_router);
