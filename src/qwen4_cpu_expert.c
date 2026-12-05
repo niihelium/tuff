@@ -163,23 +163,36 @@ static inline int q4_type_fast_q8k(ggml_type_t t, int exact, int q5k_fast) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K || (q5k_fast && t == GGML_TYPE_Q5_K);
 }
 
+static inline int q4_cpu_1bar(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("TUFF_QWEN4_CPU_1BAR");
+        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return on;
+}
+
 typedef struct {
     const q4_layer_t *l;
     const block_q8_K *q8_cur;
-    const block_q8_K *q8_acts;
+    block_q8_K *q8_acts;
     int q8_inter_blocks;
     int exact;
     int q5k_fast;
     const float *cur_host;
     const int *miss_ids;
+    const float *miss_weights;
     int n_miss;
     int n_embd;
     int inter;
     size_t g_exp_sz, u_exp_sz, d_exp_sz;
     float *acts;       // [n_miss * inter]
-    float *downs;      // [n_miss * n_embd]
+    float *downs;      // [n_miss * n_embd] (2-barrier path only)
+    float *out_accum;  // [n_embd] (1-barrier path only)
     atomic_int phase_gu;
     atomic_int phase_dn;
+    atomic_int exp_gu_done[16];
+    atomic_int exp_ready[16];
 } miss_ctx_t;
 
 static void miss_gateup_worker(int tid, int nthreads, void *arg) {
@@ -266,6 +279,102 @@ static void miss_down_worker(int tid, int nthreads, void *arg) {
     }
 }
 
+static void miss_1bar_worker(int tid, int nthreads, void *arg) {
+    (void)tid; (void)nthreads;
+    miss_ctx_t *c = (miss_ctx_t *)arg;
+    const int chunks_per_exp = 4;
+    const int total_gu = c->n_miss * chunks_per_exp;
+    const ggml_type_t gtype = (ggml_type_t)c->l->ffn_gate_exps.info.type;
+    const ggml_type_t utype = (ggml_type_t)c->l->ffn_up_exps.info.type;
+    const ggml_type_t dtype = (ggml_type_t)c->l->ffn_down_exps.info.type;
+    const int chunk_rows_gu = (c->inter + chunks_per_exp - 1) / chunks_per_exp;
+    const int exact = c->exact;
+    const int fast_q8k_dn = q4_type_fast_q8k(dtype, exact, c->q5k_fast);
+
+    // Phase A: GateUp + SwiGLU + per-expert Q8_K quantization
+    for (;;) {
+        int task = atomic_fetch_add_explicit(&c->phase_gu, 1, memory_order_relaxed);
+        if (task >= total_gu) break;
+        int m = task / chunks_per_exp;
+        int ch = task % chunks_per_exp;
+        int r0 = ch * chunk_rows_gu;
+        int r1 = r0 + chunk_rows_gu;
+        if (r1 > c->inter) r1 = c->inter;
+        if (r0 < r1) {
+            int ex = c->miss_ids[m];
+            const uint8_t *gw = c->l->ffn_gate_exps.data + (size_t)ex * c->g_exp_sz;
+            const uint8_t *uw = c->l->ffn_up_exps.data   + (size_t)ex * c->u_exp_sz;
+            float *act = c->acts + (size_t)m * c->inter;
+
+            if (!exact && gtype == GGML_TYPE_Q4_K && utype == GGML_TYPE_Q4_K) {
+                cpu_expert_gateup_swiglu_rows(act, gw, uw, c->q8_cur, c->n_embd, c->inter, r0, r1);
+            } else if (q4_type_fast_q8k(gtype, exact, c->q5k_fast) &&
+                       q4_type_fast_q8k(utype, exact, c->q5k_fast)) {
+                float g_tmp[1024], u_tmp[1024];
+                expert_mat_vec_cpu_rows(g_tmp, gw, gtype, c->n_embd, c->inter, c->q8_cur, r0, r1);
+                expert_mat_vec_cpu_rows(u_tmp, uw, utype, c->n_embd, c->inter, c->q8_cur, r0, r1);
+                for (int r = r0; r < r1; ++r) {
+                    float g = g_tmp[r];
+                    act[r] = (g / (1.0f + expf(-g))) * u_tmp[r];
+                }
+            } else {
+                size_t grb = ggml_row_size(gtype, c->n_embd);
+                size_t urb = ggml_row_size(utype, c->n_embd);
+                for (int r = r0; r < r1; ++r) {
+                    float g = dot_row_cpu(gw + (size_t)r * grb, gtype, c->cur_host, c->n_embd);
+                    float u = dot_row_cpu(uw + (size_t)r * urb, utype, c->cur_host, c->n_embd);
+                    act[r] = (g / (1.0f + expf(-g))) * u;
+                }
+            }
+        }
+        int done_chunks = atomic_fetch_add_explicit(&c->exp_gu_done[m], 1, memory_order_acq_rel) + 1;
+        if (done_chunks == chunks_per_exp) {
+            if (fast_q8k_dn) {
+                quantize_row_q8_K(c->acts + (size_t)m * c->inter,
+                                  c->q8_acts + (size_t)m * c->q8_inter_blocks,
+                                  c->inter);
+            }
+            atomic_store_explicit(&c->exp_ready[m], 1, memory_order_release);
+        }
+    }
+
+    // Phase B: Down-projection + direct weighted accumulation into disjoint [r0, r1) slices
+    const int n_dn_chunks = 8;
+    const int chunk_rows_dn = (c->n_embd + n_dn_chunks - 1) / n_dn_chunks;
+    const size_t drb = ggml_row_size(dtype, c->inter);
+    float tmp_dn[2048];
+
+    for (;;) {
+        int ch = atomic_fetch_add_explicit(&c->phase_dn, 1, memory_order_relaxed);
+        if (ch >= n_dn_chunks) break;
+        int r0 = ch * chunk_rows_dn;
+        int r1 = r0 + chunk_rows_dn;
+        if (r1 > c->n_embd) r1 = c->n_embd;
+        if (r0 >= r1) continue;
+
+        for (int m = 0; m < c->n_miss; ++m) {
+            while (atomic_load_explicit(&c->exp_ready[m], memory_order_acquire) == 0) {
+                _mm_pause();
+            }
+            int ex = c->miss_ids[m];
+            const uint8_t *dw = c->l->ffn_down_exps.data + (size_t)ex * c->d_exp_sz;
+            if (fast_q8k_dn) {
+                expert_mat_vec_cpu_rows(tmp_dn, dw, dtype, c->inter, c->n_embd,
+                                        c->q8_acts + (size_t)m * c->q8_inter_blocks, r0, r1);
+            } else {
+                const float *act = c->acts + (size_t)m * c->inter;
+                for (int r = r0; r < r1; ++r) {
+                    tmp_dn[r] = dot_row_cpu(dw + (size_t)r * drb, dtype, act, c->inter);
+                }
+            }
+            float w = c->miss_weights[m];
+            for (int r = r0; r < r1; ++r) {
+                c->out_accum[r] += w * tmp_dn[r];
+            }
+        }
+    }
+}
+
 void qwen4_cpu_eval_misses(
     const q4_layer_t *l,
     const float *cur_host,
@@ -285,7 +394,6 @@ void qwen4_cpu_eval_misses(
     quantize_row_q8_K(cur_host, q8_cur, n_embd);
 
     float acts[16 * 512];
-    float downs[16 * 2048];
     block_q8_K q8_acts[16 * 4];
     int q8_inter_blocks = inter / QK_K;
 
@@ -298,6 +406,7 @@ void qwen4_cpu_eval_misses(
     ctx.q5k_fast = q5k_fast;
     ctx.cur_host = cur_host;
     ctx.miss_ids = miss_ids;
+    ctx.miss_weights = miss_weights;
     ctx.n_miss = n_miss;
     ctx.n_embd = n_embd;
     ctx.inter = inter;
@@ -305,11 +414,23 @@ void qwen4_cpu_eval_misses(
     ctx.u_exp_sz = ggml_row_size((ggml_type_t)l->ffn_up_exps.info.type, n_embd) * (size_t)inter;
     ctx.d_exp_sz = ggml_row_size((ggml_type_t)l->ffn_down_exps.info.type, inter) * (size_t)n_embd;
     ctx.acts = acts;
-    ctx.downs = downs;
+    ctx.downs = NULL;
+    ctx.out_accum = out_accum;
     atomic_init(&ctx.phase_gu, 0);
     atomic_init(&ctx.phase_dn, 0);
 
     tuff_cpool_t *pool = get_q4_cpool();
+    if (q4_cpu_1bar() && n_miss <= 16 && n_embd <= 2048) {
+        for (int m = 0; m < n_miss; ++m) {
+            atomic_init(&ctx.exp_gu_done[m], 0);
+            atomic_init(&ctx.exp_ready[m], 0);
+        }
+        tuff_cpool_run(pool, miss_1bar_worker, &ctx);
+        return;
+    }
+
+    float downs[16 * 2048];
+    ctx.downs = downs;
     tuff_cpool_run(pool, miss_gateup_worker, &ctx);
 
     const ggml_type_t dtype = (ggml_type_t)l->ffn_down_exps.info.type;
