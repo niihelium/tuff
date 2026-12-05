@@ -15,7 +15,10 @@ typedef enum {
     TUFF_ARCH_QWEN35MOE,   // Qwen3.6 / Qwen3.5 hybrid DeltaNet + MoE
     TUFF_ARCH_LFM2,        // Liquid AI LFM2 / LFM2.5 Dense (ShortConv + GQA)
     TUFF_ARCH_LFM2MOE,     // Liquid AI LFM2.5 MoE (ShortConv + GQA + Sparse MoE)
-    TUFF_ARCH_QWEN35       // Qwen3.5 dense hybrid DeltaNet + gated attention
+    TUFF_ARCH_QWEN35,      // Qwen3.5 dense hybrid DeltaNet + gated attention
+    TUFF_ARCH_QWEN4_MOE,   // Qwen4 MoE (general.architecture == "qwen4_moe"): qwen35moe-family hybrid
+    TUFF_ARCH_QWEN4EXP_MOE,// Qwen4-Exp MoE (general.architecture == "qwen4exp"): experimental Qwen4 variant
+    TUFF_ARCH_INKLING2_LOOP // Thinking Machines Inkling 2 Mini (Looped Hybrid SWA+RelPos + ShortConv + MoE)
 } tuff_arch_t;
 
 // Architecture detection function (reads GGUF general.architecture once)
@@ -54,6 +57,10 @@ typedef struct engine_vtable {
     int             (*engine_forward_batch)(void *engine, const int32_t *tokens, int n, int pos0,
                                             int32_t *argmax_out, float *logits_out /* nullable, [n*vocab] host */);
     int             (*engine_rollback)(void *engine, int n_keep);
+
+    // Optional (NULL on architectures without a chunked prefill): high-throughput chunked prompt prefill.
+    // Processes tokens[0..n) at positions pos0..pos0+n-1 and returns the sampled/greedy next token, or -1 on error.
+    int32_t         (*engine_prefill)(void *eng, const int32_t *tokens, int n, int pos0);
 } engine_vtable_t;
 
 // VTable registry getters

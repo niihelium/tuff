@@ -333,7 +333,9 @@ q35_model *q35_model_load(const char *path) {
     m->gguf = g;
     m->hid = kv_u32(g, "qwen35.embedding_length", 0);
     m->inter = kv_u32(g, "qwen35.feed_forward_length", 0);
-    m->n_layers = kv_u32(g, "qwen35.block_count", 0);
+    // llama.cpp's converter appends the MTP head as extra block(s) (blk.N.nextn.*) and counts them in block_count;
+    // the decoder stack is block_count - nextn_predict_layers. The MTP blocks are not loaded (no speculation yet).
+    m->n_layers = kv_u32(g, "qwen35.block_count", 0) - kv_u32(g, "qwen35.nextn_predict_layers", 0);
     m->nq = kv_u32(g, "qwen35.attention.head_count", 0);
     m->nkv = kv_u32(g, "qwen35.attention.head_count_kv", 0);
     m->hd = kv_u32(g, "qwen35.attention.key_length", 0);
@@ -705,6 +707,17 @@ int q35_engine_step(q35_engine *e, int slot, int32_t token, int pos, int32_t *ar
 int q35_engine_steps(q35_engine *e, int slot, const int32_t *tokens, int n, int pos0,
                      int32_t *argmax, float *logits_host) {
     return run_steps(e, slot, tokens, n, pos0, argmax, logits_host);
+}
+
+int q35_engine_prefill(q35_engine *e, int slot, const int32_t *tokens, int n, int pos0) {
+    if (!e || n <= 0) return -1;
+    for (int done = 0; done < n;) {
+        const int c = n - done < 16 ? n - done : 16;
+        const int rc = run_steps(e, slot, tokens + done, c, pos0 + done, NULL, NULL);
+        if (rc != 0) return rc;
+        done += c;
+    }
+    return cudaDeviceSynchronize() == cudaSuccess ? 0 : -4;
 }
 
 int q35_engine_decode_batch(q35_engine *e, const int *slots, const int *positions,

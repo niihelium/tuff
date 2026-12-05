@@ -451,6 +451,7 @@ void  gpu_lockstep_output_argmax_async_n(const tensor_t *output_weight, float * 
 void *gpu_lockstep_host_q8(int c);
 void *gpu_verify_host_q8(int c);
 void  gpu_memcpy_d2h(void *dst, const void *src, size_t bytes);
+void  gpu_stream_sync(void);
 // Cache-invariant MoE combine: sum of the n_used routed experts in rank order (hits from the
 // column's expert scratch, misses from h_rows[k] uploaded), then + the shared expert.
 void  gpu_moe_combine_fixed_col(float *d_res_x, const int *hit_pos, int n_hits, const float *top_values,
@@ -514,6 +515,14 @@ void  gpu_expert_moe_download_down_hits(float *host_dst, int n_cols, int dim);
 // ~3x per layer, 40 layers per token. Falls back to malloc if pinning fails.
 void *gpu_host_alloc(size_t bytes);
 void  gpu_host_free(void *p);
+
+// Chunked prefill (src/gpu/prefill.cu)
+typedef struct gpu_prefill_ctx gpu_prefill_ctx_t;
+gpu_prefill_ctx_t *gpu_prefill_ctx_create(const model_t *m, int chunk_cap, int max_seq);
+void gpu_prefill_ctx_free(gpu_prefill_ctx_t *ctx);
+int  gpu_prefill_chunk_run(gpu_prefill_ctx_t *ctx, const model_t *m, const int32_t *tokens,
+                           int c, int pos0, int max_seq, uint64_t tok_base);
+void gpu_prefill_copy_last_to_res_x(const gpu_prefill_ctx_t *ctx, int c, int dim);
 
 #ifdef __cplusplus
 }

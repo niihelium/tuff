@@ -4,9 +4,12 @@
 #include "engine.h"
 #include "lfm25.h"
 #include "qwen35.h"
+#include "qwen4.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+extern const engine_vtable_t inkling2_engine_vtable;
 
 // -----------------------------------------------------------------------------
 // Qwen3.5 dense (qwen35) VTable Adapters
@@ -66,6 +69,7 @@ static const engine_vtable_t q35_engine_vtable = {
     .engine_forward_token   = q35_vt_forward,
     .engine_forward_batch   = q35_vt_forward_batch,
     .engine_rollback        = NULL,
+    .engine_prefill         = NULL,
 };
 
 // -----------------------------------------------------------------------------
@@ -88,13 +92,33 @@ static gguf_context_t* vtable_qwen_model_get_gguf(void *model) {
     return ((model_t*)model)->gguf;
 }
 
+// Qwen-family BOS/EOS are read from the GGUF tokenizer metadata when present, with the
+// classic Qwen constants (151644 / 151645) as fallback for files that omit them.
 static int32_t vtable_qwen_model_get_bos(void *model) {
-    (void)model;
+    model_t *m = (model_t*)model;
+    if (m && m->gguf) {
+        const gguf_kv_t *kv = tuff_gguf_get_kv(m->gguf, "tokenizer.ggml.bos_token_id");
+        if (kv) {
+            if (kv->type == GGUF_TYPE_UINT32) return (int32_t)kv->val.u32;
+            if (kv->type == GGUF_TYPE_INT32)  return kv->val.i32;
+            if (kv->type == GGUF_TYPE_UINT64) return (int32_t)kv->val.u64;
+            if (kv->type == GGUF_TYPE_INT64)  return (int32_t)kv->val.i64;
+        }
+    }
     return 151644; // Qwen <|im_start|>
 }
 
 static int32_t vtable_qwen_model_get_eos(void *model) {
-    (void)model;
+    model_t *m = (model_t*)model;
+    if (m && m->gguf) {
+        const gguf_kv_t *kv = tuff_gguf_get_kv(m->gguf, "tokenizer.ggml.eos_token_id");
+        if (kv) {
+            if (kv->type == GGUF_TYPE_UINT32) return (int32_t)kv->val.u32;
+            if (kv->type == GGUF_TYPE_INT32)  return kv->val.i32;
+            if (kv->type == GGUF_TYPE_UINT64) return (int32_t)kv->val.u64;
+            if (kv->type == GGUF_TYPE_INT64)  return (int32_t)kv->val.i64;
+        }
+    }
     return 151645; // Qwen <|im_end|>
 }
 
@@ -136,6 +160,10 @@ static int vtable_qwen_engine_rollback(void *engine, int n_keep) {
     return engine_rollback((engine_t*)engine, n_keep);
 }
 
+static int32_t vtable_qwen_engine_prefill(void *engine, const int32_t *tokens, int n, int pos0) {
+    return engine_prefill((engine_t*)engine, tokens, n, pos0);
+}
+
 static const engine_vtable_t qwen_engine_vtable = {
     .arch                   = TUFF_ARCH_QWEN35MOE,
     .name                   = "qwen35moe",
@@ -154,6 +182,102 @@ static const engine_vtable_t qwen_engine_vtable = {
     .engine_forward_token   = vtable_qwen_engine_forward_token,
     .engine_forward_batch   = vtable_qwen_engine_forward_batch,
     .engine_rollback        = vtable_qwen_engine_rollback,
+    .engine_prefill         = vtable_qwen_engine_prefill,
+};
+
+// -----------------------------------------------------------------------------
+// Qwen4 / Qwen4-Exp VTable Adapters
+// -----------------------------------------------------------------------------
+
+static void* qwen4_vt_load(const char *path) { return qwen4_model_load(path); }
+static void qwen4_vt_free(void *m) { qwen4_model_free((qwen4_model_t*)m); }
+static void qwen4_vt_inspect(const void *m) { qwen4_model_print_inspection((const qwen4_model_t*)m); }
+static gguf_context_t* qwen4_vt_gguf(void *m) { return ((qwen4_model_t*)m)->gguf; }
+
+static int32_t qwen4_vt_bos(void *m) {
+    qwen4_model_t *qm = (qwen4_model_t*)m;
+    if (qm && qm->gguf) {
+        const gguf_kv_t *kv = tuff_gguf_get_kv(qm->gguf, "tokenizer.ggml.bos_token_id");
+        if (kv) {
+            if (kv->type == GGUF_TYPE_UINT32) return (int32_t)kv->val.u32;
+            if (kv->type == GGUF_TYPE_INT32)  return kv->val.i32;
+            if (kv->type == GGUF_TYPE_UINT64) return (int32_t)kv->val.u64;
+            if (kv->type == GGUF_TYPE_INT64)  return (int32_t)kv->val.i64;
+        }
+    }
+    return 151644;
+}
+
+static int32_t qwen4_vt_eos(void *m) {
+    qwen4_model_t *qm = (qwen4_model_t*)m;
+    if (qm && qm->gguf) {
+        const gguf_kv_t *kv = tuff_gguf_get_kv(qm->gguf, "tokenizer.ggml.eos_token_id");
+        if (kv) {
+            if (kv->type == GGUF_TYPE_UINT32) return (int32_t)kv->val.u32;
+            if (kv->type == GGUF_TYPE_INT32)  return kv->val.i32;
+            if (kv->type == GGUF_TYPE_UINT64) return (int32_t)kv->val.u64;
+            if (kv->type == GGUF_TYPE_INT64)  return (int32_t)kv->val.i64;
+        }
+    }
+    return 151645;
+}
+
+static uint32_t qwen4_vt_vocab(void *m) { return ((qwen4_model_t*)m)->vocab_size; }
+static int qwen4_vt_prepare(void *m, int *ctx, int fill_ram) { (void)m; (void)ctx; (void)fill_ram; return 0; }
+static void qwen4_vt_shutdown(void *m) { (void)m; }
+static void* qwen4_vt_engine_init(void *m, int ctx) { return qwen4_engine_init((const qwen4_model_t*)m, ctx); }
+static void qwen4_vt_engine_free(void *e) { qwen4_engine_free((qwen4_engine_t*)e); }
+static void qwen4_vt_set_sampler(void *e, const sampler_params_t *p) { (void)e; (void)p; }
+
+typedef struct {
+    qwen4_engine_t *eng; // unused, we just use static logits buffer sized to max vocab
+} qwen4_vt_unused_t;
+
+static int32_t qwen4_vt_forward(void *e, int32_t token, int pos) {
+    static float *logits = NULL;
+    static uint32_t logits_cap = 0;
+    if (tuff_logit_capture_is_enabled && tuff_logit_capture_is_enabled()) {
+        uint32_t vs = 262144;
+        if (!logits || logits_cap < vs) {
+            free(logits);
+            logits = (float*)malloc(sizeof(float) * vs);
+            logits_cap = vs;
+        }
+        int32_t tok = qwen4_engine_forward_token((qwen4_engine_t*)e, token, pos, logits);
+        if (tok >= 0 && tuff_logit_capture) tuff_logit_capture(logits, vs);
+        return tok;
+    }
+    return qwen4_engine_forward_token((qwen4_engine_t*)e, token, pos, NULL);
+}
+
+static int qwen4_vt_forward_batch(void *e, const int32_t *tokens, int n, int pos0,
+                                  int32_t *argmax_out, float *logits_out) {
+    return qwen4_engine_forward_batch((qwen4_engine_t*)e, tokens, n, pos0, argmax_out, logits_out);
+}
+
+static int qwen4_vt_rollback(void *e, int n_keep) {
+    return qwen4_engine_rollback((qwen4_engine_t*)e, n_keep);
+}
+
+static const engine_vtable_t qwen4_engine_vtable = {
+    .arch                   = TUFF_ARCH_QWEN4EXP_MOE,
+    .name                   = "qwen4exp",
+    .model_load             = qwen4_vt_load,
+    .model_free             = qwen4_vt_free,
+    .model_print_inspection = qwen4_vt_inspect,
+    .model_get_gguf         = qwen4_vt_gguf,
+    .model_get_bos          = qwen4_vt_bos,
+    .model_get_eos          = qwen4_vt_eos,
+    .model_get_vocab_size   = qwen4_vt_vocab,
+    .gpu_prepare            = qwen4_vt_prepare,
+    .gpu_shutdown           = qwen4_vt_shutdown,
+    .engine_init            = qwen4_vt_engine_init,
+    .engine_free            = qwen4_vt_engine_free,
+    .engine_set_sampler     = qwen4_vt_set_sampler,
+    .engine_forward_token   = qwen4_vt_forward,
+    .engine_forward_batch   = qwen4_vt_forward_batch,
+    .engine_rollback        = qwen4_vt_rollback,
+    .engine_prefill         = NULL,
 };
 
 const engine_vtable_t* tuff_get_vtable(tuff_arch_t arch) {
@@ -162,9 +286,14 @@ const engine_vtable_t* tuff_get_vtable(tuff_arch_t arch) {
             return &q35_engine_vtable;
         case TUFF_ARCH_QWEN35MOE:
             return &qwen_engine_vtable;
+        case TUFF_ARCH_QWEN4_MOE:
+        case TUFF_ARCH_QWEN4EXP_MOE:
+            return &qwen4_engine_vtable;
         case TUFF_ARCH_LFM2:
         case TUFF_ARCH_LFM2MOE:
             return &lfm25_engine_vtable;
+        case TUFF_ARCH_INKLING2_LOOP:
+            return &inkling2_engine_vtable;
         default:
             return NULL;
     }

@@ -143,6 +143,9 @@ int             lfm25_engine_forward_batch(lfm25_engine_t *eng, const int32_t *t
 // After a forward_batch of n tokens: make the state equal to having processed only the first n_keep (1 <= n_keep <= n).
 // Conv states come from per-position snapshots; KV entries beyond are overwritten later. Returns 0 / -1.
 int             lfm25_engine_rollback(lfm25_engine_t *eng, int n_keep);
+void            lfm25_engine_reset_context(lfm25_engine_t *eng);
+void            lfm25_plato_set_capture(int active, float *dst_all_layers);
+void            lfm25_plato_set_inject(int layer_0idx, const float *src_vec);
 
 #ifdef __cplusplus
 }

@@ -67,6 +67,10 @@ typedef struct {
 } model_layer_t;
 
 typedef struct {
+    // Metadata KV namespace actually found in the file (e.g. "qwen35moe", "qwen4_moe",
+    // "qwen4exp"). Resolved at load time by probing general.architecture + known prefixes.
+    char arch_prefix[32];
+
     // Hyperparameters
     uint32_t block_count;              // 41
     uint32_t embedding_length;         // 2048

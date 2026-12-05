@@ -37,6 +37,10 @@ int q35_engine_step(q35_engine *e, int slot, int32_t token, int pos, int32_t *ar
 int q35_engine_steps(q35_engine *e, int slot, const int32_t *tokens, int n, int pos0,
                      int32_t *argmax, float *logits_host);
 
+// Prefill n prompt tokens of one slot (any n, positions pos0..pos0+n-1), no logits; returns after the GPU is
+// done. Today: chunks of 16 through q35_engine_steps (the server feeds the same chunks interleaved with decode).
+int q35_engine_prefill(q35_engine *e, int slot, const int32_t *tokens, int n, int pos0);
+
 // Batched decode: n independent slots, one token each per launch.  `slots[i]`,
 // `positions[i]`, `tokens[i]` describe entry i; each produces one argmax and (optionally)
 // one full fp32 logit row.  n <= 32; the host picks the template tier.

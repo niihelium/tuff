@@ -162,6 +162,7 @@ typedef struct {
 
 engine_t* engine_init(model_t *model, int max_seq_len);
 int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos);
+int32_t engine_prefill(engine_t *eng, const int32_t *tokens, int n, int pos0);
 int32_t engine_get_last_draft_token(const engine_t *eng);
 
 // Evaluate the trunk at two consecutive positions in one pass. tok0 is the
@@ -177,6 +178,12 @@ int engine_spec_step(engine_t *eng, int32_t token, int pos,
                      int32_t out_tokens[4], int32_t *next_token, spec_stats_t *st);
 void engine_reset_context(engine_t *eng);
 void engine_free(engine_t *eng);
+
+// Plato key capture & residual injection hooks (opt-in; zero overhead when inactive)
+void engine_plato_set_capture(int active, float *dst_all_layers);
+void engine_plato_set_inject(int layer_0idx, const float *src_vec);
+void engine_plato_set_single_capture(int layer_0idx, float *dst_vec);
+void engine_plato_set_skip_inject(int start_layer_0idx, const float *src_vec);
 
 // State checkpointing & Prefix Caching
 void engine_state_save_to(const engine_t *eng, int pos, const int32_t *tokens, engine_state_t *st);

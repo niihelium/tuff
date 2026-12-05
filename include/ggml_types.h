@@ -32,12 +32,14 @@ typedef enum {
     GGML_TYPE_Q5_K    = 13,
     GGML_TYPE_Q6_K    = 14,
     GGML_TYPE_Q8_K    = 15,
+    GGML_TYPE_IQ4_NL  = 20,
     GGML_TYPE_I8      = 24,
     GGML_TYPE_I16     = 25,
     GGML_TYPE_I32     = 26,
     GGML_TYPE_I64     = 27,
     GGML_TYPE_F64     = 28,
     GGML_TYPE_BF16    = 30,
+    GGML_TYPE_NVFP4   = 40,
     GGML_TYPE_COUNT
 } ggml_type_t;
 
@@ -57,6 +59,23 @@ typedef struct {
 } block_q4_K;
 GGML_STATIC_ASSERT(sizeof(block_q4_K) == 144, "wrong q4_K block size/padding");
 
+// block_q5_K: block size 256, 176 bytes
+typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[K_SCALE_SIZE];
+    uint8_t  qh[QK_K / 8];
+    uint8_t  qs[QK_K / 2];
+} block_q5_K;
+GGML_STATIC_ASSERT(sizeof(block_q5_K) == 176, "wrong q5_K block size/padding");
+
+#define QK_IQ4_NL 32
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[QK_IQ4_NL / 2];
+} block_iq4_nl;
+GGML_STATIC_ASSERT(sizeof(block_iq4_nl) == 18, "wrong iq4_nl block size/padding");
+
 // block_q6_K: block size 256, 210 bytes
 typedef struct {
     uint8_t  ql[QK_K / 2];      // 128 bytes = 256 lower 4 bits
@@ -65,6 +84,15 @@ typedef struct {
     uint16_t d;                // fp16 super-block scale
 } block_q6_K;
 GGML_STATIC_ASSERT(sizeof(block_q6_K) == 210, "wrong q6_K block size/padding");
+
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+
+typedef struct {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // 4 UE4M3 sub-block scales
+    uint8_t qs[QK_NVFP4 / 2];           // 32 bytes = 64 packed 4-bit FP4 values
+} block_nvfp4;
+GGML_STATIC_ASSERT(sizeof(block_nvfp4) == 36, "wrong nvfp4 block size/padding");
 
 typedef struct {
     const char *type_name;
@@ -76,27 +104,35 @@ typedef struct {
 static inline const ggml_type_traits_t *ggml_get_type_traits(ggml_type_t type) {
     // Written with a switch (not C designated array initializers) so this header compiles
     // both as C11 and under nvcc's C++ pass (gpu.cu includes it via model.h).
-    static const ggml_type_traits_t t_f32  = { "f32",  1,     sizeof(float),      false };
-    static const ggml_type_traits_t t_f16  = { "f16",  1,     sizeof(uint16_t),   false };
-    static const ggml_type_traits_t t_q8_0 = { "q8_0", QK8_0, sizeof(block_q8_0), true  };
-    static const ggml_type_traits_t t_q4_k = { "q4_K", QK_K,  sizeof(block_q4_K), true  };
-    static const ggml_type_traits_t t_q6_k = { "q6_K", QK_K,  sizeof(block_q6_K), true  };
-    static const ggml_type_traits_t t_i8   = { "i8",   1,     sizeof(int8_t),     false };
-    static const ggml_type_traits_t t_i16  = { "i16",  1,     sizeof(int16_t),    false };
-    static const ggml_type_traits_t t_i32  = { "i32",  1,     sizeof(int32_t),    false };
-    static const ggml_type_traits_t t_i64  = { "i64",  1,     sizeof(int64_t),    false };
+    static const ggml_type_traits_t t_f32   = { "f32",   1,        sizeof(float),       false };
+    static const ggml_type_traits_t t_f16   = { "f16",   1,        sizeof(uint16_t),    false };
+    static const ggml_type_traits_t t_q8_0  = { "q8_0",  QK8_0,    sizeof(block_q8_0),  true  };
+    static const ggml_type_traits_t t_q4_k   = { "q4_K",   QK_K,      sizeof(block_q4_K),   true  };
+    static const ggml_type_traits_t t_q5_k   = { "q5_K",   QK_K,      sizeof(block_q5_K),   true  };
+    static const ggml_type_traits_t t_q6_k   = { "q6_K",   QK_K,      sizeof(block_q6_K),   true  };
+    static const ggml_type_traits_t t_iq4_nl = { "iq4_nl", QK_IQ4_NL, sizeof(block_iq4_nl), true  };
+    static const ggml_type_traits_t t_i8    = { "i8",    1,        sizeof(int8_t),      false };
+    static const ggml_type_traits_t t_i16   = { "i16",   1,        sizeof(int16_t),     false };
+    static const ggml_type_traits_t t_i32   = { "i32",   1,        sizeof(int32_t),     false };
+    static const ggml_type_traits_t t_i64   = { "i64",   1,        sizeof(int64_t),     false };
+    static const ggml_type_traits_t t_bf16  = { "bf16",  1,        sizeof(uint16_t),    false };
+    static const ggml_type_traits_t t_nvfp4 = { "nvfp4", QK_NVFP4, sizeof(block_nvfp4), true  };
 
     switch (type) {
-        case GGML_TYPE_F32:  return &t_f32;
-        case GGML_TYPE_F16:  return &t_f16;
-        case GGML_TYPE_Q8_0: return &t_q8_0;
-        case GGML_TYPE_Q4_K: return &t_q4_k;
-        case GGML_TYPE_Q6_K: return &t_q6_k;
-        case GGML_TYPE_I8:   return &t_i8;
-        case GGML_TYPE_I16:  return &t_i16;
-        case GGML_TYPE_I32:  return &t_i32;
-        case GGML_TYPE_I64:  return &t_i64;
-        default:             return NULL;
+        case GGML_TYPE_F32:   return &t_f32;
+        case GGML_TYPE_F16:   return &t_f16;
+        case GGML_TYPE_Q8_0:  return &t_q8_0;
+        case GGML_TYPE_Q4_K:   return &t_q4_k;
+        case GGML_TYPE_Q5_K:   return &t_q5_k;
+        case GGML_TYPE_Q6_K:   return &t_q6_k;
+        case GGML_TYPE_IQ4_NL: return &t_iq4_nl;
+        case GGML_TYPE_I8:    return &t_i8;
+        case GGML_TYPE_I16:   return &t_i16;
+        case GGML_TYPE_I32:   return &t_i32;
+        case GGML_TYPE_I64:   return &t_i64;
+        case GGML_TYPE_BF16:  return &t_bf16;
+        case GGML_TYPE_NVFP4: return &t_nvfp4;
+        default:              return NULL;
     }
 }
 

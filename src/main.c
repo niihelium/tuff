@@ -8,6 +8,7 @@
 #include "cupti_profiler.h"
 #include "tuff_vtable.h"
 #include "lfm25.h"
+#include "qwen4.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,12 @@
 #include <ctype.h>
 #include <limits.h>
 #include "lfm25_model.h"
+#include "lfm25_engine.h"
+#include "inkling2_model.h"
+#include "inkling2_engine.h"
 #include "dflash.h"
+#include "inkling2_dspark.h"
+#include "inkling2_spec_policy.h"
 #include "qwen35.h"
 
 #define TF_MAX_BATCH 8   // == LFM25_MAX_BATCH
@@ -101,8 +107,22 @@ static void print_usage(const char *prog) {
 // getenv() is a linear scan of environ, so it is read exactly once and cached. The benign
 // race on first touch is harmless: every racing reader computes the same value.
 static int g_tuff_exact = -1;
-// --jobs mode re-reads TUFF_EXACT for every job (the job may set it).
-static void tuff_exact_reset(void) { g_tuff_exact = -1; }
+static int g_tuff_chunk_prefill = -1;
+// --jobs mode re-reads TUFF_EXACT / TUFF_CHUNK_PREFILL for every job (the job may set it).
+static void tuff_exact_reset(void) {
+    g_tuff_exact = -1;
+    g_tuff_chunk_prefill = -1;
+}
+
+static int chunk_prefill_enabled(void) {
+    int v = g_tuff_chunk_prefill;
+    if (v < 0) {
+        const char *e = getenv("TUFF_CHUNK_PREFILL");
+        v = (!e || e[0] == '\0' || strcmp(e, "0") != 0) ? 1 : 0;
+        g_tuff_chunk_prefill = v;
+    }
+    return v;
+}
 
 int tuff_exact(void) {
     int v = g_tuff_exact;
@@ -257,9 +277,22 @@ static double proc_age_sec(void) {
 // engines without forward_batch use the plain single-token loop (which is also the CUDA-graphed path).
 // TUFF_TIMING=1 prints one line with the time and tok/s.
 // ---------------------------------------------------------------------------------------------------------------
-static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks, int n, int pos0, int chunk, uint32_t vocab) {
+static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks, int n, int pos0, int chunk, bool prefill_batch_explicit, uint32_t vocab) {
     double t0 = tm_mono();
     int32_t last = toks[0];
+    const int cap = tuff_logit_capture_is_enabled() && vocab > 0;
+    if (!prefill_batch_explicit && n >= 16 && vt->engine_prefill != NULL && !cap && !tuff_exact() && chunk_prefill_enabled()) {
+        last = vt->engine_prefill(eng, toks, n, pos0);
+        if (last < 0) {
+            fprintf(stderr, "[Tuff] FATAL: engine_prefill failed (n=%d, pos0=%d)\n", n, pos0);
+            return -1;
+        }
+        if (g_tm_on) {
+            double dt = tm_mono() - t0;
+            fprintf(stderr, "[Tuff timing] prefill: %d tokens, chunked, %.3f s (%.1f tok/s)\n", n, dt, dt > 0 ? n / dt : 0.0);
+        }
+        return last;
+    }
     if (chunk > 8) chunk = 8;
     if (chunk < 2 || n < 2 || !vt->engine_forward_batch) {
         for (int i = 0; i < n; ++i) {
@@ -268,7 +301,6 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
         }
         chunk = 1;
     } else {
-        const int cap = tuff_logit_capture_is_enabled() && vocab > 0;
         float *rows = cap ? (float*)malloc((size_t)chunk * vocab * sizeof(float)) : NULL;
         if (cap && !rows) { fprintf(stderr, "[Tuff] FATAL: out of memory for prefill logits\n"); return -1; }
         int32_t am[8];
@@ -279,6 +311,9 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
                 fprintf(stderr, "[Tuff] FATAL: engine_forward_batch failed at prefill position %d (n=%d)\n", pos0 + p, c);
                 free(rows);
                 return -1;
+            }
+            if (c > 1 && inkling2_dspark_active()) {
+                inkling2_dspark_commit_stage(c, pos0 + p, 0);
             }
             last = am[c - 1];
             if (cap && is_last) tuff_logit_capture(rows + (size_t)(c - 1) * vocab, vocab);
@@ -311,6 +346,28 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
 #define SPEC_PRIOR_W 2.0
 static const double SPEC_PRIOR_P[SPEC_NBUCKET] = {0.35, 0.45, 0.55, 0.70, 0.85, 0.92};
 
+// Qwen-MoE DFlash profitability policy (no CLI flags or environment switches by design). It compares the measured
+// full-step cost of the ordinary forward with the measured full-step cost of one exact DFlash verification step
+// (draft + verify + commit + rollback), both in seconds per emitted token, and bypasses verification when it does
+// not pay. Only full-capacity DFlash steps are timing samples: a shortened final draft or a step without output/
+// context room to use the whole configured cap is never folded into an estimate.
+#define QWEN_CAL_SINGLE_STEPS 4     // initial calibration: ordinary single-token steps
+#define QWEN_CAL_SPEC_STEPS   4     // initial calibration: full-capacity speculative steps
+#define QWEN_WINDOW_STEPS     4     // enabled mode: disjoint speculative timing window
+#define QWEN_PROBE_SINGLE     2     // enabled mode: ordinary probe steps per 128 emitted tokens
+#define QWEN_PROBE_SPEC       4     // bypass mode: speculative probe steps per 128 emitted tokens
+#define QWEN_PROBE_TOKENS   128     // emitted tokens outside a probe that trigger the next probe
+#define QWEN_EMA_WINDOW    0.25     // EMA weight of a folded 4-step window (speculative estimate)
+#define QWEN_EMA_SINGLE    0.05     // EMA weight of one bypassed ordinary step (single estimate)
+#define QWEN_CAL_MARGIN    0.03     // calibration enables only if spec seconds/token is >= 3% lower
+#define QWEN_DISABLE_RATIO 1.02     // enabled mode disables above this x single seconds/token
+#define QWEN_ENABLE_RATIO  0.97     // bypass mode re-enables below this x single seconds/token
+#define QWEN_PHASE_CAL_SINGLE  1    // 4 ordinary steps
+#define QWEN_PHASE_CAL_SPEC    2    // 4 full-capacity speculative steps
+#define QWEN_PHASE_READY       3    // calibrated: steady-state enable/bypass decision
+#define QWEN_PHASE_PROBE_SINGLE 4   // enabled-mode probe: 2 ordinary steps
+#define QWEN_PHASE_PROBE_SPEC   5   // bypass-mode probe: 4 full-capacity speculative steps
+
 static double g_spec_cost[SPEC_KMAX + 2];   // [1] = graphed single token, [n] = forward_batch(n), seconds
 static int    g_spec_cost_measured = 0;
 
@@ -330,6 +387,28 @@ typedef struct {
     int copy_sticky_hold;
     int k_long;
     int k_cap;   // hard cap on k from the engine (-1 none): Qwen's lossless verify is two tokens
+    // Qwen-MoE DFlash profitability policy. Scoped to TUFF_ARCH_QWEN35MOE with the DFlash drafter active, exact
+    // verify available and k_fixed == 0; every other architecture/branch keeps its existing policy untouched.
+    int qwen_arch;                     // 1 = spec_set_engine_cap identified TUFF_ARCH_QWEN35MOE
+    int qwen_adaptive;                 // 1 = the adaptive DFlash policy drives this run's steps
+    int qwen_phase;                    // calibration / probe phase (QWEN_PHASE_*)
+    int qwen_probe_left;               // samples the current calibration/probe phase still owes
+    int qwen_enabled;                  // policy decision: 1 = speculative steps, 0 = bypass verification
+    int qwen_single_valid;             // a single-token estimate exists
+    int qwen_spec_valid;               // a speculative estimate exists (calibration supplied one)
+    double qwen_single_spt;            // single-step mean elapsed seconds per emitted token
+    double qwen_spec_spt;              // speculative mean seconds per emitted token = accumulated elapsed / emitted
+    double qwen_cal_t;                 // single-sample accumulator: elapsed seconds
+    unsigned long long qwen_cal_n;     // single-sample accumulator: emitted tokens
+    double qwen_win_t;                 // bounded window: speculative seconds
+    unsigned long long qwen_win_n;     // bounded window: emitted tokens
+    int qwen_win_steps;                // bounded window: speculative steps
+    int qwen_since_probe;              // emitted tokens outside a probe since the last probe started
+    unsigned long long qwen_bypass;    // ordinary steps taken by the policy while a full-capacity draft existed
+    unsigned long long qwen_switches;  // enable/disable transitions of the policy decision
+    // Inkling-2 H74 cost-aware adaptive DSpark + suffix lookup policy.
+    int ink_adapt;
+    inkling2_spec_policy_t *ink_policy;
 } spec_t;
 
 static int spec_cmp_double(const void *a, const void *b) {
@@ -415,6 +494,11 @@ static void spec_measure_costs(tuff_arch_t arch, const engine_vtable_t *vt, void
 }
 
 static void spec_print_policy(const spec_t *s) {
+    if (s->ink_adapt) {
+        fprintf(stderr, "[Tuff] spec: lossless Inkling2 DSpark+suffix speculation, k_max %d, H74 adaptive policy\n",
+                s->k_cap > 0 ? s->k_cap : s->kmax);
+        return;
+    }
     fprintf(stderr, "[Tuff] spec: lossless n-gram speculation, orders %d..%d, k_max %d, %s\n", s->nmax, s->nmin, s->kmax,
             s->k_fixed ? "FIXED k (LFM25_SPEC_K)" : "adaptive k");
     if (!s->k_fixed) {
@@ -442,16 +526,97 @@ static void spec_init(spec_t *s, const engine_vtable_t *vt, int ctx, int nmax, i
     s->k_long = (env_kl && env_kl[0]) ? atoi(env_kl) : SPEC_KMAX;
     if (s->k_long < 1 || s->k_long > SPEC_KMAX) s->k_long = SPEC_KMAX;
     s->k_cap = -1;
+    s->qwen_arch = 0;
+    s->qwen_adaptive = 0;
+    s->qwen_phase = QWEN_PHASE_CAL_SINGLE;
+    s->qwen_probe_left = QWEN_CAL_SINGLE_STEPS;
+    s->qwen_enabled = 0;
+    s->qwen_single_valid = 0;
+    s->qwen_spec_valid = 0;
+    s->qwen_single_spt = 0.0;
+    s->qwen_spec_spt = 0.0;
+    s->qwen_cal_t = 0.0;
+    s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0;
+    s->qwen_win_n = 0;
+    s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+    s->qwen_bypass = 0;
+    s->qwen_switches = 0;
+}
+
+static int spec_drafter_active(void) {
+    return dflash_active() || inkling2_dspark_active();
+}
+
+static int spec_drafter_draft(int32_t t, int pos, int k_req, int32_t *out) {
+    if (inkling2_dspark_active()) return inkling2_dspark_draft(t, pos, k_req, out);
+    return dflash_draft(t, pos, k_req, out);
+}
+
+static void spec_drafter_commit_stage(int n_keep, int pos0) {
+    if (inkling2_dspark_active()) inkling2_dspark_commit_stage(n_keep, pos0, 0);
+    else if (dflash_active()) dflash_commit_stage(n_keep, pos0);
 }
 
 // Qwen: speculation is lossless only through the engine's exact two-token verify. Without it
 // (TUFF_GRAPHS=0, TUFF_EXACT=1, TUFF_GPU_ROUTER=1, TUFF_QWEN_BITID=1, ...) the batch path's
 // numerics differ from plain decode, so speculation is switched off rather than run lossy.
 static void spec_set_engine_cap(spec_t *s, tuff_arch_t arch, void *eng) {
+    if (arch == TUFF_ARCH_INKLING2_LOOP) {
+        if (inkling2_dspark_active()) {
+            const char *ek = getenv("INKLING2_SPEC_K");
+            if (ek && ek[0]) {
+                int k = atoi(ek);
+                if (k < 1) k = 1;
+                if (k > SPEC_KMAX) k = SPEC_KMAX;
+                s->k_cap = k;
+                s->k_fixed = k;
+                s->ink_adapt = 0;
+                if (s->kmax < k) s->kmax = k;
+            } else {
+                const char *ea = getenv("INKLING2_ADAPT_K");
+                int adapt = (ea && ea[0] && strcmp(ea, "0") == 0) ? 0 : 1;
+                if (adapt) {
+                    const char *emk = getenv("INKLING2_ADAPT_MAX_K");
+                    int adapt_mk = (emk && emk[0]) ? atoi(emk) : 4;
+                    if (adapt_mk < 1) adapt_mk = 1;
+                    if (adapt_mk > SPEC_KMAX) adapt_mk = SPEC_KMAX;
+                    s->ink_adapt = 1;
+                    s->k_cap = adapt_mk;
+                    s->k_fixed = 0;
+                    if (s->kmax < adapt_mk) s->kmax = adapt_mk;
+                    if (!s->ink_policy) {
+                        s->ink_policy = (inkling2_spec_policy_t*)calloc(1, sizeof(inkling2_spec_policy_t));
+                    }
+                    if (s->ink_policy) {
+                        inkling2_spec_policy_init(s->ink_policy, adapt_mk);
+                    } else {
+                        // OOM fallback: deterministic fixed K=1
+                        s->ink_adapt = 0;
+                        s->k_cap = 1;
+                        s->k_fixed = 1;
+                    }
+                } else {
+                    s->ink_adapt = 0;
+                    s->k_cap = 1;
+                    s->k_fixed = 1;
+                }
+            }
+        }
+        return;
+    }
     if (arch != TUFF_ARCH_QWEN35MOE) return;
+    s->qwen_arch = 1;
     static int warned = 0;
-    if (engine_exact_verify_available((const engine_t*)eng)) { s->k_cap = dflash_active() ? 3 : 1; return; }
+    if (engine_exact_verify_available((const engine_t*)eng)) {
+        s->k_cap = dflash_active() ? 3 : 1;
+        // Adaptive DFlash profitability policy: only Qwen-MoE with the DFlash drafter, exact verify and free k.
+        s->qwen_adaptive = (s->qwen_arch && s->k_cap > 0 && dflash_active() && s->k_fixed == 0);
+        return;
+    }
     s->k_cap = 0;
+    s->qwen_adaptive = 0;
     if (!warned) {
         fprintf(stderr, "[Tuff] spec: exact verify unavailable in this configuration; speculation disabled (output stays lossless)\n");
         warned = 1;
@@ -471,10 +636,30 @@ static void spec_begin_run(spec_t *s, void *eng) {
     const char *env_kl = getenv("TUFF_LONG_BLOCK");
     s->k_long = (env_kl && env_kl[0]) ? atoi(env_kl) : SPEC_KMAX;
     if (s->k_long < 1 || s->k_long > SPEC_KMAX) s->k_long = SPEC_KMAX;
+    // Fresh timing evidence for every run: a previous prompt/engine never calibrates this one. The architecture
+    // marker and the adaptive-policy scope come from spec_set_engine_cap (which runs after this reset).
+    s->qwen_phase = QWEN_PHASE_CAL_SINGLE;
+    s->qwen_probe_left = QWEN_CAL_SINGLE_STEPS;
+    s->qwen_enabled = 0;
+    s->qwen_single_valid = 0;
+    s->qwen_spec_valid = 0;
+    s->qwen_single_spt = 0.0;
+    s->qwen_spec_spt = 0.0;
+    s->qwen_cal_t = 0.0;
+    s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0;
+    s->qwen_win_n = 0;
+    s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+    s->qwen_bypass = 0;
+    s->qwen_switches = 0;
+    s->ink_adapt = 0;
+    if (s->ink_policy) inkling2_spec_policy_reset(s->ink_policy);
 }
 
 static void spec_push(spec_t *s, int32_t t) {
     if (s->n_hist < s->cap) s->hist[s->n_hist++] = t;
+    if (s->ink_adapt && s->ink_policy) inkling2_suffix_observe(s->ink_policy, &t, 1);
 }
 
 static int spec_bucket(int ml) {
@@ -563,6 +748,167 @@ static int spec_choose_k(const spec_t *s, int dl, int b) {
     return best;
 }
 
+// --- Qwen-MoE DFlash profitability policy ---------------------------------------------------------------------
+// The policy measures both schedules end to end in seconds per emitted token: one ordinary forward_token step
+// (including the DFlash tap collection and single-position commit it already performs) versus one full-capacity
+// DFlash step (draft + exact verify + accepted-stage commit + rollback). It is the only thing that decides whether
+// a step drafts; the drafter itself stays loaded and its tap/commit state stays consistent in both schedules.
+
+// Start a calibration/probe phase: the per-phase accumulators and the probe cadence start empty, and a partially
+// filled speculative window never straddles a probe.
+static void spec_qwen_start_phase(spec_t *s, int phase, int samples) {
+    s->qwen_phase = phase;
+    s->qwen_probe_left = samples;
+    s->qwen_cal_t = 0.0; s->qwen_cal_n = 0;
+    s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+    s->qwen_since_probe = 0;
+}
+
+// Record a policy decision; every transition counts as a switch (including the initial calibration verdict).
+static void spec_qwen_decide(spec_t *s, int on) {
+    on = on ? 1 : 0;
+    if (s->qwen_enabled != on) { s->qwen_enabled = on; s->qwen_switches++; }
+}
+
+// Gate, evaluated BEFORE drafting: returns 1 when this step runs the speculative verify path, 0 when it runs the
+// ordinary forward instead (adaptive bypass). *sample = the step's full-step duration feeds a policy timing sample;
+// *full = the whole configured verify capacity fits in the remaining output/context room (the only shape used as a
+// speculative timing sample).
+static int spec_qwen_gate(spec_t *s, int kcap, int *sample, int *full) {
+    *sample = 0;
+    *full = s->k_cap > 0 && kcap >= s->k_cap;
+    switch (s->qwen_phase) {
+    case QWEN_PHASE_CAL_SINGLE:
+    case QWEN_PHASE_PROBE_SINGLE:
+        *sample = 1;
+        s->qwen_probe_left--;
+        return 0;
+    case QWEN_PHASE_CAL_SPEC:
+    case QWEN_PHASE_PROBE_SPEC:
+        if (!*full) {   // no room left for a full-capacity sample: finish through ordinary decode, never extend
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_probe_left = 0;
+            s->qwen_since_probe = 0;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+            return 0;
+        }
+        *sample = 1;
+        s->qwen_probe_left--;
+        return 1;
+    default:   // QWEN_PHASE_READY
+        if (s->qwen_enabled) {
+            if (s->qwen_since_probe >= QWEN_PROBE_TOKENS) {   // periodic single-token probe
+                spec_qwen_start_phase(s, QWEN_PHASE_PROBE_SINGLE, QWEN_PROBE_SINGLE);
+                s->qwen_probe_left--;
+                *sample = 1;
+                return 0;
+            }
+            *sample = *full;
+            return (*full || kcap > 0) ? 1 : 0;   // a tail-shortened draft is allowed but is not a timing sample
+        }
+        if (s->qwen_since_probe >= QWEN_PROBE_TOKENS) {   // bypass mode: periodic speculative probe
+            if (*full) {
+                spec_qwen_start_phase(s, QWEN_PHASE_PROBE_SPEC, QWEN_PROBE_SPEC);
+                s->qwen_probe_left--;   // this step is the probe's first speculative sample
+                *sample = 1;
+                return 1;
+            }
+            s->qwen_since_probe = 0;   // no room to probe: stay bypassed
+            return 0;
+        }
+        *sample = 1;   // bypassed ordinary step: feeds the single-token estimate
+        if (*full) s->qwen_bypass++;
+        return 0;
+    }
+}
+
+// Fold a finished adaptive step into the policy state: timing accumulation, phase transitions and the enable/disable
+// verdicts. `spec` = the step ran the verify path, `sample` = its duration is a policy timing sample, `emitted` = the
+// tokens actually committed (m + 1 for a speculative step) and `sec` = the dedicated full-step duration.
+static void spec_qwen_fold(spec_t *s, int spec, int sample, int emitted, double sec) {
+    if (emitted < 1) emitted = 1;
+    const double spt = sec > 0.0 ? sec / (double)emitted : 0.0;
+    switch (s->qwen_phase) {
+    case QWEN_PHASE_CAL_SINGLE:
+        if (sample && !spec) { s->qwen_cal_t += sec; s->qwen_cal_n += (unsigned long long)emitted; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_cal_t > 0.0 && s->qwen_cal_n > 0) {
+                s->qwen_single_spt = s->qwen_cal_t / (double)s->qwen_cal_n;
+                s->qwen_single_valid = 1;
+            }
+            spec_qwen_start_phase(s, QWEN_PHASE_CAL_SPEC, QWEN_CAL_SPEC_STEPS);
+        }
+        break;
+    case QWEN_PHASE_CAL_SPEC:
+        if (sample && spec) { s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                s->qwen_spec_spt = s->qwen_win_t / (double)s->qwen_win_n;
+                s->qwen_spec_valid = 1;
+            }
+            spec_qwen_decide(s, s->qwen_single_valid && s->qwen_spec_valid &&
+                                s->qwen_spec_spt <= (1.0 - QWEN_CAL_MARGIN) * s->qwen_single_spt);
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+            s->qwen_since_probe = 0;
+        }
+        break;
+    case QWEN_PHASE_PROBE_SINGLE:
+        if (sample && !spec) { s->qwen_cal_t += sec; s->qwen_cal_n += (unsigned long long)emitted; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_cal_t > 0.0 && s->qwen_cal_n > 0) {
+                const double x = s->qwen_cal_t / (double)s->qwen_cal_n;
+                if (s->qwen_single_valid) s->qwen_single_spt += QWEN_EMA_WINDOW * (x - s->qwen_single_spt);
+                else { s->qwen_single_spt = x; s->qwen_single_valid = 1; }
+            }
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_cal_t = 0.0; s->qwen_cal_n = 0;
+        }
+        break;
+    case QWEN_PHASE_PROBE_SPEC:
+        if (sample && spec) { s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++; }
+        if (s->qwen_probe_left <= 0) {
+            if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                const double x = s->qwen_win_t / (double)s->qwen_win_n;
+                if (s->qwen_spec_valid) s->qwen_spec_spt += QWEN_EMA_WINDOW * (x - s->qwen_spec_spt);
+                else { s->qwen_spec_spt = x; s->qwen_spec_valid = 1; }
+            }
+            spec_qwen_decide(s, s->qwen_single_valid && s->qwen_spec_valid &&
+                                s->qwen_spec_spt < QWEN_ENABLE_RATIO * s->qwen_single_spt);
+            s->qwen_phase = QWEN_PHASE_READY;
+            s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+        }
+        break;
+    default:   // QWEN_PHASE_READY
+        if (spec) {
+            if (sample) {
+                s->qwen_win_t += sec; s->qwen_win_n += (unsigned long long)emitted; s->qwen_win_steps++;
+                if (s->qwen_win_steps >= QWEN_WINDOW_STEPS) {
+                    if (s->qwen_win_t > 0.0 && s->qwen_win_n > 0) {
+                        const double x = s->qwen_win_t / (double)s->qwen_win_n;
+                        if (s->qwen_spec_valid) s->qwen_spec_spt += QWEN_EMA_WINDOW * (x - s->qwen_spec_spt);
+                        else { s->qwen_spec_spt = x; s->qwen_spec_valid = 1; }
+                    }
+                    s->qwen_win_t = 0.0; s->qwen_win_n = 0; s->qwen_win_steps = 0;
+                    if (s->qwen_enabled && s->qwen_single_valid && s->qwen_spec_valid &&
+                        s->qwen_spec_spt > QWEN_DISABLE_RATIO * s->qwen_single_spt) {
+                        spec_qwen_decide(s, 0);   // verification stopped paying
+                        s->qwen_since_probe = 0;
+                    }
+                }
+            }
+            if (s->qwen_enabled) s->qwen_since_probe += emitted;
+        } else if (s->qwen_enabled) {
+            s->qwen_since_probe += emitted;   // tail ordinary step while enabled: not a probe
+        } else {
+            if (s->qwen_single_valid) s->qwen_single_spt += QWEN_EMA_SINGLE * (spt - s->qwen_single_spt);
+            else { s->qwen_single_spt = spt; s->qwen_single_valid = 1; }
+            s->qwen_since_probe += emitted;
+        }
+        break;
+    }
+}
+
 // One decoding step from token t at position pos with rem >= 1 tokens still wanted. Writes 1..rem tokens to out
 // (out[0] follows t); the state afterwards is "t and out[0..n-2] processed", out[n-1] is the next input token.
 static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
@@ -590,10 +936,82 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     if (kcap > s->ctx - 1 - pos) kcap = s->ctx - 1 - pos;
     int32_t d[SPEC_KMAX];
     int ml = 0, dl = 0, k = 0, b = 0;
-    if (kcap > 0 && (dflash_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
-        if (dflash_active()) {   // DFlash2 block drafter (Qwen): always has a draft
+    // Qwen-MoE adaptive DFlash policy: pick ordinary vs speculative BEFORE the draft branch and start the dedicated
+    // full-step timer here, so a speculative sample covers draft + verify + accepted-stage commit + rollback.
+    const int qwen_adaptive = s->qwen_adaptive;
+    int qwen_spec = 0, qwen_sample = 0, qwen_full = 0;
+    double qwen_t0 = 0.0;
+    // Inkling-2 H74 adaptive policy state for this step.
+    const int ink_adapt = (s->ink_adapt && s->ink_policy != NULL);
+    int ink_use_suffix = 0;
+    int ink_suf_match_len = 0;
+    int ink_draft_steps = 0;
+    int ink_conf_valid = 0;
+    float ink_draft_ms = 0.0f;
+    float ink_confs[SPEC_KMAX];
+
+    if (qwen_adaptive) {
+        qwen_spec = spec_qwen_gate(s, kcap, &qwen_sample, &qwen_full);
+        qwen_t0 = omp_get_wtime();
+    }
+    if (qwen_adaptive) {
+        if (qwen_spec) {   // DFlash2 drafter + exact verifier; the downstream path below is unchanged
+            dl = dflash_draft(t, pos, kcap, d);
+            k = dl;
+            ml = 6;
+            // Only a draft that used the whole configured capacity may time the policy; a shortened or empty draft
+            // still runs (losslessly) but is dropped from the estimate instead of corrupting it.
+            if (qwen_sample && (dl <= 0 || (qwen_full && dl != kcap))) qwen_sample = 0;
+        }
+    } else if (ink_adapt) {
+        if (kcap > 0) {
+            inkling2_spec_policy_t *pol = s->ink_policy;
+            pol->step_max_k = kcap;
+            int32_t suf_toks[SPEC_KMAX];
+            const int suf_len = inkling2_suffix_propose(pol, t, NULL, 0, suf_toks, kcap);
+            ink_suf_match_len = pol->suffix.last_match_len;
+            const int k_plan = inkling2_spec_policy_choose_k(pol, suf_len > 0, suf_len, &ink_use_suffix);
+            if (k_plan <= 0) {
+                k = 0;
+                if (suf_len > 0) s->no_spec_with_draft++;
+            } else if (ink_use_suffix) {
+                k = k_plan < suf_len ? k_plan : suf_len;
+                for (int i = 0; i < k; ++i) d[i] = suf_toks[i];
+                ml = 6;
+            } else {
+                const float stop_thresh = inkling2_spec_policy_stop_threshold(pol);
+                const double dt0 = omp_get_wtime();
+                dl = inkling2_dspark_draft_ex(t, pos, k_plan, d, ink_confs,
+                                              (stop_thresh > 0.0f) ? &stop_thresh : NULL);
+                ink_draft_ms = (float)((omp_get_wtime() - dt0) * 1e3);
+                ink_draft_steps = dl;
+                ink_conf_valid = dl;
+                if (dl > 0 && dl < k_plan) pol->early_stops++;
+
+                // Extend past DSpark's accepted prefix when context repeats identically.
+                if (dl > 0 && dl < kcap && suf_len > dl &&
+                    memcmp(d, suf_toks, (size_t)dl * sizeof(int32_t)) == 0) {
+                    const float q_suf = inkling2_spec_policy_suffix_rate(pol, ink_suf_match_len);
+                    for (int j = dl; j < suf_len; ++j) {
+                        d[j] = suf_toks[j];
+                        ink_confs[j] = q_suf;
+                    }
+                    dl = suf_len;
+                }
+
+                if (dl > 0) {
+                    k = inkling2_spec_policy_pick_verified_k(pol, ink_confs, dl);
+                    if (k == 0) s->no_spec_with_draft++;
+                } else {
+                    k = 0;
+                }
+                ml = 6;
+            }
+        }
+    } else if (kcap > 0 && (spec_drafter_active() || g_spec_cost_measured || s->k_fixed || is_copying || s->n_single >= 8)) {   // static table: calibrate m1 on 8 single steps first
+        if (spec_drafter_active()) {   // DFlash2 / DSpark block drafter: always has a draft
             const int k_req = (s->k_fixed && s->k_fixed < kcap) ? s->k_fixed : kcap;
-            dl = dflash_draft(t, pos, k_req, d);
+            dl = spec_drafter_draft(t, pos, k_req, d);
             k = dl;
             ml = 6;
         } else {
@@ -628,14 +1046,19 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
             fprintf(stderr, "[Tuff] FATAL: engine_forward_token failed at position %d\n", pos);
             job_exit(3);
         }
+        const float verify_ms = (float)((omp_get_wtime() - t0) * 1e3);
         spec_push(s, out[0]);
-        if (!s->k_fixed) {
+        if (ink_adapt) {
+            inkling2_spec_policy_observe(s->ink_policy, 0, 0, 0, 0,
+                                         ink_draft_steps, ink_draft_ms, verify_ms, NULL, 0);
+        } else if (!s->k_fixed && !qwen_adaptive) {
             const double x = (omp_get_wtime() - t0) / g_spec_cost[1];
             if (!g_spec_cost_measured && s->n_single == 0) s->m1 = x;   // static table is in nominal units: adopt the first reading
             else { const double a = s->n_single < 19 ? 1.0 / (double)(s->n_single + 1) : 0.05; s->m1 += a * (x - s->m1); }
             if (s->m1 < 1e-9) s->m1 = 1e-9;   // the policy divides by it
             s->n_single++;
         }
+        if (qwen_adaptive) spec_qwen_fold(s, 0, qwen_sample, 1, omp_get_wtime() - qwen_t0);
         return 1;
     }
     int32_t toks[SPEC_KMAX + 1], am[SPEC_KMAX + 1];
@@ -648,19 +1071,23 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     int m = 0;
     while (m < k && d[m] == am[m]) m++;
     for (int i = 0; i <= m; ++i) { out[i] = am[i]; spec_push(s, am[i]); }
-    if (dflash_active()) dflash_commit_stage(m + 1, pos);
+    if (spec_drafter_active()) spec_drafter_commit_stage(m + 1, pos);
     if (m < k && vt->engine_rollback(s->eng, m + 1) != 0) {
         fprintf(stderr, "[Tuff] FATAL: speculative engine_rollback(%d) failed at position %d\n", m + 1, pos);
         job_exit(1);
     }
+    const double dt = omp_get_wtime() - t0;
     // Phase Q3: Track full block acceptance streak
     if (k > 0 && m == k) {
         s->copy_full_accept_streak++;
     } else {
         s->copy_full_accept_streak = 0;
     }
-    if (!s->k_fixed) {
-        const double dt = omp_get_wtime() - t0;
+    if (ink_adapt) {
+        inkling2_spec_policy_observe(s->ink_policy, k, m, ink_use_suffix, ink_suf_match_len,
+                                     ink_draft_steps, ink_draft_ms, (float)(dt * 1e3),
+                                     ink_use_suffix ? NULL : ink_confs, ink_conf_valid);
+    } else if (!s->k_fixed && !qwen_adaptive) {
         s->mb = 0.8 * s->mb + 0.2 * (dt / (g_spec_cost[k + 1] * s->m1));
         s->gain += (double)(m + 1) * g_spec_cost[1] * s->m1 - dt;
     }
@@ -668,6 +1095,8 @@ static int spec_step(spec_t *s, int32_t t, int pos, int rem, int32_t *out) {
     s->accepted += (unsigned)m;
     s->acc[b] = s->acc[b] * SPEC_DECAY + m;
     s->att[b] = s->att[b] * SPEC_DECAY + m + (m < k ? 1 : 0);
+    // Adaptive policy: m + 1 is the token count actually emitted; the sample is the whole draft+verify+commit step.
+    if (qwen_adaptive) spec_qwen_fold(s, 1, qwen_sample, m + 1, omp_get_wtime() - qwen_t0);
     return m + 1;
 }
 
@@ -677,7 +1106,23 @@ static void spec_print_stats(const spec_t *s, unsigned long long tokens) {
             s->steps, s->drafted, s->accepted, s->drafted ? 100.0 * (double)s->accepted / (double)s->drafted : 0.0,
             s->steps ? (double)tokens / (double)s->steps : 0.0, s->no_spec_with_draft);
     for (int k = 0; k <= s->kmax; ++k) fprintf(stderr, " k%d=%llu", k, s->hist_k[k]);
-    if (!s->k_fixed) fprintf(stderr, " | live cost scale single=%.3f batch/single=%.2f, net gain %.1f ms, loss-guard skips %llu", s->m1, s->mb, s->gain * 1e3, s->guarded);
+    if (s->ink_adapt && s->ink_policy) {
+        const inkling2_spec_policy_t *pol = s->ink_policy;
+        fprintf(stderr, " | H74 adaptive: T(1)=%.2f ms, draft=%.2f ms/step, suffix=%llu steps (%llu/%llu acc), early_stops=%llu, probes=%llu, k0_skips=%llu",
+                inkling2_spec_policy_verify_ms(pol, 1), pol->draft_ms,
+                pol->suffix_chosen, pol->suffix_accepted, pol->suffix_drafted,
+                pol->early_stops, pol->probe_count, pol->plain_skips);
+    } else if (s->qwen_adaptive) {
+        char single[80], spec[80];
+        if (s->qwen_single_valid) snprintf(single, sizeof(single), "%.2f ms/emitted token", s->qwen_single_spt * 1e3);
+        else snprintf(single, sizeof(single), "unavailable (calibration incomplete)");
+        if (s->qwen_spec_valid) snprintf(spec, sizeof(spec), "%.2f ms/emitted token", s->qwen_spec_spt * 1e3);
+        else snprintf(spec, sizeof(spec), "unavailable (calibration incomplete)");
+        fprintf(stderr, " | adaptive DFlash policy: %s, measured single %s, speculative %s, adaptive bypasses %llu, policy switches %llu",
+                s->qwen_enabled ? "ENABLED" : "BYPASSED", single, spec, s->qwen_bypass, s->qwen_switches);
+    } else if (!s->k_fixed) {
+        fprintf(stderr, " | live cost scale single=%.3f batch/single=%.2f, net gain %.1f ms, loss-guard skips %llu", s->m1, s->mb, s->gain * 1e3, s->guarded);
+    }
     fprintf(stderr, "\n");
 }
 
@@ -717,6 +1162,14 @@ typedef struct job_cfg {
     int g_spec_mtp, g_spec_draft, g_spec_draft_len, g_spec_ngram_n, g_spec_ngram_min;
     // job-only options (--jobs mode)
     const char *jobs_path, *out_path, *err_path, *status_path;
+    // Plato key capture & residual injection modes
+    const char *plato_extract_jobs, *plato_extract_hidden, *plato_extract_eval;
+    const char *plato_swap_spec, *plato_swap_vecs, *plato_swap_eval;
+    const char *plato_tok_in, *plato_tok_out;
+    const char *plato_fs_extract_seqs, *plato_fs_extract_hidden, *plato_fs_extract_ppl;
+    int plato_fs_extract_layer;
+    const char *plato_fs_eval_seqs, *plato_fs_eval_vecs, *plato_fs_eval_ppl;
+    int plato_fs_eval_layer;
     // derived by job_prepare()
     tuff_arch_t arch;
     const engine_vtable_t *vtable;
@@ -800,18 +1253,23 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
         } else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) {
             cfg->n_runs = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dflash") == 0 && i + 1 < argc) {
-            setenv("TUFF_DFLASH", argv[++i], 1);   // read by gpu_prepare (before the expert pool is sized)
+            const char *dfp = argv[++i];
+            setenv("TUFF_DFLASH", dfp, 1);   // read by gpu_prepare (before the expert pool is sized)
+            setenv("TUFF_DSPARK", dfp, 1);
         } else if (strcmp(argv[i], "--spec-draft-model") == 0 && i + 1 < argc) {
             cfg->spec_explicit = true;
             cfg->spec_draft_model = argv[++i];
             cfg->spec_mtp_mode = true;
             cfg->g_spec_mtp = 1;
             cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+            setenv("TUFF_QWEN4_CKPTS", "1", 0);
         } else if (strcmp(argv[i], "--spec-mtp") == 0) {
             cfg->spec_explicit = true;
             cfg->spec_mtp_mode = true;
             cfg->g_spec_mtp = 1;
             if (cfg->g_spec_draft == SPEC_DRAFT_NONE) cfg->g_spec_draft = SPEC_DRAFT_NGRAM;   // the pre-opt-in default
+            setenv("TUFF_QWEN4_MTP", "1", 0);
+            setenv("TUFF_QWEN4_CKPTS", "1", 0);
         } else if (strncmp(argv[i], "--spec-draft=", 13) == 0) {
             cfg->spec_explicit = true;
             cfg->spec_mtp_mode = true;
@@ -820,12 +1278,18 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_ngram_requested = (strcmp(s, "ngram") == 0);
             if (strcmp(s, "ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "ngram+mtp") == 0 || strcmp(s, "mtp+ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "mtp") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "external") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0 || strcmp(s, "0") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NONE;
                 cfg->spec_mtp_mode = false;
@@ -848,12 +1312,18 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_ngram_requested = (strcmp(s, "ngram") == 0);
             if (strcmp(s, "ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "ngram+mtp") == 0 || strcmp(s, "mtp+ngram") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NGRAM_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "mtp") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_MTP;
+                setenv("TUFF_QWEN4_MTP", "1", 0);
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "external") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_EXTERNAL;
+                setenv("TUFF_QWEN4_CKPTS", "1", 0);
             } else if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0 || strcmp(s, "0") == 0) {
                 cfg->g_spec_draft = SPEC_DRAFT_NONE;
                 cfg->spec_mtp_mode = false;
@@ -903,6 +1373,27 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
         } else if (strcmp(argv[i], "--dump-logits") == 0) {
             fprintf(stderr, "Error: --dump-logits requires a path argument\n");
             print_usage(argv[0]);
+        } else if (strcmp(argv[i], "--plato-extract") == 0 && i + 3 < argc) {
+            cfg->plato_extract_jobs = argv[++i];
+            cfg->plato_extract_hidden = argv[++i];
+            cfg->plato_extract_eval = argv[++i];
+        } else if (strcmp(argv[i], "--plato-swap") == 0 && i + 3 < argc) {
+            cfg->plato_swap_spec = argv[++i];
+            cfg->plato_swap_vecs = argv[++i];
+            cfg->plato_swap_eval = argv[++i];
+        } else if (strcmp(argv[i], "--plato-tokenize") == 0 && i + 2 < argc) {
+            cfg->plato_tok_in = argv[++i];
+            cfg->plato_tok_out = argv[++i];
+        } else if (strcmp(argv[i], "--plato-fs-extract") == 0 && i + 4 < argc) {
+            cfg->plato_fs_extract_seqs = argv[++i];
+            cfg->plato_fs_extract_layer = atoi(argv[++i]);
+            cfg->plato_fs_extract_hidden = argv[++i];
+            cfg->plato_fs_extract_ppl = argv[++i];
+        } else if (strcmp(argv[i], "--plato-fs-eval") == 0 && i + 4 < argc) {
+            cfg->plato_fs_eval_seqs = argv[++i];
+            cfg->plato_fs_eval_layer = atoi(argv[++i]);
+            cfg->plato_fs_eval_vecs = argv[++i];
+            cfg->plato_fs_eval_ppl = argv[++i];
         } else if (strncmp(argv[i], "--kv-quant=", 11) == 0) {
             const char *s = argv[i] + 11;
             if (strcmp(s, "f32") == 0 || strcmp(s, "fp32") == 0) {
@@ -988,7 +1479,10 @@ static int job_prepare(job_cfg_t *cfg) {
     }
 
     if (!cfg->prompt_specified && !cfg->inspect_mode && !cfg->bench_dense_batch &&
-        !cfg->dump_tokens_mode && !cfg->dump_logits_path && !cfg->teacher_force_path) {
+        !cfg->dump_tokens_mode && !cfg->dump_logits_path && !cfg->teacher_force_path &&
+        !cfg->plato_extract_jobs && !cfg->plato_swap_spec &&
+        !cfg->plato_tok_in &&
+        !cfg->plato_fs_extract_seqs && !cfg->plato_fs_eval_seqs) {
         cfg->chat_mode = true;
     }
 
@@ -1036,7 +1530,10 @@ static int job_prepare(job_cfg_t *cfg) {
     // for greedy generation when the DFlash2 drafter GGUF is present (falls back to n-gram spec
     // otherwise). --no-spec / any --spec-* flag overrides; TUFF_NO_SPEC=1 or --dflash none too.
     if (cfg->arch == TUFF_ARCH_QWEN35MOE && !cfg->spec_explicit && !getenv("TUFF_NO_SPEC") &&
-        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode) {
+        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode &&
+        !cfg->plato_extract_jobs && !cfg->plato_swap_spec &&
+        !cfg->plato_tok_in &&
+        !cfg->plato_fs_extract_seqs && !cfg->plato_fs_eval_seqs) {
         if (!tuff_exact() && !getenv("TUFF_DFLASH")) {
             const char *def_df = "/run/media/nii/pohjola/models/incoai/Qwen3.6-35B-A3B-DFlash2/Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf";
             if (access(def_df, R_OK) == 0) setenv("TUFF_DFLASH", def_df, 0);
@@ -1046,6 +1543,26 @@ static int job_prepare(job_cfg_t *cfg) {
         cfg->g_spec_mtp = 1;
         cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
         cfg_apply_globals(cfg);
+    }
+
+    // Inkling2: lossless DSpark speculation is the default for greedy generation when the DSpark
+    // drafter GGUF is present. --no-spec / any --spec-* flag overrides; TUFF_NO_SPEC=1 or --dflash none too.
+    if (cfg->arch == TUFF_ARCH_INKLING2_LOOP && !cfg->spec_explicit && !getenv("TUFF_NO_SPEC") &&
+        cfg->sampler_params.temp <= 0.0f && !cfg->teacher_force_path && !cfg->dump_logits_path && !cfg->chat_mode) {
+        if (!tuff_exact() && !getenv("TUFF_DSPARK") && !getenv("TUFF_DFLASH")) {
+            const char *def_ds = "/run/media/nii/pohjola/models/unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf";
+            if (access(def_ds, R_OK) == 0) setenv("TUFF_DSPARK", def_ds, 0);
+        }
+        const char *ds_env = getenv("TUFF_DSPARK");
+        const char *df_env = getenv("TUFF_DFLASH");
+        if ((ds_env && ds_env[0] && strcmp(ds_env, "none") != 0) ||
+            (df_env && df_env[0] && strcmp(df_env, "none") != 0)) {
+            cfg->spec_ngram_requested = true;
+            cfg->spec_mtp_mode = true;
+            cfg->g_spec_mtp = 1;
+            cfg->g_spec_draft = SPEC_DRAFT_NGRAM;
+            cfg_apply_globals(cfg);
+        }
     }
 
     // The LFM2.5 engines decode greedily only (the sampler is stored but never consulted).
@@ -1162,6 +1679,449 @@ static void unload_model(loaded_model_t *lm) {
 }
 
 
+static void plato_eval_logits(const float *logits, uint32_t V, int32_t target_id,
+                              int *top1_hit, int *top5_hit, double *logp, int32_t *top1_id) {
+    float top5_val[5] = { -1e30f, -1e30f, -1e30f, -1e30f, -1e30f };
+    int32_t top5_idx[5] = { -1, -1, -1, -1, -1 };
+    float max_v = -1e30f;
+    for (uint32_t v = 0; v < V; ++v) {
+        float x = logits[v];
+        if (x > max_v) max_v = x;
+        if (x > top5_val[4]) {
+            int pos = 4;
+            while (pos > 0 && x > top5_val[pos - 1]) {
+                top5_val[pos] = top5_val[pos - 1];
+                top5_idx[pos] = top5_idx[pos - 1];
+                pos--;
+            }
+            top5_val[pos] = x;
+            top5_idx[pos] = (int32_t)v;
+        }
+    }
+    double sum_exp = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+        sum_exp += exp((double)logits[v] - (double)max_v);
+    }
+    double lse = (double)max_v + log(sum_exp);
+    *top1_id = top5_idx[0];
+    *top1_hit = (top5_idx[0] == target_id) ? 1 : 0;
+    int hit5 = 0;
+    for (int k = 0; k < 5; ++k) if (top5_idx[k] == target_id) hit5 = 1;
+    *top5_hit = hit5;
+    *logp = (target_id >= 0 && (uint32_t)target_id < V) ? ((double)logits[target_id] - lse) : -1e9;
+}
+
+static void plato_get_dims(const job_cfg_t *cfg, void *model, uint32_t *n_layers_out, uint32_t *dim_out, uint32_t *vocab_out) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) {
+        model_t *m = (model_t*)model;
+        *n_layers_out = m->block_count - m->nextn_predict_layers;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size;
+    } else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) {
+        lfm25_model_t *m = (lfm25_model_t*)model;
+        *n_layers_out = m->block_count;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size;
+    } else {
+        inkling2_model_t *m = (inkling2_model_t*)model;
+        *n_layers_out = m->n_slots;
+        *dim_out = m->embedding_length;
+        *vocab_out = m->vocab_size_unpadded;
+    }
+}
+
+static void plato_reset_ctx(const job_cfg_t *cfg, void *eng) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_reset_context((engine_t*)eng);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_engine_reset_context((lfm25_engine_t*)eng);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_engine_reset_context((inkling2_engine_t*)eng);
+}
+
+static void plato_set_cap(const job_cfg_t *cfg, int active, float *dst) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_plato_set_capture(active, dst);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_plato_set_capture(active, dst);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_plato_set_capture(active, dst);
+}
+
+static void plato_set_inj(const job_cfg_t *cfg, int layer_0idx, const float *src) {
+    if (cfg->arch == TUFF_ARCH_QWEN35MOE) engine_plato_set_inject(layer_0idx, src);
+    else if (cfg->arch == TUFF_ARCH_LFM2 || cfg->arch == TUFF_ARCH_LFM2MOE) lfm25_plato_set_inject(layer_0idx, src);
+    else if (cfg->arch == TUFF_ARCH_INKLING2_LOOP) inkling2_plato_set_inject(layer_0idx, src);
+}
+
+static int run_plato_extract(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE && cfg->arch != TUFF_ARCH_LFM2 &&
+        cfg->arch != TUFF_ARCH_LFM2MOE && cfg->arch != TUFF_ARCH_INKLING2_LOOP) {
+        fprintf(stderr, "[Plato] ERROR: --plato-extract unsupported arch %d\n", (int)cfg->arch);
+        return 2;
+    }
+    uint32_t n_layers = 0, dim = 0, vocab_size = 0;
+    plato_get_dims(cfg, model, &n_layers, &dim, &vocab_size);
+
+    FILE *fj = fopen(cfg->plato_extract_jobs, "r");
+    FILE *fh = fopen(cfg->plato_extract_hidden, "wb");
+    FILE *fe = fopen(cfg->plato_extract_eval, "w");
+    if (!fj || !fh || !fe) {
+        fprintf(stderr, "[Plato] ERROR: failed to open extract I/O files\n");
+        if (fj) fclose(fj);
+        if (fh) fclose(fh);
+        if (fe) fclose(fe);
+        return 3;
+    }
+    fprintf(fe, "job_idx\ttop1_hit\ttop5_hit\tlogp\ttop1_id\n");
+
+    int ctx_len = cfg->max_context_len < 256 ? cfg->max_context_len : 256;
+    if (ctx_len < 64) ctx_len = 64;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fj); fclose(fh); fclose(fe); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *hidden_buf = (float*)malloc((size_t)n_layers * dim * sizeof(float));
+    char line[4096];
+    int job_idx = 0;
+    double t0 = omp_get_wtime();
+
+    while (fgets(line, sizeof(line), fj)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int subj_pos = (int)strtol(p, &p, 10);
+        int32_t target_id = (int32_t)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks <= 0 || n_toks > 256 || subj_pos <= 0 || subj_pos >= n_toks) {
+            fprintf(stderr, "[Plato] ERROR: invalid extract job %d (subj_pos=%d, n_toks=%d)\n", job_idx, subj_pos, n_toks);
+            free(hidden_buf); vtable->engine_free(eng); fclose(fj); fclose(fh); fclose(fe);
+            return 2;
+        }
+        int32_t toks[256];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        plato_reset_ctx(cfg, eng);
+        int run_len = (target_id >= 0) ? n_toks : (subj_pos + 1);
+        for (int pos = 0; pos < run_len; ++pos) {
+            plato_set_cap(cfg, pos == subj_pos ? 1 : 0, pos == subj_pos ? hidden_buf : NULL);
+            int want_logits = (target_id >= 0 && pos == run_len - 1);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = vtable->engine_forward_token(eng, toks[pos], pos);
+            if (next < 0) { fprintf(stderr, "[Plato] ERROR: forward failed\n"); return 3; }
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) {
+                    fprintf(stderr, "[Plato] ERROR: logit capture failed (%u vs %u)\n", nv, vocab_size);
+                    return 3;
+                }
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, target_id, &h1, &h5, &lp, &t1);
+                fprintf(fe, "%d\t%d\t%d\t%.6f\t%d\n", job_idx, h1, h5, lp, t1);
+            }
+        }
+        plato_set_cap(cfg, 0, NULL);
+        if (fwrite(hidden_buf, sizeof(float), (size_t)n_layers * dim, fh) != (size_t)n_layers * dim) {
+            fprintf(stderr, "[Plato] ERROR: failed writing hidden_buf\n");
+            return 3;
+        }
+        job_idx++;
+        if (job_idx % 100 == 0) {
+            fprintf(stderr, "[Plato] --plato-extract: %d jobs (%.1fs)\n", job_idx, omp_get_wtime() - t0);
+        }
+    }
+    tuff_logit_capture_enable(0);
+    fprintf(stderr, "[Plato] --plato-extract done: %d jobs in %.2fs\n", job_idx, omp_get_wtime() - t0);
+    free(hidden_buf);
+    vtable->engine_free(eng);
+    fclose(fj); fclose(fh); fclose(fe);
+    return 0;
+}
+
+static int run_plato_swap(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE && cfg->arch != TUFF_ARCH_LFM2 &&
+        cfg->arch != TUFF_ARCH_LFM2MOE && cfg->arch != TUFF_ARCH_INKLING2_LOOP) {
+        fprintf(stderr, "[Plato] ERROR: --plato-swap unsupported arch %d\n", (int)cfg->arch);
+        return 2;
+    }
+    uint32_t n_layers_unused = 0, dim = 0, vocab_size = 0;
+    plato_get_dims(cfg, model, &n_layers_unused, &dim, &vocab_size);
+
+    FILE *fs = fopen(cfg->plato_swap_spec, "r");
+    FILE *fv = fopen(cfg->plato_swap_vecs, "rb");
+    FILE *fe = fopen(cfg->plato_swap_eval, "w");
+    if (!fs || !fv || !fe) {
+        fprintf(stderr, "[Plato] ERROR: failed to open swap I/O files\n");
+        if (fs) fclose(fs);
+        if (fv) fclose(fv);
+        if (fe) fclose(fe);
+        return 3;
+    }
+    char line[4096];
+    if (!fgets(line, sizeof(line), fs)) {
+        fprintf(stderr, "[Plato] ERROR: empty spec file\n");
+        return 2;
+    }
+    char *p = line;
+    int placeholder_pos = (int)strtol(p, &p, 10);
+    int n_toks = (int)strtol(p, &p, 10);
+    if (n_toks <= 0 || n_toks > 256 || placeholder_pos <= 0 || placeholder_pos >= n_toks) {
+        fprintf(stderr, "[Plato] ERROR: invalid header (placeholder_pos=%d, n_toks=%d)\n", placeholder_pos, n_toks);
+        return 2;
+    }
+    int32_t toks[256];
+    for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+    fprintf(fe, "config_id\trow_idx\ttop1_hit\ttop5_hit\tlogp\ttop1_id\n");
+
+    int ctx_len = cfg->max_context_len < 256 ? cfg->max_context_len : 256;
+    if (ctx_len < 64) ctx_len = 64;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fv); fclose(fe); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    int count = 0;
+    double t0 = omp_get_wtime();
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char config_id[128];
+        int row_idx = 0, layer_0idx = -1;
+        int32_t target_id = -1;
+        if (sscanf(line, "%127s %d %d %d", config_id, &row_idx, &layer_0idx, &target_id) != 4) {
+            fprintf(stderr, "[Plato] ERROR: bad swap spec line: %s", line);
+            return 2;
+        }
+        if (fread(vec, sizeof(float), dim, fv) != dim) {
+            fprintf(stderr, "[Plato] ERROR: short read from vecs.f32 at row %d\n", count);
+            return 3;
+        }
+
+        plato_reset_ctx(cfg, eng);
+        for (int pos = 0; pos < n_toks; ++pos) {
+            plato_set_inj(cfg, pos == placeholder_pos ? layer_0idx : -1,
+                          pos == placeholder_pos ? vec : NULL);
+            int want_logits = (pos == n_toks - 1);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = vtable->engine_forward_token(eng, toks[pos], pos);
+            if (next < 0) { fprintf(stderr, "[Plato] ERROR: swap forward failed\n"); return 3; }
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) {
+                    fprintf(stderr, "[Plato] ERROR: swap logit capture failed\n");
+                    return 3;
+                }
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, target_id, &h1, &h5, &lp, &t1);
+                fprintf(fe, "%s\t%d\t%d\t%d\t%.6f\t%d\n", config_id, row_idx, h1, h5, lp, t1);
+            }
+        }
+        plato_set_inj(cfg, -1, NULL);
+        count++;
+        if (count % 500 == 0) {
+            fprintf(stderr, "[Plato] --plato-swap: %d rows (%.1fs)\n", count, omp_get_wtime() - t0);
+        }
+    }
+    tuff_logit_capture_enable(0);
+    fprintf(stderr, "[Plato] --plato-swap done: %d rows in %.2fs\n", count, omp_get_wtime() - t0);
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fv); fclose(fe);
+    return 0;
+}
+
+static int run_plato_fs_extract(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE) {
+        fprintf(stderr, "[PlatoFS] ERROR: requires qwen35moe\n");
+        return 2;
+    }
+    model_t *m = (model_t*)model;
+    uint32_t dim = m->embedding_length;
+    uint32_t vocab_size = m->vocab_size;
+
+    FILE *fs = fopen(cfg->plato_fs_extract_seqs, "r");
+    FILE *fh = fopen(cfg->plato_fs_extract_hidden, "wb");
+    FILE *fp = fopen(cfg->plato_fs_extract_ppl, "w");
+    if (!fs || !fh || !fp) {
+        fprintf(stderr, "[PlatoFS] ERROR: failed opening files\n");
+        if (fs) fclose(fs);
+        if (fh) fclose(fh);
+        if (fp) fclose(fp);
+        return 3;
+    }
+    fprintf(fp, "seq_id\tn_eval\tmean_nll\tppl\ttop1_acc\telapsed_s\n");
+
+    int ctx_len = cfg->max_context_len < 512 ? cfg->max_context_len : 512;
+    if (ctx_len < 128) ctx_len = 128;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fh); fclose(fp); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    char line[16384];
+    double tot_nll = 0.0, tot_time = 0.0;
+    long tot_eval = 0, tot_hits = 0, tot_toks = 0;
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int seq_id = (int)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks < 2 || n_toks > 512) {
+            fprintf(stderr, "[PlatoFS] ERROR: invalid n_toks=%d\n", n_toks);
+            return 2;
+        }
+        int32_t toks[512];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        engine_reset_context((engine_t*)eng);
+        double seq_nll = 0.0;
+        int seq_hits = 0;
+        double t0 = omp_get_wtime();
+
+        for (int pos = 0; pos < n_toks; ++pos) {
+            engine_plato_set_single_capture(cfg->plato_fs_extract_layer, vec);
+            int want_logits = (pos + 1 < n_toks);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = engine_forward_token((engine_t*)eng, toks[pos], pos);
+            if (next < 0) return 3;
+            if (fwrite(vec, sizeof(float), dim, fh) != dim) return 3;
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) return 3;
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, toks[pos + 1], &h1, &h5, &lp, &t1);
+                seq_nll += -lp;
+                seq_hits += h1;
+            }
+        }
+        double dt = omp_get_wtime() - t0;
+        engine_plato_set_single_capture(-1, NULL);
+        int n_eval = n_toks - 1;
+        double mnll = seq_nll / (double)n_eval;
+        fprintf(fp, "%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\n",
+                seq_id, n_eval, mnll, exp(mnll), (double)seq_hits / (double)n_eval, dt);
+        tot_nll += seq_nll;
+        tot_hits += seq_hits;
+        tot_eval += n_eval;
+        tot_toks += n_toks;
+        tot_time += dt;
+    }
+    tuff_logit_capture_enable(0);
+    double g_nll = tot_nll / (double)tot_eval;
+    fprintf(stderr, "[PlatoFS-Extract L%d] toks=%ld eval=%ld PPL=%.4f top1=%.4f time=%.2fs (%.2f tok/s)\n",
+            cfg->plato_fs_extract_layer, tot_toks, tot_eval, exp(g_nll),
+            (double)tot_hits / (double)tot_eval, tot_time, (double)tot_toks / tot_time);
+
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fh); fclose(fp);
+    return 0;
+}
+
+static int run_plato_fs_eval(const engine_vtable_t *vtable, void *model, const job_cfg_t *cfg) {
+    if (cfg->arch != TUFF_ARCH_QWEN35MOE) {
+        fprintf(stderr, "[PlatoFS] ERROR: requires qwen35moe\n");
+        return 2;
+    }
+    model_t *m = (model_t*)model;
+    uint32_t dim = m->embedding_length;
+    uint32_t vocab_size = m->vocab_size;
+
+    FILE *fs = fopen(cfg->plato_fs_eval_seqs, "r");
+    FILE *fv = fopen(cfg->plato_fs_eval_vecs, "rb");
+    FILE *fp = fopen(cfg->plato_fs_eval_ppl, "w");
+    if (!fs || !fv || !fp) {
+        fprintf(stderr, "[PlatoFS] ERROR: failed opening eval files\n");
+        if (fs) fclose(fs);
+        if (fv) fclose(fv);
+        if (fp) fclose(fp);
+        return 3;
+    }
+    fprintf(fp, "seq_id\tn_eval\tmean_nll\tppl\ttop1_acc\telapsed_s\n");
+
+    int ctx_len = cfg->max_context_len < 512 ? cfg->max_context_len : 512;
+    if (ctx_len < 128) ctx_len = 128;
+    void *eng = vtable->engine_init(model, ctx_len);
+    if (!eng) { fclose(fs); fclose(fv); fclose(fp); return 3; }
+    sampler_params_t sp = cfg->sampler_params;
+    sp.temp = 0.0f;
+    vtable->engine_set_sampler(eng, &sp);
+
+    float *vec = (float*)malloc((size_t)dim * sizeof(float));
+    char line[16384];
+    double tot_nll = 0.0, tot_time = 0.0;
+    long tot_eval = 0, tot_hits = 0, tot_toks = 0;
+
+    while (fgets(line, sizeof(line), fs)) {
+        if (line[0] == '\n' || line[0] == '\0' || line[0] == '#') continue;
+        char *p = line;
+        int seq_id = (int)strtol(p, &p, 10);
+        int n_toks = (int)strtol(p, &p, 10);
+        if (n_toks < 2 || n_toks > 512) return 2;
+        int32_t toks[512];
+        for (int i = 0; i < n_toks; ++i) toks[i] = (int32_t)strtol(p, &p, 10);
+
+        engine_reset_context((engine_t*)eng);
+        double seq_nll = 0.0;
+        int seq_hits = 0;
+        double t0 = omp_get_wtime();
+
+        for (int pos = 0; pos < n_toks; ++pos) {
+            if (fread(vec, sizeof(float), dim, fv) != dim) {
+                fprintf(stderr, "[PlatoFS] ERROR: short read vecs\n");
+                return 3;
+            }
+            engine_plato_set_skip_inject(cfg->plato_fs_eval_layer, vec);
+            int want_logits = (pos + 1 < n_toks);
+            tuff_logit_capture_enable(want_logits);
+            int32_t next = engine_forward_token((engine_t*)eng, toks[pos], pos);
+            if (next < 0) return 3;
+            if (want_logits) {
+                uint32_t nv = 0;
+                const float *lg = tuff_logit_capture_take(&nv);
+                if (!lg || nv != vocab_size) return 3;
+                int h1 = 0, h5 = 0;
+                double lp = 0.0;
+                int32_t t1 = -1;
+                plato_eval_logits(lg, vocab_size, toks[pos + 1], &h1, &h5, &lp, &t1);
+                seq_nll += -lp;
+                seq_hits += h1;
+            }
+        }
+        double dt = omp_get_wtime() - t0;
+        engine_plato_set_skip_inject(0, NULL);
+        int n_eval = n_toks - 1;
+        double mnll = seq_nll / (double)n_eval;
+        fprintf(fp, "%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\n",
+                seq_id, n_eval, mnll, exp(mnll), (double)seq_hits / (double)n_eval, dt);
+        tot_nll += seq_nll;
+        tot_hits += seq_hits;
+        tot_eval += n_eval;
+        tot_toks += n_toks;
+        tot_time += dt;
+    }
+    tuff_logit_capture_enable(0);
+    double g_nll = tot_nll / (double)tot_eval;
+    fprintf(stderr, "[PlatoFS-Eval startL=%d] toks=%ld eval=%ld PPL=%.4f top1=%.4f time=%.2fs (%.2f tok/s)\n",
+            cfg->plato_fs_eval_layer, tot_toks, tot_eval, exp(g_nll),
+            (double)tot_hits / (double)tot_eval, tot_time, (double)tot_toks / tot_time);
+
+    free(vec);
+    vtable->engine_free(eng);
+    fclose(fs); fclose(fv); fclose(fp);
+    return 0;
+}
+
 static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     const char *prompt = cfg->prompt;
     const char *system_prompt = cfg->system_prompt;
@@ -1184,6 +2144,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     // path was measured non-deterministic run to run), so the prompt goes token by token unless
     // --prefill-batch / LFM25_PREFILL_BATCH asks for the batch explicitly.
     const int prefill_batch = (cfg->arch == TUFF_ARCH_QWEN35MOE && !cfg->prefill_batch_explicit) ? 1 : cfg->prefill_batch;
+    const bool prefill_batch_explicit = cfg->prefill_batch_explicit;
     const bool tf_rollback = cfg->tf_rollback;
     const tuff_arch_t arch = cfg->arch;
     const int is_lfm = cfg->is_lfm;
@@ -1194,6 +2155,46 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     if (cfg->inspect_mode) {
         vtable->model_print_inspection(model);
         return 0;
+    }
+    if (cfg->plato_tok_in) {
+        tokenizer_t *ptok = tokenizer_init(vtable->model_get_gguf(model));
+        if (!ptok) { fprintf(stderr, "[Plato] ERROR: tokenizer_init failed\n"); return 3; }
+        FILE *fi = fopen(cfg->plato_tok_in, "r");
+        FILE *fo = fopen(cfg->plato_tok_out, "w");
+        if (!fi || !fo) {
+            fprintf(stderr, "[Plato] ERROR: failed to open tokenize I/O files\n");
+            if (fi) fclose(fi);
+            if (fo) fclose(fo);
+            tokenizer_free(ptok);
+            return 3;
+        }
+        char buf[4096];
+        int32_t tids[512];
+        while (fgets(buf, sizeof(buf), fi)) {
+            size_t len = strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+            int n = tokenizer_tokenize(ptok, buf, tids, 512);
+            for (int k = 0; k < n; ++k) {
+                fprintf(fo, "%s%d", k ? " " : "", tids[k]);
+            }
+            fprintf(fo, "\n");
+        }
+        fclose(fi);
+        fclose(fo);
+        tokenizer_free(ptok);
+        return 0;
+    }
+    if (cfg->plato_extract_jobs) {
+        return run_plato_extract(vtable, model, cfg);
+    }
+    if (cfg->plato_swap_spec) {
+        return run_plato_swap(vtable, model, cfg);
+    }
+    if (cfg->plato_fs_extract_seqs) {
+        return run_plato_fs_extract(vtable, model, cfg);
+    }
+    if (cfg->plato_fs_eval_seqs) {
+        return run_plato_fs_eval(vtable, model, cfg);
     }
     if (n_runs < 1 || n_warmup < 0 || n_predict < 1) return 2;   // job_prepare() rejects these already
 
@@ -1474,8 +2475,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         tuff_logit_capture_enable(1);
         int pos = 0;
         int32_t pred_token = prompt_tokens[0];
-        pred_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (pred_token < 0 && is_lfm) job_exit(3);
+        pred_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (pred_token < 0) job_exit(3);
         pos = n_prompt;
 
         tm_mark("prefill (prompt forward, incl. graph capture)");
@@ -1566,8 +2567,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_set_sampler(eng, &sampler_params);
         int pos = 0;
         int32_t curr_token = prompt_tokens[0];
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
 
         // The vector left behind by the last prompt forward is the one that selected the
@@ -1676,8 +2677,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_set_sampler(eng, &sampler_params);
         int pos = 0;
         int32_t curr_token = prompt_tokens[0];
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
         tm_mark("prefill (prompt forward, incl. graph capture)");
         if (lfm_spec) {
@@ -1702,6 +2703,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
             }
             spec_print_stats(&sp, (unsigned long long)(printed - 1));
             free(sp.hist);
+            free(sp.ink_policy);
         } else {
         for (int i = 0; i < n_predict; ++i) {
             printf("%d\n", curr_token);
@@ -1745,7 +2747,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         tm_mark("engine_init");
         if (!eng) {
             fprintf(stderr, "[Tuff] FATAL: engine initialization failed (run %d)\n", run + 1);
-            if (lfm_spec) free(lfm_sp.hist);
+            if (lfm_spec) { free(lfm_sp.hist); free(lfm_sp.ink_policy); }
             if (drafter) drafter_free(drafter);
             free(tok_per_sec);
             tokenizer_free(tok);
@@ -1758,8 +2760,8 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         int32_t *warmup_seq = (int32_t*)malloc((size_t)(n_prompt + n_warmup + 1) * sizeof(int32_t));
         memcpy(warmup_seq, prompt_tokens, (size_t)n_prompt * sizeof(int32_t));
 
-        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, vtable->model_get_vocab_size(model));
-        if (curr_token < 0 && is_lfm) job_exit(3);
+        curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        if (curr_token < 0) job_exit(3);
         pos = n_prompt;
         tm_mark("prefill (prompt forward, incl. graph capture)");
         if (lfm_spec) {
@@ -1814,6 +2816,27 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
                     }
                 }
                 curr_token = out[n - 1];
+                pos += n;
+                n_generated += n;
+                continue;
+            }
+
+            if (spec_mtp_mode && !spec_measure_mode &&
+                (arch == TUFF_ARCH_QWEN4_MOE || arch == TUFF_ARCH_QWEN4EXP_MOE)) {
+                int32_t emitted[4];
+                int d_inc = 0, a_inc = 0;
+                int n = qwen4_engine_spec_step((qwen4_engine_t*)eng, curr_token, pos, emitted, &d_inc, &a_inc);
+                sstat.steps++;
+                sstat.drafted += d_inc;
+                sstat.accepted += a_inc;
+                sstat.tokens_emitted += n;
+                if (run == 0) {
+                    for (int k = 0; k < n - 1; ++k) {
+                        fputs(tokenizer_decode(tok, emitted[k]), stdout);
+                        fflush(stdout);
+                    }
+                }
+                curr_token = emitted[n - 1];
                 pos += n;
                 n_generated += n;
                 continue;
@@ -1885,7 +2908,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         vtable->engine_free(eng);
         tm_mark("engine_free");
     }
-    if (lfm_spec) free(lfm_sp.hist);
+    if (lfm_spec) { free(lfm_sp.hist); free(lfm_sp.ink_policy); }
     if (drafter) drafter_free(drafter);
 
     double mean = 0.0;

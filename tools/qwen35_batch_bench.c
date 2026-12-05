@@ -20,11 +20,15 @@ static double now_s(void) {
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
-static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+// The rates are doubles: sorting them with cmp_int compared their low bytes, so the "median" was an arbitrary round.
+static int cmp_double(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 
 int main(int argc, char **argv) {
     const char *model = NULL;
-    int inv = 0, bench = 0, bench_B = 1, nsteps = 0, ctx = 2048, plen = 24, rounds = 3;
+    int inv = 0, bench = 0, bench_B = 1, nsteps = 0, ctx = 2048, plen = 24, rounds = 3, prefill = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -36,12 +40,39 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ctx")) ctx = atoi(v);
         else if (!strcmp(a, "--prompt-len")) plen = atoi(v);
         else if (!strcmp(a, "--rounds")) rounds = atoi(v);
+        else if (!strcmp(a, "--prefill")) prefill = atoi(v);
         else { fprintf(stderr, "unknown arg %s\n", a); return 2; }
         i++;
     }
-    if (!model || (!inv && !bench)) {
-        fprintf(stderr, "usage: %s --model M --invariance B | --bench B --steps N [--ctx C]\n", argv[0]);
+    if (!model || (!inv && !bench && !prefill)) {
+        fprintf(stderr, "usage: %s --model M --invariance B | --bench B --steps N [--ctx C] | --prefill L [--rounds R]\n", argv[0]);
         return 2;
+    }
+    if (prefill > 0) {
+        // --prefill L: one slot, an L-token prompt through q35_engine_prefill, median of R rounds -> prompt tok/s.
+        if (ctx < prefill + 16) ctx = prefill + 16;
+        q35_model *pm = q35_model_load(model);
+        if (!pm || q35_prepare(pm, &ctx) != 0) { fprintf(stderr, "load/prepare failed\n"); return 1; }
+        q35_engine *pe = q35_engine_init(pm, ctx, 1);
+        if (!pe) { fprintf(stderr, "engine init failed\n"); return 1; }
+        int32_t *pt = (int32_t *)malloc(sizeof(int32_t) * (size_t)prefill);
+        unsigned ps = 777;
+        for (int i = 0; i < prefill; i++) { ps = ps * 1664525u + 1013904223u; pt[i] = 1000 + (int32_t)(ps % 100000); }
+        if (rounds < 1) rounds = 1;
+        double *pr = (double *)malloc(sizeof(double) * (size_t)(rounds + 1));
+        for (int r = 0; r <= rounds; r++) {   // round 0 = warmup
+            q35_engine_reset(pe, 0);
+            const double t0 = now_s();
+            if (q35_engine_prefill(pe, 0, pt, prefill, 0) != 0) { fprintf(stderr, "prefill failed\n"); return 1; }
+            const double dt = now_s() - t0;
+            if (r > 0) {
+                pr[r - 1] = prefill / dt;
+                printf("round %d: %d prompt tokens in %.3f s -> %.1f tok/s\n", r, prefill, dt, pr[r - 1]);
+            }
+        }
+        qsort(pr, rounds, sizeof(double), cmp_double);
+        printf("PREFILL engine: L=%d %.1f tok/s (median of %d)\n", prefill, pr[rounds / 2], rounds);
+        return 0;
     }
     int B = inv ? inv : bench_B;
     if (B < 1 || B > 32) { fprintf(stderr, "B must be 1..32\n"); return 2; }
@@ -217,7 +248,7 @@ int main(int argc, char **argv) {
         rates[r] = (double)B * nsteps / dt;
         printf("round %d: %d slots x %d steps in %.3f s -> %.1f tok/s\n", r + 1, B, nsteps, dt, rates[r]);
     }
-    qsort(rates, rounds, sizeof(double), cmp_int);
+    qsort(rates, rounds, sizeof(double), cmp_double);
     if (nfail) printf("bench steps that returned an error: %d\n", nfail);
     printf("P2 engine: B=%d aggregate %.1f tok/s (median of %d)\n", B, rates[rounds / 2], rounds);
     return 0;
