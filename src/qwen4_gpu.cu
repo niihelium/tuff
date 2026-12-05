@@ -1,5 +1,6 @@
 #include "qwen4_gpu.h"
 #include "cpu_ops.h"
+#include "tuff_exact.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -160,6 +161,39 @@ __global__ void k_gemv_q8_0_f32(
     sum = warp_sum(sum);
     if (lane == 0) y[warp_id] = sum;
 }
+
+__global__ void k_gemv_q8_0_q8_1(
+    const uint8_t * __restrict__ W,
+    const q4_blk_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int in_dim,
+    int n_rows
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= n_rows) return;
+
+    int nb = in_dim >> 5;
+    size_t row_bytes = (size_t)nb * sizeof(block_q8_0);
+    const uint8_t *row = W + (size_t)warp_id * row_bytes;
+
+    // 4 sub-warps of 8 threads each: each thread handles 4 int8 weights + q8_1 per block
+    int sub = lane >> 3; // 0..3
+    int seg = lane & 7;  // 0..7
+
+    float sum = 0.0f;
+    for (int b_idx = sub; b_idx < nb; b_idx += 4) {
+        const block_q8_0 *b = (const block_q8_0 *)(row + (size_t)b_idx * sizeof(block_q8_0));
+        float dw = d_fp16(b->d);
+        int w4 = q4_load_i32_2b(b->qs + (seg << 2));
+        const q4_blk_q8_1 *xb = x + b_idx;
+        int x4 = ((const int *)xb->qs)[seg];
+        int dot = __dp4a(w4, x4, 0);
+        sum += dw * xb->d * (float)dot;
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) y[warp_id] = sum;
+}
 __global__ void k_gemv_f32(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int in_dim, int n_rows) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -246,6 +280,64 @@ __global__ void k_gemv_q6_K(const uint8_t * __restrict__ W, const float * __rest
                 (float)sc[is + 6] * (float)q4 * xp[n + l + 96]
             );
         }
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) y[warp_id] = sum;
+}
+
+__global__ void k_gemv_q6_K_q8_1(
+    const uint8_t * __restrict__ W,
+    const q4_blk_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int in_dim,
+    int n_rows
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= n_rows) return;
+
+    int nb = in_dim / QK_K;
+    size_t row_bytes = (size_t)nb * sizeof(block_q6_K);
+    const uint8_t *row = W + (size_t)warp_id * row_bytes;
+
+    // 2 sub-warps of 16 threads each; within each sub-warp:
+    //   n   = (lane & 8) ? 128 : 0  (which 128-element half of QK_K=256)
+    //   seg = lane & 7              (which 4-element chunk of a 32-element group)
+    int sub = lane >> 4;
+    int n   = (lane & 8) ? 128 : 0;
+    int seg = lane & 7;
+    int is  = seg >> 2;
+    int xb_off = (lane & 8) >> 1;
+
+    float sum = 0.0f;
+    for (int b_idx = sub; b_idx < nb; b_idx += 2) {
+        const block_q6_K *b = (const block_q6_K *)(row + (size_t)b_idx * sizeof(block_q6_K));
+        float d = d_fp16(b->d);
+        const uint8_t *ql = b->ql + (n >> 1);
+        const uint8_t *qh = b->qh + (n >> 2);
+        const int8_t  *sc = b->scales + (n >> 4);
+
+        int ql_0 = q4_load_i32_2b(ql + (seg << 2));
+        int ql_1 = q4_load_i32_2b(ql + 32 + (seg << 2));
+        int qh_0 = q4_load_i32_2b(qh + (seg << 2));
+
+        int q1_4 = __vsubss4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030), 0x20202020);
+        int q2_4 = __vsubss4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030), 0x20202020);
+        int q3_4 = __vsubss4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030), 0x20202020);
+        int q4_4 = __vsubss4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030), 0x20202020);
+
+        const q4_blk_q8_1 *xb = x + (b_idx << 3) + xb_off;
+        int x4_0 = ((const int *)xb[0].qs)[seg];
+        int x4_1 = ((const int *)xb[1].qs)[seg];
+        int x4_2 = ((const int *)xb[2].qs)[seg];
+        int x4_3 = ((const int *)xb[3].qs)[seg];
+
+        float bsum =
+            xb[0].d * (float)(sc[is + 0] * __dp4a(q1_4, x4_0, 0)) +
+            xb[1].d * (float)(sc[is + 2] * __dp4a(q2_4, x4_1, 0)) +
+            xb[2].d * (float)(sc[is + 4] * __dp4a(q3_4, x4_2, 0)) +
+            xb[3].d * (float)(sc[is + 6] * __dp4a(q4_4, x4_3, 0));
+        sum += d * bsum;
     }
     sum = warp_sum(sum);
     if (lane == 0) y[warp_id] = sum;
@@ -1707,13 +1799,27 @@ static int upload_tensor(const q4_tensor_t *src, q4_dev_t *dst) {
     return 0;
 }
 
+static inline int q4_dp4a_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_DP4A");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached && !tuff_exact();
+}
+
 static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8, float *d_y, cudaStream_t stream) {
     int in_dim = W->in_dim;
     int n_rows = W->out_dim;
     int grid = (n_rows + 7) >> 3;
+    int use_dp4a = q4_dp4a_enabled() && d_xq8 != NULL && (in_dim & 31) == 0 && (in_dim >> 5) <= 512;
     if (W->type == GGML_TYPE_Q8_0) {
-        (void)d_xq8;
-        k_gemv_q8_0_f32<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
+        if (use_dp4a) {
+            k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            k_gemv_q8_0_q8_1<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_xq8, d_y, in_dim, n_rows);
+        } else {
+            k_gemv_q8_0_f32<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
+        }
     } else if (W->type == GGML_TYPE_F32) {
         k_gemv_f32<<<grid, 256, 0, stream>>>((const float *)W->dev, d_x, d_y, in_dim, n_rows);
     } else if (W->type == GGML_TYPE_BF16) {
@@ -1721,7 +1827,12 @@ static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8,
     } else if (W->type == GGML_TYPE_F16) {
         k_gemv_f16<<<grid, 256, 0, stream>>>((const uint16_t *)W->dev, d_x, d_y, in_dim, n_rows);
     } else if (W->type == GGML_TYPE_Q6_K) {
-        k_gemv_q6_K<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
+        if (use_dp4a && (in_dim % QK_K) == 0) {
+            k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            k_gemv_q6_K_q8_1<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_xq8, d_y, in_dim, n_rows);
+        } else {
+            k_gemv_q6_K<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
+        }
     } else if (W->type == GGML_TYPE_Q5_K) {
         k_gemv_q5_K<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
     } else if (W->type == GGML_TYPE_Q4_K) {
