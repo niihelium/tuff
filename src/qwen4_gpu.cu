@@ -1027,7 +1027,7 @@ __global__ void k_moe_down_accum_grouped(
                 float v = warp_sum(s[t]);
                 if (lane == 0) {
                     int i = off + p + t;
-                    terms[sorted_orig[i]] = sorted_w[i] * v;
+                    atomicAdd(terms + (size_t)sorted_tok[i] * n_embd + r, sorted_w[i] * v);
                 }
             }
         }
@@ -4709,12 +4709,8 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     c->stream, c->cache->d_down,
                     c->d_g_slot, c->d_g_off, c->d_g_len,
                     c->d_sorted_tok, c->d_sorted_w, c->d_sorted_orig,
-                    c->d_hit_act, c->d_hit_term,
+                    c->d_hit_act, c->d_block_out,
                     c->cache->down_slot, d_row, (int)dtype, inter, n_embd, n_groups);
-
-                dim3 fin_grid((n_embd + 255) / 256, n_tok);
-                k_moe_down_finalize_grouped<<<fin_grid, 256, 0, c->stream>>>(
-                    c->d_hit_tok, c->d_hit_term, c->d_block_out, n_embd, n_hit_total);
             } else {
                 cudaMemcpyAsync(c->d_hit_slots, hit_slots, (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
                 cudaMemcpyAsync(c->d_hit_tok,   hit_tok,   (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
