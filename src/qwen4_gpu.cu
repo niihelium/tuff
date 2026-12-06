@@ -1901,6 +1901,45 @@ __global__ void k_attn_prep_rope_kv_dpos(
                         k_cache + off, v_cache + off, nh, nkv, hd, half_rot, pos, rope_base, eps);
 }
 
+// PF8: 2D batched RoPE+KV prep. grid = (nh + nkv, n_tok), block = hd.
+// t = blockIdx.y, pos = pos0 + t. Same per-head math and KV-cache writes as
+// the single-token kernel above; strides are explicit because the caller's
+// qfull/kcur/vcur/q/gate buffers may not be packed at nh*hd.
+__global__ void k_attn_prep_rope_kv_batch(
+    const float * __restrict__ qfull,
+    const float * __restrict__ kcur,
+    const float * __restrict__ vcur,
+    const float * __restrict__ qn_w,
+    const float * __restrict__ kn_w,
+    float * __restrict__ q_out,
+    float * __restrict__ gate_out,
+    __half * __restrict__ k_cache,
+    __half * __restrict__ v_cache,
+    int nh,
+    int nkv,
+    int hd,
+    int half_rot,
+    int pos0,
+    float rope_base,
+    float eps,
+    int qfull_stride,
+    int kcur_stride,
+    int vcur_stride,
+    int q_stride
+) {
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    const size_t kv_off = (size_t)pos * (size_t)(nkv * hd);
+    d_attn_prep_rope_kv(qfull + (size_t)t * qfull_stride,
+                        kcur  + (size_t)t * kcur_stride,
+                        vcur  + (size_t)t * vcur_stride,
+                        qn_w, kn_w,
+                        q_out    + (size_t)t * q_stride,
+                        gate_out + (size_t)t * q_stride,
+                        k_cache + kv_off, v_cache + kv_off,
+                        nh, nkv, hd, half_rot, pos, rope_base, eps);
+}
+
 // Full GQA SDPA + sigmoid gate: nh blocks (16), 256 threads/block (d = 0..255)
 __device__ __forceinline__ void d_attn_sdpa_gate(
     const float * __restrict__ q,
@@ -2138,7 +2177,9 @@ __global__ void k_attn_sdpa_batch_fp16(
     int nh,
     int nkv,
     int hd,
-    int pos0
+    int pos0,
+    int q_stride,
+    int attn_pre_stride
 ) {
     int h = blockIdx.x;
     int tok = blockIdx.y;
@@ -2146,8 +2187,9 @@ __global__ void k_attn_sdpa_batch_fp16(
     int seq_len = pos0 + tok + 1;
     int kvh = h / (nh / nkv);
     int kv_dim = nkv * hd;
-    size_t tok_off = (size_t)tok * (size_t)(nh * hd);
-    float qd = q[tok_off + h * hd + d];
+    size_t q_off = (size_t)tok * (size_t)q_stride;
+    size_t pre_off = (size_t)tok * (size_t)attn_pre_stride;
+    float qd = q[q_off + h * hd + d];
     float kq_scale = rsqrtf((float)hd);
 
     __shared__ float s_warp[2][8];
@@ -2168,7 +2210,7 @@ __global__ void k_attn_sdpa_batch_fp16(
         max_s = new_max;
     }
     float val = out_acc / sum_e;
-    attn_pre[tok_off + h * hd + d] = val * d_sigmoid(gate[tok_off + h * hd + d]);
+    attn_pre[pre_off + h * hd + d] = val * d_sigmoid(gate[q_off + h * hd + d]);
 }
 
 // Q8_0 KV cache kernels (34 bytes per 32 floats; warp-per-block quantization)
@@ -2307,6 +2349,44 @@ __global__ void k_attn_prep_rope_kv_q8_dpos(
     const size_t off = (size_t)pos * (size_t)(nkv * (hd >> 5));
     d_attn_prep_rope_kv_q8(qfull, kcur, vcur, qn_w, kn_w, q_out, gate_out,
                            k_cache + off, v_cache + off, nh, nkv, hd, half_rot, pos, rope_base, eps);
+}
+
+// PF8: 2D batched Q8 KV-cache RoPE+prep. grid = (nh + nkv, n_tok), block = hd.
+// t = blockIdx.y, pos = pos0 + t. Identical math/writes to the single-token q8
+// kernel; strides are explicit so non-packed caller layouts are handled.
+__global__ void k_attn_prep_rope_kv_q8_batch(
+    const float * __restrict__ qfull,
+    const float * __restrict__ kcur,
+    const float * __restrict__ vcur,
+    const float * __restrict__ qn_w,
+    const float * __restrict__ kn_w,
+    float * __restrict__ q_out,
+    float * __restrict__ gate_out,
+    q4_blk_q8_0 * __restrict__ k_cache,
+    q4_blk_q8_0 * __restrict__ v_cache,
+    int nh,
+    int nkv,
+    int hd,
+    int half_rot,
+    int pos0,
+    float rope_base,
+    float eps,
+    int qfull_stride,
+    int kcur_stride,
+    int vcur_stride,
+    int q_stride
+) {
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    const size_t kv_off = (size_t)pos * (size_t)(nkv * (hd >> 5));
+    d_attn_prep_rope_kv_q8(qfull + (size_t)t * qfull_stride,
+                           kcur  + (size_t)t * kcur_stride,
+                           vcur  + (size_t)t * vcur_stride,
+                           qn_w, kn_w,
+                           q_out    + (size_t)t * q_stride,
+                           gate_out + (size_t)t * q_stride,
+                           k_cache + kv_off, v_cache + kv_off,
+                           nh, nkv, hd, half_rot, pos, rope_base, eps);
 }
 
 __device__ __forceinline__ void d_attn_sdpa_gate_q8(
@@ -2490,7 +2570,9 @@ __global__ void k_attn_sdpa_batch_q8(
     int nh,
     int nkv,
     int hd,
-    int pos0
+    int pos0,
+    int q_stride,
+    int attn_pre_stride
 ) {
     int h = blockIdx.x;
     int tok = blockIdx.y;
@@ -2501,8 +2583,9 @@ __global__ void k_attn_sdpa_batch_q8(
     int kv_blks = nkv * blk_per_head;
     int blk = d >> 5;
     int lane = d & 31;
-    size_t tok_off = (size_t)tok * (size_t)(nh * hd);
-    float qd = q[tok_off + h * hd + d];
+    size_t q_off = (size_t)tok * (size_t)q_stride;
+    size_t pre_off = (size_t)tok * (size_t)attn_pre_stride;
+    float qd = q[q_off + h * hd + d];
     float kq_scale = rsqrtf((float)hd);
 
     __shared__ float s_warp[2][8];
@@ -2525,7 +2608,7 @@ __global__ void k_attn_sdpa_batch_q8(
         max_s = new_max;
     }
     float val = out_acc / sum_e;
-    attn_pre[tok_off + h * hd + d] = val * d_sigmoid(gate[tok_off + h * hd + d]);
+    attn_pre[pre_off + h * hd + d] = val * d_sigmoid(gate[q_off + h * hd + d]);
 }
 
 // Router softmax + top-k on device (1 block, 256 threads)
@@ -3333,6 +3416,19 @@ static inline int q4_flash_sdpa_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("TUFF_QWEN4_FLASH_SDPA");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+// PF8: PF6's tuff_prefill_moe_layer streams misses through its own pinned
+// ping-pong H2D engine, which can contend with the async H2D admission of the
+// decode LFRU cache during prefill. Default on; TUFF_QWEN4_PREFILL_ADMIT=0
+// disables cache admission in the PF6 prefill path for clean A/B tests.
+static inline int q4_prefill_admit_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_PREFILL_ADMIT");
         cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
     }
     return cached;
@@ -4736,7 +4832,6 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int nh = (int)m->head_count;
             int nkv = (int)m->head_count_kv;
             int hd = (int)m->key_length;
-            int kv_dim = nkv * hd;
             int half_rot = (int)m->rope_dim_count / 2;
             int flash_sdpa      = q4_flash_sdpa_enabled();
             int qfull_stride    = fast ? dl->attn_q.out_dim : 16384;
@@ -4747,41 +4842,37 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             launch_gemv_batch(&dl->attn_q, c->d_cur, c->d_qfull, n_tok, fast ? dl->attn_q.in_dim : n_embd, qfull_stride, c->stream);
             launch_gemv_batch(&dl->attn_k, c->d_cur, c->d_kcur,  n_tok, fast ? dl->attn_k.in_dim : n_embd, kcur_stride,  c->stream);
             launch_gemv_batch(&dl->attn_v, c->d_cur, c->d_vcur,  n_tok, fast ? dl->attn_v.in_dim : n_embd, vcur_stride,  c->stream);
-            for (int t = 0; t < n_tok; ++t) {
-                int pos = pos0 + t;
-                if (c->q8_kv) {
-                    int kv_blks = kv_dim >> 5;
-                    k_attn_prep_rope_kv_q8<<<nh + nkv, hd, 0, c->stream>>>(
-                        c->d_qfull + (size_t)t * qfull_stride, c->d_kcur + (size_t)t * kcur_stride, c->d_vcur + (size_t)t * vcur_stride,
-                        (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
-                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
-                        (q4_blk_q8_0 *)c->d_k_caches[il] + (size_t)pos * kv_blks,
-                        (q4_blk_q8_0 *)c->d_v_caches[il] + (size_t)pos * kv_blks,
-                        nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
-                    );
-                } else {
-                    k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
-                        c->d_qfull + (size_t)t * qfull_stride, c->d_kcur + (size_t)t * kcur_stride, c->d_vcur + (size_t)t * vcur_stride,
-                        (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
-                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
-                        (__half *)c->d_k_caches[il] + (size_t)pos * kv_dim,
-                        (__half *)c->d_v_caches[il] + (size_t)pos * kv_dim,
-                        nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
-                    );
-                }
+            if (c->q8_kv) {
+                k_attn_prep_rope_kv_q8_batch<<<dim3(nh + nkv, n_tok), hd, 0, c->stream>>>(
+                    c->d_qfull, c->d_kcur, c->d_vcur,
+                    (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
+                    c->d_q, c->d_gate,
+                    (q4_blk_q8_0 *)c->d_k_caches[il], (q4_blk_q8_0 *)c->d_v_caches[il],
+                    nh, nkv, hd, half_rot, pos0, m->rope_freq_base, m->rms_norm_eps,
+                    qfull_stride, kcur_stride, vcur_stride, q_stride
+                );
+            } else {
+                k_attn_prep_rope_kv_batch<<<dim3(nh + nkv, n_tok), hd, 0, c->stream>>>(
+                    c->d_qfull, c->d_kcur, c->d_vcur,
+                    (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
+                    c->d_q, c->d_gate,
+                    (__half *)c->d_k_caches[il], (__half *)c->d_v_caches[il],
+                    nh, nkv, hd, half_rot, pos0, m->rope_freq_base, m->rms_norm_eps,
+                    qfull_stride, kcur_stride, vcur_stride, q_stride
+                );
             }
-            if (flash_sdpa && n_tok > 1 && pos0 < 256) {
+            if (flash_sdpa && n_tok > 1) {
                 if (c->q8_kv) {
                     k_attn_sdpa_batch_q8<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
                         c->d_q, c->d_gate,
                         (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                        c->d_attn_pre, nh, nkv, hd, pos0
+                        c->d_attn_pre, nh, nkv, hd, pos0, q_stride, attn_pre_stride
                     );
                 } else {
                     k_attn_sdpa_batch_fp16<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
                         c->d_q, c->d_gate,
                         (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                        c->d_attn_pre, nh, nkv, hd, pos0
+                        c->d_attn_pre, nh, nkv, hd, pos0, q_stride, attn_pre_stride
                     );
                 }
             } else {
@@ -4793,32 +4884,33 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         float *o_t = c->d_sdpa_o + (size_t)t * nh * Q4_SDPA_SPLITS * hd;
                         if (c->q8_kv) {
                             k_attn_sdpa_split_q8<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
-                                c->d_q + (size_t)t * 4096,
+                                c->d_q + (size_t)t * q_stride,
                                 (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
                                 m_t, l_t, o_t, nh, nkv, hd, pos + 1
                             );
                         } else {
                             k_attn_sdpa_split_fp16<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
-                                c->d_q + (size_t)t * 4096,
+                                c->d_q + (size_t)t * q_stride,
                                 (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
                                 m_t, l_t, o_t, nh, nkv, hd, pos + 1
                             );
                         }
                         k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
-                            m_t, l_t, o_t, c->d_gate + (size_t)t * 4096, c->d_attn_pre + (size_t)t * 4096, nh, hd
+                            m_t, l_t, o_t, c->d_gate + (size_t)t * q_stride,
+                            c->d_attn_pre + (size_t)t * attn_pre_stride, nh, hd
                         );
                     } else if (c->q8_kv) {
                         k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
-                            c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                            c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                             (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                            c->d_attn_pre + (size_t)t * 4096,
+                            c->d_attn_pre + (size_t)t * attn_pre_stride,
                             nh, nkv, hd, pos + 1
                         );
                     } else {
                         k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
-                            c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                            c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                             (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                            c->d_attn_pre + (size_t)t * 4096,
+                            c->d_attn_pre + (size_t)t * attn_pre_stride,
                             nh, nkv, hd, pos + 1
                         );
                     }
@@ -5028,7 +5120,8 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 }
             }
             // Warm the decode LFRU cache with this batch's misses.
-            if (c->cache && n_uniq_miss > 0) q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
+            if (q4_prefill_admit_enabled() && c->cache && n_uniq_miss > 0)
+                q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
 
             tuff_prefill_moe_layer_desc_t desc;
             memset(&desc, 0, sizeof(desc));
