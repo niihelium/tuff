@@ -23,6 +23,86 @@ static inline size_t tpm_align256(size_t v) {
     return (v + 255u) & ~((size_t)255);
 }
 
+// Env flag helper: unset/empty -> def, "0..." -> 0, anything else -> 1.
+static int tpm_env_flag(const char *name, int def) {
+    const char *e = getenv(name);
+    if (!e || !e[0]) return def;
+    return (e[0] != '0');
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+#define TPM_NT_X86 1
+#else
+#define TPM_NT_X86 0
+#endif
+
+#if TPM_NT_X86
+// PF12: packed host weights are written once by the CPU and then only read by the
+// PCIe DMA engine, so non-temporal stores avoid the write-allocate/RFO traffic that
+// a regular memcpy() adds to the pinned destination.  GCC 13's <immintrin.h> pulls
+// in AMX intrinsics that nvcc 12.4 cannot parse, so emit the AVX store directly
+// instead of using _mm256_stream_si256().
+__attribute__((always_inline, target("avx2")))
+static inline void tpm_nt_store32(void *dst, const void *src) {
+    __asm__ __volatile__("vmovdqu (%0), %%ymm0\n\t"
+                         "vmovntdq %%ymm0, (%1)"
+                         : : "r"(src), "r"(dst) : "ymm0", "memory");
+}
+
+__attribute__((target("avx2")))
+static void tpm_copy_nt(void *dst, const void *src, size_t n) {
+    uint8_t       *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+
+    // Align the destination up to a 32-byte boundary.  The head/tail span a cache
+    // line that no NT store touches, so a line is never written by both a normal
+    // store and an NT store (which would need extra ordering care).
+    const size_t head = (size_t)((uintptr_t)d & 31u);
+    if (head) {
+        size_t h = 32u - head;
+        if (h > n) h = n;
+        memcpy(d, s, h);
+        d += h; s += h; n -= h;
+    }
+    while (n >= 128) {
+        tpm_nt_store32(d +  0, s +  0);
+        tpm_nt_store32(d + 32, s + 32);
+        tpm_nt_store32(d + 64, s + 64);
+        tpm_nt_store32(d + 96, s + 96);
+        d += 128; s += 128; n -= 128;
+    }
+    while (n >= 32) {
+        tpm_nt_store32(d, s);
+        d += 32; s += 32; n -= 32;
+    }
+    if (n) memcpy(d, s, n);
+
+    // Flush the write-combining buffers before cudaMemcpyAsync() hands the buffer
+    // to the DMA engine, and drop the dirty upper YMM state.
+    __asm__ __volatile__("sfence\n\tvzeroupper" ::: "memory");
+}
+
+static int tpm_cpu_has_avx2(void) {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") ? 1 : 0;
+}
+#else
+static int tpm_cpu_has_avx2(void) { return 0; }
+#endif
+
+static inline void tpm_host_copy(void *dst, const void *src, size_t n, int nt_copy) {
+#if TPM_NT_X86
+    // Tiny copies do not amortize the NT-store alignment/sfence overhead.
+    if (nt_copy && n >= 4096) {
+        tpm_copy_nt(dst, src, n);
+        return;
+    }
+#else
+    (void)nt_copy;
+#endif
+    memcpy(dst, src, n);
+}
+
 typedef struct {
     size_t off_gate;
     size_t off_up;
@@ -80,6 +160,10 @@ struct tuff_prefill_moe_ctx {
 
     // Persistent pinned physical-core worker pool for high-bandwidth host staging copies
     tuff_cpool_t *cpool;
+
+    // PF12 tuning flags (read once at creation so the hot path does no getenv).
+    int fast_pack;   // TUFF_TPM_FAST_PACK: cross-layer overlap, default 1
+    int nt_copy;     // TUFF_TPM_NT_COPY:   AVX NT packing stores, default 1
 };
 
 static size_t tpm_max_meta_bytes(int max_experts, size_t max_pairs) {
@@ -267,6 +351,12 @@ tuff_prefill_moe_ctx_t* tuff_prefill_moe_ctx_create(
         return NULL;
     }
 
+    ctx->fast_pack = tpm_env_flag("TUFF_TPM_FAST_PACK", 1);
+    ctx->nt_copy   = tpm_env_flag("TUFF_TPM_NT_COPY", 1) && tpm_cpu_has_avx2();
+
+    // Default pool size is min(physical_cores, 8): this 8C/16T host gets 8 threads
+    // (7 pinned workers + the unpinned calling thread).  Packing is memory-bandwidth
+    // bound, so SMT siblings would only add contention.
     ctx->cpool = tuff_cpool_create(0, 1);
 
     return ctx;
@@ -399,6 +489,7 @@ typedef struct {
     size_t         u_al;
     size_t         exp_bank_bytes;
     size_t         total_exp_bytes;
+    int            nt_copy;
 } tpm_pack_ctx_t;
 
 static void tpm_pack_worker(int tid, int nthreads, void *arg) {
@@ -442,7 +533,7 @@ static void tpm_pack_worker(int tid, int nthreads, void *arg) {
 
         const size_t rem_thr = b1 - pos;
         const size_t take    = (rem_seg < rem_thr) ? rem_seg : rem_thr;
-        memcpy(dst, src, take);
+        tpm_host_copy(dst, src, take, p->nt_copy);
         pos += take;
     }
 }
@@ -466,6 +557,7 @@ static void tpm_pack_miss_weights(
         .u_al            = u_al,
         .exp_bank_bytes  = exp_bank_bytes,
         .total_exp_bytes = total_exp_bytes,
+        .nt_copy         = ctx->nt_copy,
     };
     if (ctx->cpool && batch_n >= 1) {
         tuff_cpool_run(ctx->cpool, tpm_pack_worker, &pctx);
@@ -546,6 +638,10 @@ static int tpm_stage_miss_batch(
     double t0 = 0, t1 = 0, t2 = 0, t3 = 0;
 
     if (prof_on) t0 = tpm_now();
+    // The only CPU-side wait before packing is the H2D that last *read* h_bank[bank].
+    // There is deliberately no ev_comp_done[bank] wait here: compute only touches
+    // d_bank[bank], so packing h_bank[bank] must overlap the GEMMs running from the
+    // other bank.  The reuse of d_bank[bank] itself is ordered on copy_stream below.
     if (ctx->bank_h2d_recorded[bank]) {
         if (cudaEventSynchronize(ctx->ev_h2d_done[bank]) != cudaSuccess) return -1;
         ctx->bank_h2d_recorded[bank] = false;
@@ -561,6 +657,11 @@ static int tpm_stage_miss_batch(
         true, (const uint8_t *)ctx->d_bank[bank], g_al, u_al, exp_bank_bytes);
     if (prof_on) { t3 = tpm_now(); g_tpm_prof_pack_m += t3 - t2; }
 
+    // Stream-ordered guard for the device-side reuse: the next DMA into d_bank[bank]
+    // (and the metadata upload that points at it) must not start until the GEMMs that
+    // last consumed bank[bank] have retired.  cudaStreamWaitEvent snapshots the most
+    // recent record, so a later ev_comp_done re-record cannot make this wait chase the
+    // future.  This costs zero CPU time.
     if (ctx->bank_comp_recorded[bank]) {
         if (cudaStreamWaitEvent(ctx->copy_stream, ctx->ev_comp_done[bank], 0) != cudaSuccess) return -1;
     }
@@ -719,6 +820,9 @@ int tuff_prefill_moe_layer(
     double tp_pre0 = 0, tp_loop0 = 0;
 
     // Pre-fill both ping-pong banks back-to-back so PCIe DMA has zero bubble between batch 0 and batch 1.
+    // With FAST_PACK this normally runs while the previous layer's tail GEMMs are still
+    // in flight: tpm_stage_miss_batch() only CPU-waits for the DMA that last read each
+    // host bank, never for compute, and the d_bank reuse guard is stream-ordered.
     if (prof_on) tp_pre0 = tpm_now();
     int offset = 0;
     for (int pre = 0; pre < 2 && pre < n_batches; ++pre) {
@@ -778,15 +882,31 @@ int tuff_prefill_moe_layer(
 
     if (prof_on) {
         acc_loop += tpm_now() - tp_loop0;
-        double ts0 = tpm_now();
-        cudaStreamSynchronize(compute_stream);
-        acc_sync += tpm_now() - ts0;
         acc_layers++;
         acc_hits += n_hits;
         acc_misses += n_misses;
         acc_batches += n_batches;
         acc_miss_bytes += (double)n_misses * (double)(desc->gate_bytes + desc->up_bytes + desc->down_bytes);
-        if (acc_layers == 40 || (S > 0 && acc_layers % 40 == 0)) {
+
+        const int report_now = ((acc_layers % 40) == 0);
+
+        // PF12: the legacy per-layer drain serialised GPU and CPU at every layer
+        // boundary, so the next layer's two-bank prefetch could not overlap the tail
+        // of this layer's GEMMs (the measured sync=0.335s).  Buffer lifetime is
+        // already guaranteed by events:
+        //   h_bank[b]/h_meta[b] -> ev_h2d_done[b] before the CPU rewrites them;
+        //   d_bank[b]/d_meta[b] -> ev_comp_done[b] on copy_stream before the next H2D;
+        //   d_act/d_out         -> same compute_stream, ordered by stream semantics.
+        // FAST_PACK therefore drains only once per profile window (so the printed
+        // wall-clock totals stay honest); TUFF_TPM_FAST_PACK=0 restores the old
+        // every-layer sync.
+        if (!ctx->fast_pack || report_now) {
+            double ts0 = tpm_now();
+            if (cudaStreamSynchronize(compute_stream) != cudaSuccess) return -1;
+            acc_sync += tpm_now() - ts0;
+        }
+
+        if (report_now) {
             const int n_thr = ctx->cpool ? tuff_cpool_threads(ctx->cpool) : 1;
             fprintf(stderr, "[TPM-PROF] S=%d cpool=%d hits=%d misses=%d (%.2f GiB, %d batches, max_batch=%d) pre=%.3fs loop=%.3fs sync=%.3fs | ev_wait=%.3fs pack_w=%.3fs pack_m=%.3fs h2d_q=%.3fs (eff=%.2f GB/s)\n",
                     S, n_thr, acc_hits, acc_misses, acc_miss_bytes / (1024.0 * 1024.0 * 1024.0),
