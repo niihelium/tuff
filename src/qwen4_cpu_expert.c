@@ -463,7 +463,7 @@ void qwen4_cpu_eval_misses(
 }
 
 // ============================================================================
-// Batched CPU-miss evaluator (deduplicates shared experts across n_tok <= 256)
+// Batched CPU-miss evaluator (deduplicates shared experts across n_tok <= 512)
 // ============================================================================
 
 typedef struct {
@@ -478,7 +478,7 @@ typedef struct {
     int n_tok;
     int n_uniq;
     // Unique experts are bounded by the model's expert_count (256 for Qwen4), not by
-    // n_tok: even a 256-token batch can touch at most one entry per expert.
+    // n_tok: even a 512-token batch can touch at most one entry per expert.
     int u_ids[256];
     int u_cnt[256];
     int u_off[256];

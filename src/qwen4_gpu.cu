@@ -12,7 +12,15 @@
 #include <string.h>
 #include <time.h>
 
-#define Q4_MAX_BATCH 256
+// PF9: 256 -> 512 prefill chunk.  The per-token batch buffers (d_cur,
+// d_block_out, d_res_hc/d_xn/d_hc_gate, d_qfull/d_qkvz, d_ple_*, d_hit_act,
+// ...) add ~123.5 MiB for the extra 256 tokens at n_embd=2048, hc=4,
+// ffn=512, ple_stride=2049.  Shrinking d_sdpa_m/l/o from per-batch to a single
+// token reclaims ~64.25 MiB, so the net cost is ~59 MiB (~33 LFRU slots at
+// 1.81 MiB/slot for Q4_K gate/up + Q5_K down).  tuff_prefill_moe's d_act only
+// grows 4 -> 8 MiB, and q4_cache_create() still sizes >= 1600 slots at the
+// benchmark's prefill context.
+#define Q4_MAX_BATCH 512
 
 static inline double q4_now_ms(void) {
     struct timespec ts;
@@ -1147,7 +1155,7 @@ static int q4_group_hits(
     float *sorted_w,
     int *sorted_orig
 ) {
-    enum { Q4_GROUP_CAP = 16384 }; // power of two, > 2 * Q4_MAX_BATCH * 16
+    enum { Q4_GROUP_CAP = 32768 }; // power of two, > 2 * Q4_MAX_BATCH * 16
     int hkey[Q4_GROUP_CAP];
     int hval[Q4_GROUP_CAP];
     for (int i = 0; i < Q4_GROUP_CAP; ++i) hkey[i] = -1;
@@ -3397,6 +3405,86 @@ static void q4_cache_admit(q4_exp_cache_t *c, const q4_layer_t *l, int layer, co
     pthread_mutex_unlock(&c->mu);
 }
 
+// PF9: instant DeviceToDevice LFRU admission.
+//
+// tuff_prefill_moe_layer() already copied each miss expert into a VRAM staging
+// bank before invoking desc.on_miss_staged() on compute_stream (== c->stream).
+// Instead of repeating the CPU memcpy + PCIe H2D in q4_cache_admit(), we copy
+// the staged expert straight into its cache slot with three D2D memcpys.  The
+// callback is called before the bank is recycled (bank reuse waits on
+// ev_comp_done, recorded after the callback), so the source pointers are valid.
+//
+// Slot visibility / event handling:
+//   * c->map is updated immediately under c->mu, so later lookups see the hit.
+//   * slot_ev is cleared (-1) because this copy was enqueued on compute_stream,
+//     which is the same stream every prefill lookup consumer uses.  Leaving a
+//     stale copy_stream ring event would make lookups wait on an unrelated
+//     admission.
+//   * q4_cache_pick_victim() protects every slot touched by the current layer's
+//     lookups (slot_prot == c->tick), so hits from this layer are never evicted
+//     by a miss staged later in the same layer.  This is extra safety on top of
+//     compute_stream's in-order execution (all hit GEMMs are launched first).
+static void q4_cache_admit_d2d(q4_exp_cache_t *c, int layer, int ex,
+                               const void *d_gate, const void *d_up, const void *d_down,
+                               size_t gb, size_t ub, size_t db, cudaStream_t stream) {
+    if (!c || !d_gate || !d_down || gb == 0 || db == 0) return;
+    if (layer < 0 || layer >= c->n_layers || ex < 0 || ex >= c->n_experts) return;
+    if (ub > 0 && !d_up) return;
+
+    pthread_mutex_lock(&c->mu);
+    int key = layer * c->n_experts + ex;
+    // Already resident, or an async H2D admit for this exact expert is still in
+    // flight (it will publish the same mapping when it completes).
+    if (c->map[key] >= 0 || c->in_flight[key]) {
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
+
+    int s = q4_cache_pick_victim(c, c->heat[key]);
+    if (s < 0) {
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
+
+    // q4_cache_pick_victim() leaves the slot as pending (-2).  Publish it now:
+    // the D2D copies below are ordered before any later consumer on `stream`.
+    c->slot_key[s]  = key;
+    c->map[key]     = s;
+    c->slot_use[s]  = c->tick;
+    c->slot_prot[s] = c->tick;
+    c->slot_cnt[s]  = c->heat[key];
+    c->slot_ev[s]   = -1; // no copy_stream event: ordering via compute_stream
+    if (c->use_2gen) {
+        c->slot_gen[s] = 0;
+        c->slot_age[s] = 1;
+    }
+    pthread_mutex_unlock(&c->mu);
+
+    cudaMemcpyAsync(c->d_gate + (size_t)s * c->gate_slot, d_gate, gb,
+                    cudaMemcpyDeviceToDevice, stream);
+    if (ub > 0) {
+        cudaMemcpyAsync(c->d_up + (size_t)s * c->up_slot, d_up, ub,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    cudaMemcpyAsync(c->d_down + (size_t)s * c->down_slot, d_down, db,
+                    cudaMemcpyDeviceToDevice, stream);
+}
+
+// Per-layer callback state for q4_cache_admit_d2d().
+typedef struct {
+    q4_exp_cache_t *cache;
+    int             layer;
+    size_t          gb, ub, db;
+} q4_prefill_d2d_cb_t;
+
+static void q4_prefill_on_miss_staged(void *user, int exp_id,
+                                      const void *d_gate, const void *d_up,
+                                      const void *d_down, cudaStream_t stream) {
+    q4_prefill_d2d_cb_t *cb = (q4_prefill_d2d_cb_t *)user;
+    q4_cache_admit_d2d(cb->cache, cb->layer, exp_id, d_gate, d_up, d_down,
+                       cb->gb, cb->ub, cb->db, stream);
+}
+
 // ============================================================================
 // GPU Context & Upload
 // ============================================================================
@@ -3581,15 +3669,19 @@ static inline int q4_flash_sdpa_enabled(void) {
     return cached;
 }
 
-// PF8: PF6's tuff_prefill_moe_layer streams misses through its own pinned
-// ping-pong H2D engine, which can contend with the async H2D admission of the
-// decode LFRU cache during prefill. Default on; TUFF_QWEN4_PREFILL_ADMIT=0
-// disables cache admission in the PF6 prefill path for clean A/B tests.
-static inline int q4_prefill_admit_enabled(void) {
+// PF9: prefill LFRU cache admission mode.
+//   2 (default): instant D2D via tuff_prefill_moe_layer's on_miss_staged hook
+//   1: legacy async CPU memcpy + PCIe H2D via q4_cache_admit
+//   0: disabled (clean A/B)
+// TUFF_QWEN4_PREFILL_ADMIT selects the mode; values are clamped to 0..2.
+static inline int q4_prefill_admit_mode(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("TUFF_QWEN4_PREFILL_ADMIT");
-        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        int v = (e && e[0]) ? atoi(e) : 2;
+        if (v < 0) v = 0;
+        if (v > 2) v = 2;
+        cached = v;
     }
     return cached;
 }
@@ -3888,9 +3980,12 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_q, Q4_MAX_BATCH * 4096 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_gate, Q4_MAX_BATCH * 4096 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_attn_pre, Q4_MAX_BATCH * 4096 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_m, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_l, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_o, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * m->key_length * sizeof(float)));
+    // PF9: only one token's SDPA scratch is live at a time.  The FlashDecoding
+    // split path is single-token by construction, and the per-token fallback
+    // loop below reuses this slot sequentially on c->stream.
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_m, (size_t)m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_l, (size_t)m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_o, (size_t)m->head_count * Q4_SDPA_SPLITS * m->key_length * sizeof(float)));
 
     Q4_CUDA_CHECK(cudaMalloc(&c->d_qkvz, Q4_MAX_BATCH * 12288 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_ba, Q4_MAX_BATCH * 64 * sizeof(float)));
@@ -5074,9 +5169,10 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 for (int t = 0; t < n_tok; ++t) {
                     int pos = pos0 + t;
                     if (flash_sdpa) {
-                        float *m_t = c->d_sdpa_m + (size_t)t * nh * Q4_SDPA_SPLITS;
-                        float *l_t = c->d_sdpa_l + (size_t)t * nh * Q4_SDPA_SPLITS;
-                        float *o_t = c->d_sdpa_o + (size_t)t * nh * Q4_SDPA_SPLITS * hd;
+                        // PF9: single-token scratch, reused sequentially per token.
+                        float *m_t = c->d_sdpa_m;
+                        float *l_t = c->d_sdpa_l;
+                        float *o_t = c->d_sdpa_o;
                         if (c->q8_kv) {
                             k_attn_sdpa_split_q8<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
                                 c->d_q + (size_t)t * q_stride,
@@ -5286,8 +5382,16 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             memset((void *)c->d_up_tbl,   0, (size_t)n_experts * sizeof(void *));
             memset((void *)c->d_down_tbl, 0, (size_t)n_experts * sizeof(void *));
 
+            const int admit_mode = q4_prefill_admit_mode();
             int *uniq_miss = c->b_uniq_miss;
             int n_uniq_miss = 0;
+            // D2D mode: remember every slot hit by this layer so we can bump its
+            // LFRU protection to the final tick after all token lookups.  Without
+            // this, a hit found while processing token 0 has an older slot_prot
+            // than a later token's lookup tick and could be evicted by a miss
+            // staged for the same layer.
+            int *layer_hits = (admit_mode == 2) ? c->b_hit_slots : NULL;
+            int n_layer_hits = 0;
             for (int t = 0; t < n_tok; ++t) {
                 const int *t_top_idx = c->h_top_idx + t * 16;
                 const float *t_top_w = c->h_top_w + t * 16;
@@ -5305,7 +5409,11 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         c->d_gate_tbl[e] = c->cache->d_gate + (size_t)slots[k] * c->cache->gate_slot;
                         c->d_up_tbl[e]   = c->cache->d_up   + (size_t)slots[k] * c->cache->up_slot;
                         c->d_down_tbl[e] = c->cache->d_down + (size_t)slots[k] * c->cache->down_slot;
-                    } else {
+                        if (layer_hits && n_layer_hits < Q4_MAX_BATCH * 16)
+                            layer_hits[n_layer_hits++] = slots[k];
+                    } else if (admit_mode == 1) {
+                        // Legacy path needs the list up-front; D2D mode gets each
+                        // miss id from tuff_prefill_moe_layer()'s callback.
                         int seen = 0;
                         for (int u = 0; u < n_uniq_miss; ++u) {
                             if (uniq_miss[u] == e) { seen = 1; break; }
@@ -5314,10 +5422,23 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     }
                 }
             }
-            // Warm the decode LFRU cache with this batch's misses.
-            if (q4_prefill_admit_enabled() && c->cache && n_uniq_miss > 0)
+            if (layer_hits && c->cache) {
+                pthread_mutex_lock(&c->cache->mu);
+                uint64_t tick = c->cache->tick;
+                for (int i = 0; i < n_layer_hits; ++i) {
+                    int s = layer_hits[i];
+                    if (s >= 0 && s < c->cache->n_slots) {
+                        c->cache->slot_use[s]  = tick;
+                        c->cache->slot_prot[s] = tick;
+                    }
+                }
+                pthread_mutex_unlock(&c->cache->mu);
+            }
+            // Legacy async CPU+PCIe admission (mode 1 only; mode 2 is D2D below).
+            if (admit_mode == 1 && c->cache && n_uniq_miss > 0)
                 q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
 
+            q4_prefill_d2d_cb_t d2d_cb;
             tuff_prefill_moe_layer_desc_t desc;
             memset(&desc, 0, sizeof(desc));
             desc.n_experts       = n_experts;
@@ -5343,6 +5464,18 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             desc.h_scale_down    = NULL;
             desc.on_miss_staged  = NULL;
             desc.on_miss_user    = NULL;
+
+            // PF9: cheat the cache warm-up with instant D2D copies of the
+            // experts tuff_prefill_moe_layer() already staged in VRAM.
+            if (admit_mode == 2 && c->cache) {
+                d2d_cb.cache = c->cache;
+                d2d_cb.layer = (int)il;
+                d2d_cb.gb    = gate_bytes;
+                d2d_cb.ub    = up_bytes;
+                d2d_cb.db    = down_bytes;
+                desc.on_miss_staged = q4_prefill_on_miss_staged;
+                desc.on_miss_user   = &d2d_cb;
+            }
 
             if (tuff_prefill_moe_layer(c->prefill_moe_ctx, &desc, n_tok,
                                        c->h_topk_ids, c->h_topk_w,
@@ -5458,7 +5591,10 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         }
 
         if (total_miss > 0) {
-            if (c->cache && n_uniq_miss > 0) q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
+            // No on_miss_staged hook on the PF2+PF3 fallback path, so both
+            // admission modes 1 and 2 use the legacy async H2D admit here.
+            if (q4_prefill_admit_mode() != 0 && c->cache && n_uniq_miss > 0)
+                q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
             int n_pcie_u = 0;
             if (c->pcie_enabled && n_uniq_miss >= 4) {
                 n_pcie_u = (n_uniq_miss >= 5) ? 2 : 1;
@@ -5624,7 +5760,8 @@ int qwen4_gpu_max_batch(const qwen4_gpu_ctx_t *c) {
             static int chunk = -1;
             if (chunk < 0) {
                 const char *e = getenv("TUFF_QWEN4_PREFILL_CHUNK");
-                int v = (e && e[0]) ? atoi(e) : Q4_MAX_BATCH;
+                // PF9: default chunk is now 512; still clamped to a valid range.
+                int v = (e && e[0]) ? atoi(e) : 512;
                 if (v < 1) v = 1;
                 if (v > Q4_MAX_BATCH) v = Q4_MAX_BATCH;
                 chunk = v;
