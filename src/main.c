@@ -2728,6 +2728,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     }
 
     double *tok_per_sec = (double*)malloc((size_t)n_runs * sizeof(double));
+    double *prefill_tps = (double*)malloc((size_t)n_runs * sizeof(double));
 
     drafter_t *drafter = NULL;
     if (spec_draft_model) {
@@ -2750,6 +2751,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
             if (lfm_spec) { free(lfm_sp.hist); free(lfm_sp.ink_policy); }
             if (drafter) drafter_free(drafter);
             free(tok_per_sec);
+            free(prefill_tps);
             tokenizer_free(tok);
             return 3;
         }
@@ -2760,8 +2762,12 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         int32_t *warmup_seq = (int32_t*)malloc((size_t)(n_prompt + n_warmup + 1) * sizeof(int32_t));
         memcpy(warmup_seq, prompt_tokens, (size_t)n_prompt * sizeof(int32_t));
 
+        double pf_t0 = omp_get_wtime();
         curr_token = prefill(vtable, eng, prompt_tokens, n_prompt, 0, prefill_batch, prefill_batch_explicit, vtable->model_get_vocab_size(model));
+        double pf_t1 = omp_get_wtime();
         if (curr_token < 0) job_exit(3);
+        double pf_dt = pf_t1 - pf_t0;
+        prefill_tps[run] = (pf_dt > 0.0) ? (double)n_prompt / pf_dt : 0.0;
         pos = n_prompt;
         tm_mark("prefill (prompt forward, incl. graph capture)");
         if (lfm_spec) {
@@ -2922,7 +2928,20 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     }
     double spread = (max_v - min_v) / 2.0;
 
+    double pf_mean = 0.0;
+    for (int r = 0; r < n_runs; ++r) pf_mean += prefill_tps[r];
+    pf_mean /= n_runs;
+
+    double pf_min = prefill_tps[0], pf_max = prefill_tps[0];
+    for (int r = 1; r < n_runs; ++r) {
+        if (prefill_tps[r] < pf_min) pf_min = prefill_tps[r];
+        if (prefill_tps[r] > pf_max) pf_max = prefill_tps[r];
+    }
+    double pf_spread = (pf_max - pf_min) / 2.0;
+
     fprintf(stderr, "\n========================================================================\n");
+    fprintf(stderr, " Pipeline Prefill Speed: %.2f +/- %.2f tok/s (mean of %d runs, %d prompt tokens)\n",
+            pf_mean, pf_spread, n_runs, n_prompt);
     fprintf(stderr, " Pipeline Generation Speed: %.2f +/- %.2f tok/s (mean of %d runs, %d warmup + %d timed)\n",
             mean, spread, n_runs, n_warmup, n_predict);
     fprintf(stderr, " RSS: %.1f MiB\n", rss_mib());
@@ -2936,6 +2955,7 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
     fprintf(stderr, "========================================================================\n");
 
     free(tok_per_sec);
+    free(prefill_tps);
     tokenizer_free(tok);
     return 0;
 }
