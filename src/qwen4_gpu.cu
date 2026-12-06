@@ -968,6 +968,17 @@ __global__ void k_hc_combine(float * __restrict__ res_hc, const float * __restri
     res_hc[idx] += block_out[j] * w;
 }
 
+__global__ void k_hc_combine_batch(float * __restrict__ res_hc, const float * __restrict__ block_out, const float * __restrict__ inject, int n_embd, int hc) {
+    int t = blockIdx.y;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int hc_dim = hc * n_embd;
+    if (idx >= hc_dim) return;
+    int s = idx / n_embd;
+    int j = idx % n_embd;
+    float w = 2.0f * d_sigmoid(inject[(size_t)t * 16 + s]);
+    res_hc[(size_t)t * hc_dim + idx] += block_out[(size_t)t * n_embd + j] * w;
+}
+
 // Fused k_hc_combine + k_hc_norm: 4 blocks (1 per stream s=0..3), 256 threads/block
 __global__ void k_hc_combine_norm(
     float * __restrict__ res_hc,
@@ -1680,6 +1691,78 @@ __global__ void k_shexp_set(const float * __restrict__ sd, const float * __restr
     }
 }
 
+__global__ void k_moe_router_topk_batch(
+    const float * __restrict__ r_logits,
+    int * __restrict__ top_idx,
+    float * __restrict__ top_w,
+    int n_exp,
+    int k_used,
+    int r_stride
+) {
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    const float *rl = r_logits + (size_t)t * r_stride;
+    int *ti = top_idx + (size_t)t * 16;
+    float *tw = top_w + (size_t)t * 16;
+    __shared__ float s_p[256];
+    float v = (tid < n_exp) ? rl[tid] : -1e30f;
+    s_p[tid] = v;
+    __syncthreads();
+
+    __shared__ float s_red[256];
+    s_red[tid] = v;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) s_red[tid] = fmaxf(s_red[tid], s_red[tid + off]);
+        __syncthreads();
+    }
+    float mx = s_red[0];
+    float ev = (tid < n_exp) ? expf(v - mx) : 0.0f;
+    s_p[tid] = ev;
+    s_red[tid] = ev;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    float inv = 1.0f / s_red[0];
+    if (tid < n_exp) s_p[tid] *= inv;
+    __syncthreads();
+
+    if (tid == 0) {
+        float sum_tw = 0.0f;
+        for (int k = 0; k < k_used; ++k) {
+            int best = 0; float bv = -1.0f;
+            for (int e = 0; e < n_exp; ++e) {
+                if (s_p[e] > bv) { bv = s_p[e]; best = e; }
+            }
+            ti[k] = best;
+            tw[k] = bv;
+            sum_tw += bv;
+            s_p[best] = -2.0f;
+        }
+        for (int k = 0; k < k_used; ++k) tw[k] /= sum_tw;
+    }
+}
+
+__global__ void k_swiglu_vec_batch(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ out, int n) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        size_t idx = (size_t)t * n + i;
+        out[idx] = d_silu(g[idx]) * u[idx];
+    }
+}
+
+__global__ void k_shexp_set_batch(const float * __restrict__ sd, const float * __restrict__ sdot, float * __restrict__ block_out, int n, int sdot_stride) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        size_t idx = (size_t)t * n + i;
+        block_out[idx] = d_sigmoid(sdot[(size_t)t * sdot_stride]) * sd[idx];
+    }
+}
+
 __global__ void k_add_vec(float * __restrict__ dst, const float * __restrict__ src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
@@ -2168,7 +2251,8 @@ typedef struct {
     q4_dev_t ffn_gate_inp, ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 } q4_dev_layer_t;
 
-#define Q4_MAX_BATCH 16
+#define Q4_MAX_BATCH 64
+#define Q4_CKPT_MAX  3
 
 struct qwen4_gpu_ctx {
     const qwen4_model_t *m;
@@ -2196,9 +2280,9 @@ struct qwen4_gpu_ctx {
     size_t  conv_pool_bytes, ssm_pool_bytes, ple_hist_bytes;
     size_t  conv_layer_bytes, ssm_layer_bytes;
     int    *gdn_idx_of_layer;
-    float  *d_ckpt_conv[Q4_MAX_BATCH - 1];
-    float  *d_ckpt_ssm[Q4_MAX_BATCH - 1];
-    float  *d_ckpt_ple[Q4_MAX_BATCH - 1];
+    float  *d_ckpt_conv[Q4_CKPT_MAX];
+    float  *d_ckpt_ssm[Q4_CKPT_MAX];
+    float  *d_ckpt_ple[Q4_CKPT_MAX];
     int     ckpt_allocated;
     int     allow_ckpt;
     int     last_batch_n;
@@ -2213,6 +2297,8 @@ struct qwen4_gpu_ctx {
     // Pinned host bounce buffers (sized for Q4_MAX_BATCH)
     float *h_inpL, *h_ple_emb, *h_cur, *h_miss_accum, *h_top_w;
     int   *h_top_idx;
+    int   *b_hit_slots, *b_hit_tok, *b_miss_ids, *b_uniq_miss, *b_cpu_miss_ids;
+    float *b_hit_w, *b_miss_w, *b_cpu_miss_w;
     int32_t *tok_hist;
 
     q4_exp_cache_t *cache;
@@ -2362,6 +2448,15 @@ static inline int q4_prefill_gemm_enabled(void) {
     return cached && !tuff_exact();
 }
 
+static inline int q4_prefill_fast_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_PREFILL_FAST");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached && !tuff_exact();
+}
+
 static inline int q4_prefill_gemm_supports(int w_type, int in_dim) {
     switch (w_type) {
         case GGML_TYPE_F32:
@@ -2381,7 +2476,7 @@ static void launch_gemv_batch(const q4_dev_t *W, const float *d_x, float *d_y,
                               int n_tok, int stride_x, int stride_y, cudaStream_t stream) {
     int in_dim = W->in_dim;
     int n_rows = W->out_dim;
-    if (n_tok >= 4 && q4_prefill_gemm_enabled() &&
+    if (n_tok >= 4 && (q4_prefill_gemm_enabled() || q4_prefill_fast_enabled()) &&
         stride_x == in_dim && stride_y == n_rows &&
         q4_prefill_gemm_supports(W->type, in_dim)) {
         tuff_prefill_gemm_dense(W->type, W->dev, d_x, d_y, n_tok, in_dim, n_rows, 0, stream);
@@ -2517,7 +2612,7 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sdot, Q4_MAX_BATCH * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_act, Q4_MAX_BATCH * 16 * m->expert_ffn_len * sizeof(float)));
 
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_logits, Q4_MAX_BATCH * m->vocab_size * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_logits, 4 * m->vocab_size * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_blk_val, 256 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_blk_idx, 256 * sizeof(int)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_best_tok, Q4_MAX_BATCH * sizeof(int)));
@@ -2583,6 +2678,14 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     cudaMallocHost(&c->h_miss_accum, Q4_MAX_BATCH * m->n_embd * sizeof(float));
     cudaMallocHost(&c->h_top_idx, Q4_MAX_BATCH * 16 * sizeof(int));
     cudaMallocHost(&c->h_top_w, Q4_MAX_BATCH * 16 * sizeof(float));
+    c->b_hit_slots    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_hit_tok      = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_hit_w        = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
+    c->b_miss_ids     = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_miss_w       = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
+    c->b_uniq_miss    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_cpu_miss_ids = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_cpu_miss_w   = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
     c->tok_hist = (int32_t *)calloc((size_t)c->max_seq_len, sizeof(int32_t));
 
     if (c->has_mtp) {
@@ -2696,7 +2799,7 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     }
     if (c->d_conv_pool) cudaFree(c->d_conv_pool);
     if (c->d_ssm_pool)  cudaFree(c->d_ssm_pool);
-    for (int i = 0; i < Q4_MAX_BATCH - 1; ++i) {
+    for (int i = 0; i < Q4_CKPT_MAX; ++i) {
         if (c->d_ckpt_conv[i]) cudaFree(c->d_ckpt_conv[i]);
         if (c->d_ckpt_ssm[i])  cudaFree(c->d_ckpt_ssm[i]);
         if (c->d_ckpt_ple[i])  cudaFree(c->d_ckpt_ple[i]);
@@ -2729,6 +2832,9 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
 
     cudaFreeHost(c->h_inpL); cudaFreeHost(c->h_ple_emb); cudaFreeHost(c->h_cur);
     cudaFreeHost(c->h_miss_accum); cudaFreeHost(c->h_top_idx); cudaFreeHost(c->h_top_w);
+    free(c->b_hit_slots); free(c->b_hit_tok); free(c->b_hit_w);
+    free(c->b_miss_ids); free(c->b_miss_w); free(c->b_uniq_miss);
+    free(c->b_cpu_miss_ids); free(c->b_cpu_miss_w);
     free(c->tok_hist);
     if (c->ev_router) cudaEventDestroy(c->ev_router);
     if (c->pcie_stream) {
@@ -3391,6 +3497,7 @@ static void launch_hc_mix_batch(
 }
 
 static int q4_ensure_ckpts(qwen4_gpu_ctx_t *c, int need) {
+    if (need > Q4_CKPT_MAX) return -1;
     if (c->ckpt_allocated >= need) return 0;
     for (int i = c->ckpt_allocated; i < need; ++i) {
         if (c->conv_pool_bytes > 0 && cudaMalloc(&c->d_ckpt_conv[i], c->conv_pool_bytes) != cudaSuccess) return -1;
@@ -3404,6 +3511,7 @@ static int q4_ensure_ckpts(qwen4_gpu_ctx_t *c, int need) {
 int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok, int pos0,
                             int32_t *argmax_out, float *logits_out) {
     if (!c || n_tok <= 0 || n_tok > Q4_MAX_BATCH) return -1;
+    if (n_tok > 4 && (logits_out || argmax_out)) return -1;
     if (n_tok == 1) {
         int32_t tok = qwen4_gpu_forward_token(c, tokens[0], pos0, logits_out);
         if (argmax_out) argmax_out[0] = tok;
@@ -3420,11 +3528,13 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
     static int b_steps = 0;
     static long long b_umiss = 0, b_tmiss = 0;
 
+    const int fast = q4_prefill_fast_enabled();
     const qwen4_model_t *m = c->m;
     const int n_embd = (int)m->n_embd;
     const int hc = (int)m->hc_count;
     const int hc_dim = hc * n_embd;
     const int ple_stride = (((int)m->ple_n_heads * (int)m->ple_head_dim + 3) / 4) * 4;
+    const int ple_in_stride = fast ? (int)(m->ple_n_heads * m->ple_head_dim) : ple_stride;
 
     for (int t = 0; t < n_tok; ++t) {
         if (pos0 + t < c->max_seq_len) c->tok_hist[pos0 + t] = tokens[t];
@@ -3461,14 +3571,18 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                             uint32_t h_i = base + g;
                             uint64_t row = (mixed % m->ple_head_vocab_sizes[h_i]) + m->ple_head_offsets[h_i];
                             host_dequant_row(&m->per_layer_token_embd, (int64_t)row,
-                                             c->h_ple_emb + (size_t)t * ple_stride + h_i * m->ple_head_dim);
+                                             c->h_ple_emb + (size_t)t * ple_in_stride + h_i * m->ple_head_dim);
                         }
                     }
                 }
-                cudaMemcpyAsync(c->d_ple_emb, c->h_ple_emb, (size_t)n_tok * ple_stride * sizeof(float), cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_ple_emb, c->h_ple_emb, (size_t)n_tok * ple_in_stride * sizeof(float), cudaMemcpyHostToDevice, c->stream);
             }
-            launch_gemv_batch(&dl->ple_key, c->d_ple_emb, c->d_ple_key, n_tok, ple_stride, hc_dim, c->stream);
-            launch_gemv_batch(&dl->ple_value, c->d_ple_emb, c->d_ple_val, n_tok, ple_stride, n_embd, c->stream);
+            launch_gemv_batch(&dl->ple_key, c->d_ple_emb, c->d_ple_key, n_tok,
+                              fast ? dl->ple_key.in_dim : ple_stride,
+                              fast ? dl->ple_key.out_dim : hc_dim, c->stream);
+            launch_gemv_batch(&dl->ple_value, c->d_ple_emb, c->d_ple_val, n_tok,
+                              fast ? dl->ple_value.in_dim : ple_stride,
+                              fast ? dl->ple_value.out_dim : n_embd, c->stream);
             int kern = (int)m->ple_conv_kernel;
             int dil = (int)m->ple_ngram_size;
             int hist = (kern - 1) * dil;
@@ -3493,53 +3607,64 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         launch_hc_mix_batch(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1, n_tok);
 
         if (hl->is_attn) {
-            launch_gemv_batch(&dl->attn_q, c->d_cur, c->d_qfull, n_tok, n_embd, 16384, c->stream);
-            launch_gemv_batch(&dl->attn_k, c->d_cur, c->d_kcur,  n_tok, n_embd, 512,   c->stream);
-            launch_gemv_batch(&dl->attn_v, c->d_cur, c->d_vcur,  n_tok, n_embd, 512,   c->stream);
             int nh = (int)m->head_count;
             int nkv = (int)m->head_count_kv;
             int hd = (int)m->key_length;
             int kv_dim = nkv * hd;
             int half_rot = (int)m->rope_dim_count / 2;
+            int qfull_stride    = fast ? dl->attn_q.out_dim : 16384;
+            int kcur_stride     = fast ? dl->attn_k.out_dim : 512;
+            int vcur_stride     = fast ? dl->attn_v.out_dim : 512;
+            int attn_pre_stride = fast ? dl->attn_output.in_dim : 4096;
+            int q_stride        = fast ? (nh * hd) : 4096;
+            launch_gemv_batch(&dl->attn_q, c->d_cur, c->d_qfull, n_tok, fast ? dl->attn_q.in_dim : n_embd, qfull_stride, c->stream);
+            launch_gemv_batch(&dl->attn_k, c->d_cur, c->d_kcur,  n_tok, fast ? dl->attn_k.in_dim : n_embd, kcur_stride,  c->stream);
+            launch_gemv_batch(&dl->attn_v, c->d_cur, c->d_vcur,  n_tok, fast ? dl->attn_v.in_dim : n_embd, vcur_stride,  c->stream);
             for (int t = 0; t < n_tok; ++t) {
                 int pos = pos0 + t;
                 if (c->q8_kv) {
                     int kv_blks = kv_dim >> 5;
                     k_attn_prep_rope_kv_q8<<<nh + nkv, hd, 0, c->stream>>>(
-                        c->d_qfull + (size_t)t * 16384, c->d_kcur + (size_t)t * 512, c->d_vcur + (size_t)t * 512,
+                        c->d_qfull + (size_t)t * qfull_stride, c->d_kcur + (size_t)t * kcur_stride, c->d_vcur + (size_t)t * vcur_stride,
                         (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                         (q4_blk_q8_0 *)c->d_k_caches[il] + (size_t)pos * kv_blks,
                         (q4_blk_q8_0 *)c->d_v_caches[il] + (size_t)pos * kv_blks,
                         nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                     );
                     k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                         (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                        c->d_attn_pre + (size_t)t * 4096,
+                        c->d_attn_pre + (size_t)t * attn_pre_stride,
                         nh, nkv, hd, pos + 1
                     );
                 } else {
                     k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
-                        c->d_qfull + (size_t)t * 16384, c->d_kcur + (size_t)t * 512, c->d_vcur + (size_t)t * 512,
+                        c->d_qfull + (size_t)t * qfull_stride, c->d_kcur + (size_t)t * kcur_stride, c->d_vcur + (size_t)t * vcur_stride,
                         (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                         (__half *)c->d_k_caches[il] + (size_t)pos * kv_dim,
                         (__half *)c->d_v_caches[il] + (size_t)pos * kv_dim,
                         nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                     );
                     k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                        c->d_q + (size_t)t * q_stride, c->d_gate + (size_t)t * q_stride,
                         (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                        c->d_attn_pre + (size_t)t * 4096,
+                        c->d_attn_pre + (size_t)t * attn_pre_stride,
                         nh, nkv, hd, pos + 1
                     );
                 }
             }
-            launch_gemv_batch(&dl->attn_output, c->d_attn_pre, c->d_block_out, n_tok, 4096, n_embd, c->stream);
+            launch_gemv_batch(&dl->attn_output, c->d_attn_pre, c->d_block_out, n_tok,
+                              attn_pre_stride, fast ? dl->attn_output.out_dim : n_embd, c->stream);
         } else {
-            launch_gemv_batch(&dl->attn_qkv_gate,  c->d_cur, c->d_qkvz, n_tok, n_embd, 12288, c->stream);
-            launch_gemv_batch(&dl->ssm_beta_alpha, c->d_cur, c->d_ba,   n_tok, n_embd, 64,    c->stream);
+            int qkvz_stride  = fast ? dl->attn_qkv_gate.out_dim : 12288;
+            int ba_stride    = fast ? dl->ssm_beta_alpha.out_dim : 64;
+            int out_v_stride = fast ? dl->ssm_out.in_dim : 4096;
+            launch_gemv_batch(&dl->attn_qkv_gate,  c->d_cur, c->d_qkvz, n_tok,
+                              fast ? dl->attn_qkv_gate.in_dim : n_embd, qkvz_stride, c->stream);
+            launch_gemv_batch(&dl->ssm_beta_alpha, c->d_cur, c->d_ba,   n_tok,
+                              fast ? dl->ssm_beta_alpha.in_dim : n_embd, ba_stride, c->stream);
             int nk = (int)m->ssm_group_count;
             int nv = (int)m->ssm_time_step_rank;
             int hd = (int)m->ssm_state_size;
@@ -3551,7 +3676,7 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int gdn_i = c->gdn_idx_of_layer[il];
             for (int t = 0; t < n_tok; ++t) {
                 k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_qkvz + (size_t)t * 12288, (const float *)dl->ssm_conv1d.dev,
+                    c->d_qkvz + (size_t)t * qkvz_stride, (const float *)dl->ssm_conv1d.dev,
                     c->d_conv_states[il], c->d_qkv_conv + (size_t)t * 8192,
                     conv_ch, kern, hist
                 );
@@ -3560,10 +3685,10 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     c->d_qkv_conv + (size_t)t * 8192,
                     c->d_qkv_conv + (size_t)t * 8192 + key_dim,
                     c->d_qkv_conv + (size_t)t * 8192 + 2 * key_dim,
-                    c->d_qkvz + (size_t)t * 12288 + conv_ch,
-                    c->d_ba + (size_t)t * 64,
+                    c->d_qkvz + (size_t)t * qkvz_stride + conv_ch,
+                    c->d_ba + (size_t)t * ba_stride,
                     (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
-                    c->d_ssm_states[il], c->d_out_v + (size_t)t * 4096,
+                    c->d_ssm_states[il], c->d_out_v + (size_t)t * out_v_stride,
                     nk, nv, hd, m->rms_norm_eps
                 );
                 if (c->allow_ckpt && t < n_tok - 1) {
@@ -3573,25 +3698,38 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                                     c->d_ssm_states[il], c->ssm_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
                 }
             }
-            launch_gemv_batch(&dl->ssm_out, c->d_out_v, c->d_block_out, n_tok, 4096, n_embd, c->stream);
+            launch_gemv_batch(&dl->ssm_out, c->d_out_v, c->d_block_out, n_tok,
+                              out_v_stride, fast ? dl->ssm_out.out_dim : n_embd, c->stream);
         }
-        for (int t = 0; t < n_tok; ++t) {
-            k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
-                c->d_res_hc + (size_t)t * hc_dim, c->d_block_out + (size_t)t * n_embd,
-                c->d_inject + (size_t)t * 16, n_embd, hc);
+        if (fast) {
+            k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_res_hc + (size_t)t * hc_dim, c->d_block_out + (size_t)t * n_embd,
+                    c->d_inject + (size_t)t * 16, n_embd, hc);
+            }
         }
 
         // MoE + Shared Expert block
         launch_hc_mix_batch(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1, n_tok);
-        launch_gemv_batch(&dl->ffn_gate_inp, c->d_cur, c->d_r_logits, n_tok, n_embd, 256, c->stream);
+        int r_stride = fast ? dl->ffn_gate_inp.out_dim : 256;
+        launch_gemv_batch(&dl->ffn_gate_inp, c->d_cur, c->d_r_logits, n_tok,
+                          fast ? dl->ffn_gate_inp.in_dim : n_embd, r_stride, c->stream);
         int k_used = (int)m->expert_used_count;
         int inter = (int)m->expert_ffn_len;
-        for (int t = 0; t < n_tok; ++t) {
-            k_moe_router_topk<<<1, 256, 0, c->stream>>>(
-                c->d_r_logits + (size_t)t * 256,
-                c->d_top_idx + (size_t)t * 16,
-                c->d_top_w + (size_t)t * 16,
-                (int)m->expert_count, k_used);
+        if (fast) {
+            k_moe_router_topk_batch<<<dim3(1, n_tok), 256, 0, c->stream>>>(
+                c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used, r_stride);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                k_moe_router_topk<<<1, 256, 0, c->stream>>>(
+                    c->d_r_logits + (size_t)t * 256,
+                    c->d_top_idx + (size_t)t * 16,
+                    c->d_top_w + (size_t)t * 16,
+                    (int)m->expert_count, k_used);
+            }
         }
 
         cudaMemcpyAsync(c->h_top_idx, c->d_top_idx, (size_t)n_tok * 16 * sizeof(int), cudaMemcpyDeviceToHost, c->stream);
@@ -3600,32 +3738,50 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         cudaEventRecord(c->ev_router, c->stream);
 
         // Shared expert batched
-        launch_gemv_batch(&dl->ffn_gate_shexp,     c->d_cur, c->d_sg,   n_tok, n_embd, inter, c->stream);
-        launch_gemv_batch(&dl->ffn_up_shexp,       c->d_cur, c->d_su,   n_tok, n_embd, inter, c->stream);
-        for (int t = 0; t < n_tok; ++t) {
-            k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(
-                c->d_sg + (size_t)t * inter, c->d_su + (size_t)t * inter, c->d_sg + (size_t)t * inter, inter);
+        launch_gemv_batch(&dl->ffn_gate_shexp,     c->d_cur, c->d_sg,   n_tok,
+                          fast ? dl->ffn_gate_shexp.in_dim : n_embd,
+                          fast ? dl->ffn_gate_shexp.out_dim : inter, c->stream);
+        launch_gemv_batch(&dl->ffn_up_shexp,       c->d_cur, c->d_su,   n_tok,
+                          fast ? dl->ffn_up_shexp.in_dim : n_embd,
+                          fast ? dl->ffn_up_shexp.out_dim : inter, c->stream);
+        if (fast) {
+            k_swiglu_vec_batch<<<dim3((inter + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_sg, c->d_su, c->d_sg, inter);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_sg + (size_t)t * inter, c->d_su + (size_t)t * inter, c->d_sg + (size_t)t * inter, inter);
+            }
         }
-        launch_gemv_batch(&dl->ffn_down_shexp,     c->d_sg,  c->d_sd,   n_tok, inter, n_embd, c->stream);
-        launch_gemv_batch(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_sdot, n_tok, n_embd, 4,      c->stream);
-        cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
-        for (int t = 0; t < n_tok; ++t) {
-            k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
-                c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4, c->d_block_out + (size_t)t * n_embd, n_embd);
+        launch_gemv_batch(&dl->ffn_down_shexp,     c->d_sg,  c->d_sd,   n_tok,
+                          fast ? dl->ffn_down_shexp.in_dim : inter,
+                          fast ? dl->ffn_down_shexp.out_dim : n_embd, c->stream);
+        int sdot_stride = fast ? dl->ffn_gate_inp_shexp.out_dim : 4;
+        launch_gemv_batch(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_sdot, n_tok,
+                          fast ? dl->ffn_gate_inp_shexp.in_dim : n_embd, sdot_stride, c->stream);
+        if (fast) {
+            k_shexp_set_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
+        } else {
+            cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
+            for (int t = 0; t < n_tok; ++t) {
+                k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4, c->d_block_out + (size_t)t * n_embd, n_embd);
+            }
         }
 
         double tb_ev0 = b_prof ? q4_now_ms() : 0.0;
         cudaEventSynchronize(c->ev_router);
         if (b_prof) b_ev_ms += q4_now_ms() - tb_ev0;
 
-        int hit_slots[Q4_MAX_BATCH * 16], hit_tok[Q4_MAX_BATCH * 16];
-        float hit_w[Q4_MAX_BATCH * 16];
+        int *hit_slots = c->b_hit_slots, *hit_tok = c->b_hit_tok;
+        float *hit_w = c->b_hit_w;
         int n_hit_total = 0;
-        int miss_ids[Q4_MAX_BATCH * 16];
-        float miss_w[Q4_MAX_BATCH * 16];
+        int *miss_ids = c->b_miss_ids;
+        float *miss_w = c->b_miss_w;
         int n_miss_per_tok[Q4_MAX_BATCH] = {0};
         int total_miss = 0;
-        int uniq_miss[Q4_MAX_BATCH * 16];
+        int *uniq_miss = c->b_uniq_miss;
         int n_uniq_miss = 0;
 
         for (int t = 0; t < n_tok; ++t) {
@@ -3712,8 +3868,8 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 int p_slots[8], p_tok[8];
                 float p_w[8];
                 int n_p_pairs = 0;
-                int cpu_miss_ids[Q4_MAX_BATCH * 16];
-                float cpu_miss_w[Q4_MAX_BATCH * 16];
+                int *cpu_miss_ids = c->b_cpu_miss_ids;
+                float *cpu_miss_w = c->b_cpu_miss_w;
                 int cpu_n_miss[Q4_MAX_BATCH] = {0};
                 int cpu_total = 0;
                 for (int t = 0; t < n_tok; ++t) {
@@ -3784,10 +3940,15 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             }
         }
 
-        for (int t = 0; t < n_tok; ++t) {
-            k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
-                c->d_res_hc + (size_t)t * hc_dim, c->d_block_out + (size_t)t * n_embd,
-                c->d_inject + (size_t)t * 16, n_embd, hc);
+        if (fast) {
+            k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_res_hc + (size_t)t * hc_dim, c->d_block_out + (size_t)t * n_embd,
+                    c->d_inject + (size_t)t * 16, n_embd, hc);
+            }
         }
     }
 
@@ -3830,7 +3991,11 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
 
 int qwen4_gpu_max_batch(const qwen4_gpu_ctx_t *c) {
     if (!c) return 4;
-    return (!c->allow_ckpt && q4_prefill_gemm_enabled()) ? Q4_MAX_BATCH : 4;
+    if (!c->allow_ckpt) {
+        if (q4_prefill_fast_enabled()) return Q4_MAX_BATCH;
+        if (q4_prefill_gemm_enabled()) return 16;
+    }
+    return 4;
 }
 
 int qwen4_gpu_rollback(qwen4_gpu_ctx_t *c, int n_keep) {
