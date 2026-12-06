@@ -89,6 +89,18 @@ void cpu_expert_gateup_swiglu_rows(float *act, const void *gw, const void *uw,
                                    const block_q8_K *q8x,
                                    int64_t in_dim, int64_t ffn_dim, int64_t r0, int64_t r1);
 
+// P3: N-column (2..4) row-range dot for grouped CPU MoE prefill. For each output row r in
+// [r0, r1), the quantized weight row is decoded ONCE and dotted against all `ncols` Q8_K
+// activation columns; dst[c][r] receives column c's result (absolute row indexing, same as
+// expert_mat_vec_cpu_rows). Each column runs the exact same arithmetic sequence as the
+// single-column kernel, so every output element is bit-identical to calling
+// expert_mat_vec_cpu_rows for that column alone. Fast path only (AVX2, q8_K activation,
+// Q4_K/Q5_K/Q6_K weights, in_dim % 256 == 0). ncols must be in [2, 4].
+void expert_mat_vec_cpu_multi_rows(float *const *dst, const void *w, ggml_type_t type,
+                                   int64_t in_dim, int64_t out_dim,
+                                   const block_q8_K *const *q8src, int ncols,
+                                   int64_t r0, int64_t r1);
+
 // H15: two-column (shared-miss) forms. A miss selected by both tokens is evaluated against
 // both activations in one pass over the mmap'd weights: the row loop reads each weight row
 // once and accumulates both columns' dots from it, so the DRAM weight stream is halved for
