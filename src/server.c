@@ -705,6 +705,9 @@ typedef struct {
     q35_server     *q35srv;
     qwen4_model_t  *q4m;
     qwen4_engine_t *q4e;
+    int32_t        *q4_hist_tokens;
+    int             q4_hist_len;
+    int             q4_hist_cap;
     int             nslots;
     int             slot_ctx;
 } server_t;
@@ -794,6 +797,7 @@ static size_t valid_utf8_prefix_len(const unsigned char *s, size_t len) {
 
 typedef struct {
     int n_prompt;
+    int n_cache;
     int n_gen;
     int n_thought;
     double prompt_ms;
@@ -812,14 +816,14 @@ static double get_time_s(void) {
 
 static void append_usage_and_timings(buf_t *b, const completion_stats_t *st) {
     buf_appendf(b, ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-                   "\"prompt_tokens_details\":{\"cached_tokens\":0},"
+                   "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
                    "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
-                st->n_prompt, st->n_gen, st->n_prompt + st->n_gen, st->n_thought);
-    buf_appendf(b, ",\"timings\":{\"cache_n\":0,\"prompt_n\":%d,\"prompt_ms\":%.2f,"
+                st->n_prompt, st->n_gen, st->n_prompt + st->n_gen, st->n_cache, st->n_thought);
+    buf_appendf(b, ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.2f,"
                    "\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.2f,"
                    "\"predicted_n\":%d,\"predicted_ms\":%.2f,"
                    "\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.2f}",
-                st->n_prompt, st->prompt_ms, st->prompt_per_tok_ms, st->prompt_tps,
+                st->n_cache, st->n_prompt, st->prompt_ms, st->prompt_per_tok_ms, st->prompt_tps,
                 st->n_gen, st->gen_ms, st->gen_per_tok_ms, st->gen_tps);
 }
 
@@ -834,8 +838,18 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
     int n_prompt = tokenizer_tokenize(s->tok, prompt, tokens, max_seq);
     if (n_prompt <= 0) { tokens[0] = s->tok->bos_id; n_prompt = 1; }
 
+    int cached_n = 0;
     if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
-        qwen4_engine_reset(s->q4e);
+        const char *env_pc = getenv("TUFF_SERVER_PREFIX_CACHE");
+        int prefix_cache_enabled = (!env_pc || strcmp(env_pc, "0") != 0);
+        if (prefix_cache_enabled && s->q4_hist_tokens && s->q4_hist_len > 0 &&
+            n_prompt > s->q4_hist_len &&
+            memcmp(tokens, s->q4_hist_tokens, (size_t)s->q4_hist_len * sizeof(int32_t)) == 0) {
+            cached_n = s->q4_hist_len;
+        } else {
+            qwen4_engine_reset(s->q4e);
+            s->q4_hist_len = 0;
+        }
     } else {
         engine_reset_context(s->eng);
         if (sampler_params) {
@@ -851,11 +865,15 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
     int pos = 0;
     int32_t curr = tokens[0];
     if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
-        if (n_prompt > 1) {
-            qwen4_engine_forward_batch(s->q4e, tokens, n_prompt - 1, 0, NULL, NULL);
+        int n_uncached = n_prompt - cached_n;
+        if (n_uncached > 1) {
+            qwen4_engine_forward_batch(s->q4e, tokens + cached_n, n_uncached - 1, cached_n, NULL, NULL);
         }
         curr = qwen4_engine_forward_token(s->q4e, tokens[n_prompt - 1], n_prompt - 1, NULL);
         pos = n_prompt;
+        if (s->q4_hist_tokens && n_prompt <= s->q4_hist_cap) {
+            memcpy(s->q4_hist_tokens + cached_n, tokens + cached_n, (size_t)n_uncached * sizeof(int32_t));
+        }
     } else {
         for (int i = 0; i < n_prompt; i++) {
             curr = engine_forward_token(s->eng, tokens[i], pos++);
@@ -940,10 +958,19 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
                 }
             }
         }
-        curr = (s->arch == TUFF_ARCH_QWEN4EXP_MOE)
-                   ? qwen4_engine_forward_token(s->q4e, curr, pos++, NULL)
-                   : engine_forward_token(s->eng, curr, pos++);
+        if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
+            if (s->q4_hist_tokens && pos < s->q4_hist_cap) {
+                s->q4_hist_tokens[pos] = curr;
+            }
+            curr = qwen4_engine_forward_token(s->q4e, curr, pos++, NULL);
+        } else {
+            curr = engine_forward_token(s->eng, curr, pos++);
+        }
         n_gen++;
+    }
+
+    if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
+        s->q4_hist_len = (pos <= s->q4_hist_cap) ? pos : s->q4_hist_cap;
     }
 
     double t_end = get_time_s();
@@ -951,6 +978,7 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
     completion_stats_t st;
     memset(&st, 0, sizeof(st));
     st.n_prompt = n_prompt;
+    st.n_cache = cached_n;
     st.n_gen = n_gen;
     st.n_thought = n_thought;
     st.prompt_ms = (t_prefill - t_start) * 1000.0;
@@ -1473,6 +1501,9 @@ int main(int argc, char **argv) {
     s.q35srv = NULL;
     s.q4m = q4m;
     s.q4e = q4e;
+    s.q4_hist_tokens = NULL;
+    s.q4_hist_len = 0;
+    s.q4_hist_cap = 0;
     s.nslots = parallel;
     s.slot_ctx = slot_ctx;
     pthread_mutex_init(&s.lock, NULL);
@@ -1485,6 +1516,9 @@ int main(int argc, char **argv) {
         }
     } else if (arch == TUFF_ARCH_QWEN4EXP_MOE) {
         s.eng = NULL;
+        s.q4_hist_cap = max_seq;
+        s.q4_hist_tokens = (int32_t *)malloc((size_t)max_seq * sizeof(int32_t));
+        s.q4_hist_len = 0;
     } else {
         s.eng = NULL;
         q35_server_cfg cfg;
