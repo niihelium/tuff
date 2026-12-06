@@ -12,15 +12,17 @@
 #include <string.h>
 #include <time.h>
 
-// PF9: 256 -> 512 prefill chunk.  The per-token batch buffers (d_cur,
-// d_block_out, d_res_hc/d_xn/d_hc_gate, d_qfull/d_qkvz, d_ple_*, d_hit_act,
-// ...) add ~123.5 MiB for the extra 256 tokens at n_embd=2048, hc=4,
-// ffn=512, ple_stride=2049.  Shrinking d_sdpa_m/l/o from per-batch to a single
-// token reclaims ~64.25 MiB, so the net cost is ~59 MiB (~33 LFRU slots at
-// 1.81 MiB/slot for Q4_K gate/up + Q5_K down).  tuff_prefill_moe's d_act only
-// grows 4 -> 8 MiB, and q4_cache_create() still sizes >= 1600 slots at the
-// benchmark's prefill context.
-#define Q4_MAX_BATCH 512
+// PF13: 512 -> 1024 MoE prefill chunk.  The full-batch residual/routing
+// buffers (d_res_hc, d_cur, d_block_out, d_inject, d_sd/d_sdot, the router
+// top-k arrays and the MoE hit metadata) stay sized for Q4_MAX_BATCH so that
+// tuff_prefill_moe_layer() can run on the whole S=1024 batch.  Everything that
+// only lives inside one Attention/GDN/PLE/Shared-Expert phase (d_xn,
+// d_hc_gate, d_qfull/d_qkvz, d_ple_*, d_sg/d_su, ...) is micro-sliced to
+// Q4_SUB_BATCH so its VRAM footprint stays at the old 256-token size.  At
+// n_embd=2048, hc=4, ffn=512 this saves ~100 MiB versus allocating every
+// scratch buffer for 512 tokens while still supporting Q4_MAX_BATCH=1024.
+#define Q4_MAX_BATCH 1024
+#define Q4_SUB_BATCH 256
 
 static inline double q4_now_ms(void) {
     struct timespec ts;
@@ -1155,7 +1157,7 @@ static int q4_group_hits(
     float *sorted_w,
     int *sorted_orig
 ) {
-    enum { Q4_GROUP_CAP = 32768 }; // power of two, > 2 * Q4_MAX_BATCH * 16
+    enum { Q4_GROUP_CAP = 65536 }; // power of two, > 2 * Q4_MAX_BATCH * 16
     int hkey[Q4_GROUP_CAP];
     int hval[Q4_GROUP_CAP];
     for (int i = 0; i < Q4_GROUP_CAP; ++i) hkey[i] = -1;
@@ -3149,9 +3151,10 @@ static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int 
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return NULL;
     // PF6: tuff_prefill_moe_ctx_create() reserves two 48 MiB ping-pong banks plus
-    // activation/meta scratch (~100-112 MiB worst case).  Keep at least 224 MiB
-    // free after the LFRU cache so its cudaMalloc()s can never fail on an 8 GB
-    // GPU; the extra reserve only costs a handful of LFRU slots.
+    // activation/meta scratch (~112-128 MiB worst case at S=1024 with
+    // d_act = 1024 * k_used * ffn * 4).  Keep at least 224 MiB free after the
+    // LFRU cache so its cudaMalloc()s can never fail on an 8 GB GPU; the extra
+    // reserve only costs a handful of LFRU slots.
     int reserve_mib = (has_mtp || allow_ckpt) ? 384
                                              : (q4_prefill_moe_enabled() ? 224 : 128);
     const char *res_env = getenv("TUFF_QWEN4_RESERVE_MIB");
@@ -3956,32 +3959,34 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     }
 
     uint32_t hc_dim = m->hc_count * m->n_embd;
+    // PF13: full-batch trunk state (lives across the whole layer).
     Q4_CUDA_CHECK(cudaMalloc(&c->d_res_hc, Q4_MAX_BATCH * hc_dim * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_xn, Q4_MAX_BATCH * hc_dim * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_inj, Q4_MAX_BATCH * 512 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_packed, Q4_MAX_BATCH * 512 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_hc_gate, Q4_MAX_BATCH * hc_dim * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_cur, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_block_out, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_inject, Q4_MAX_BATCH * 16 * sizeof(float)));
+    // PF13: micro-slice transient scratch (only one Q4_SUB_BATCH slice is live).
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_xn, Q4_SUB_BATCH * hc_dim * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_inj, Q4_SUB_BATCH * 512 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_packed, Q4_SUB_BATCH * 512 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_hc_gate, Q4_SUB_BATCH * hc_dim * sizeof(float)));
 
     size_t ple_emb_stride = (size_t)m->ple_n_heads * m->ple_head_dim + 1;
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_emb, Q4_MAX_BATCH * ple_emb_stride * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_key, Q4_MAX_BATCH * hc_dim * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_val, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_gated, Q4_MAX_BATCH * hc_dim * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_norm_conv, Q4_MAX_BATCH * hc_dim * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_emb, Q4_SUB_BATCH * ple_emb_stride * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_key, Q4_SUB_BATCH * hc_dim * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_val, Q4_SUB_BATCH * m->n_embd * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_gated, Q4_SUB_BATCH * hc_dim * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_norm_conv, Q4_SUB_BATCH * hc_dim * sizeof(float)));
     uint32_t ple_hist = (m->ple_conv_kernel > 0 ? m->ple_conv_kernel - 1 : 3) * m->ple_ngram_size;
     c->ple_hist_bytes = (size_t)ple_hist * hc_dim * sizeof(float);
     Q4_CUDA_CHECK(cudaMalloc(&c->d_ple_conv_hist, c->ple_hist_bytes));
     cudaMemset(c->d_ple_conv_hist, 0, c->ple_hist_bytes);
 
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_qfull, Q4_MAX_BATCH * 16384 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_kcur, Q4_MAX_BATCH * 512 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_vcur, Q4_MAX_BATCH * 512 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_q, Q4_MAX_BATCH * 4096 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_gate, Q4_MAX_BATCH * 4096 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_attn_pre, Q4_MAX_BATCH * 4096 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_qfull, Q4_SUB_BATCH * 16384 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_kcur, Q4_SUB_BATCH * 512 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_vcur, Q4_SUB_BATCH * 512 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_q, Q4_SUB_BATCH * 4096 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_gate, Q4_SUB_BATCH * 4096 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_attn_pre, Q4_SUB_BATCH * 4096 * sizeof(float)));
     // PF9: only one token's SDPA scratch is live at a time.  The FlashDecoding
     // split path is single-token by construction, and the per-token fallback
     // loop below reuses this slot sequentially on c->stream.
@@ -3989,15 +3994,23 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_l, (size_t)m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_o, (size_t)m->head_count * Q4_SDPA_SPLITS * m->key_length * sizeof(float)));
 
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_qkvz, Q4_MAX_BATCH * 12288 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_ba, Q4_MAX_BATCH * 64 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_qkv_conv, Q4_MAX_BATCH * 8192 * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_out_v, Q4_MAX_BATCH * 4096 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_qkvz, Q4_SUB_BATCH * 12288 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_ba, Q4_SUB_BATCH * 64 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_qkv_conv, Q4_SUB_BATCH * 8192 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_out_v, Q4_SUB_BATCH * 4096 * sizeof(float)));
 
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_r_logits, Q4_MAX_BATCH * 256 * sizeof(float)));
+    // Router logits are written for the full batch (consumed by top-k in a
+    // second phase); size by the widest router output so the micro-sliced
+    // stores stay contiguous.
+    int router_cols = 256;
+    for (uint32_t i = 0; i < m->block_count; ++i) {
+        if (c->layers[i].ffn_gate_inp.out_dim > router_cols) router_cols = c->layers[i].ffn_gate_inp.out_dim;
+    }
+    if (c->has_mtp && c->mtp_layer.ffn_gate_inp.out_dim > router_cols) router_cols = c->mtp_layer.ffn_gate_inp.out_dim;
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_r_logits, (size_t)Q4_MAX_BATCH * router_cols * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_miss_buf, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_sg, Q4_MAX_BATCH * m->expert_ffn_len * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_su, Q4_MAX_BATCH * m->expert_ffn_len * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sg, Q4_SUB_BATCH * m->expert_ffn_len * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_su, Q4_SUB_BATCH * m->expert_ffn_len * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sd, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
     // The generic batched path keeps 4 shared-expert gate outputs per token; the fast path
     // uses the model's ffn_gate_inp_shexp.out_dim stride.  Size for the larger of the two.
@@ -4077,7 +4090,7 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     }
 
     cudaMallocHost(&c->h_inpL, Q4_MAX_BATCH * m->n_embd * sizeof(float));
-    cudaMallocHost(&c->h_ple_emb, Q4_MAX_BATCH * ple_emb_stride * sizeof(float));
+    cudaMallocHost(&c->h_ple_emb, Q4_SUB_BATCH * ple_emb_stride * sizeof(float));
     cudaMallocHost(&c->h_cur, Q4_MAX_BATCH * m->n_embd * sizeof(float));
     cudaMallocHost(&c->h_miss_accum, Q4_MAX_BATCH * m->n_embd * sizeof(float));
     cudaMallocHost(&c->h_top_idx, Q4_MAX_BATCH * 16 * sizeof(int));
@@ -4945,7 +4958,8 @@ static void launch_hc_mix_batch(
     const q4_dev_t *w_down_inject,
     const q4_dev_t *w_up,
     int has_inject,
-    int n_tok
+    int n_tok,
+    int tok_off = 0
 ) {
     const qwen4_model_t *m = c->m;
     int hc = (int)m->hc_count;
@@ -4953,39 +4967,45 @@ static void launch_hc_mix_batch(
     int hc_dim = hc * n_embd;
     float inv_hc = 1.0f / (float)hc;
     int n_lo = w_down_inject->out_dim - (has_inject ? hc : 0);
+    // PF13: the residual/cur/inject buffers are full-batch and shared across
+    // micro-slices, while d_xn/d_lo_inj/d_lo_packed/d_hc_gate are per-slice
+    // scratch (always indexed from 0).
+    float       *res_hc   = c->d_res_hc + (size_t)tok_off * hc_dim;
+    float       *cur      = c->d_cur    + (size_t)tok_off * n_embd;
+    float       *inject   = has_inject ? c->d_inject + (size_t)tok_off * 16 : c->d_inject;
 
     if (q4_hc_batch_enabled() && n_tok > 1) {
         // PF7: one 2D launch per stage, and tightly-packed GEMM strides so
         // launch_gemv_batch() selects the Tensor-Core prefill GEMM.
         k_hc_norm_batch<<<dim3(hc, n_tok), 256, 0, c->stream>>>(
-            c->d_res_hc, (const float *)w_norm->dev, c->d_xn, n_embd, hc, m->rms_norm_eps);
+            res_hc, (const float *)w_norm->dev, c->d_xn, n_embd, hc, m->rms_norm_eps);
         launch_gemv_batch(w_down_inject, c->d_xn, c->d_lo_inj, n_tok,
                           hc_dim, w_down_inject->out_dim, c->stream);
         k_hc_lo_inject_batch<<<dim3((w_down_inject->out_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
-            c->d_lo_inj, c->d_lo_packed, c->d_inject,
+            c->d_lo_inj, c->d_lo_packed, inject,
             w_down_inject->out_dim, n_lo, hc, inv_hc, has_inject);
         launch_gemv_batch(w_up, c->d_lo_packed, c->d_hc_gate, n_tok,
                           n_lo, hc_dim, c->stream);
         k_hc_gate_reduce_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
-            c->d_xn, c->d_hc_gate, c->d_cur, n_embd, hc, inv_hc);
+            c->d_xn, c->d_hc_gate, cur, n_embd, hc, inv_hc);
         return;
     }
 
     for (int t = 0; t < n_tok; ++t) {
         k_hc_norm<<<hc, 256, 0, c->stream>>>(
-            c->d_res_hc + (size_t)t * hc_dim, (const float *)w_norm->dev,
+            res_hc + (size_t)t * hc_dim, (const float *)w_norm->dev,
             c->d_xn + (size_t)t * hc_dim, n_embd, m->rms_norm_eps);
     }
     launch_gemv_batch(w_down_inject, c->d_xn, c->d_lo_inj, n_tok, hc_dim, 512, c->stream);
     for (int t = 0; t < n_tok; ++t) {
         k_hc_lo_inject<<<(w_down_inject->out_dim + 255) / 256, 256, 0, c->stream>>>(
-            c->d_lo_inj + (size_t)t * 512, c->d_inject + (size_t)t * 16, n_lo, hc, inv_hc, has_inject);
+            c->d_lo_inj + (size_t)t * 512, inject + (size_t)t * 16, n_lo, hc, inv_hc, has_inject);
     }
     launch_gemv_batch(w_up, c->d_lo_inj, c->d_hc_gate, n_tok, 512, hc_dim, c->stream);
     for (int t = 0; t < n_tok; ++t) {
         k_hc_gate_reduce<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
             c->d_xn + (size_t)t * hc_dim, c->d_hc_gate + (size_t)t * hc_dim,
-            c->d_cur + (size_t)t * n_embd, n_embd, hc, inv_hc);
+            cur + (size_t)t * n_embd, n_embd, hc, inv_hc);
     }
 }
 
@@ -5053,74 +5073,86 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         const q4_layer_t *hl = &m->layers[il];
         const q4_dev_layer_t *dl = &c->layers[il];
 
-        if (hl->is_ple) {
-            if (m->per_layer_token_embd.data && m->ple_n_heads > 0) {
-                for (int t = 0; t < n_tok; ++t) {
-                    int pos = pos0 + t;
-                    int64_t ctx[8];
-                    ctx[0] = c->tok_hist[pos];
-                    bool cut = false;
-                    for (uint32_t s = 1; s < m->ple_ngram_size; ++s) {
-                        int p = pos - (int)s;
-                        int32_t tk = (cut || p < 0) ? -1 : c->tok_hist[p];
-                        if (tk < 0 || tk == m->ple_eos_token_id) { cut = true; tk = m->ple_eos_token_id; }
-                        ctx[s] = tk;
-                    }
-                    for (uint32_t ng = 2; ng <= m->ple_ngram_size; ++ng) {
-                        uint64_t mixed = (uint64_t)ctx[0] * m->ple_multipliers[0];
-                        for (uint32_t j = 1; j < ng; ++j) mixed ^= (uint64_t)ctx[j] * m->ple_multipliers[j];
-                        uint32_t base = (ng - 2) * m->ple_heads_per_ngram;
-                        for (uint32_t g = 0; g < m->ple_heads_per_ngram; ++g) {
-                            uint32_t h_i = base + g;
-                            uint64_t row = (mixed % m->ple_head_vocab_sizes[h_i]) + m->ple_head_offsets[h_i];
-                            host_dequant_row(&m->per_layer_token_embd, (int64_t)row,
-                                             c->h_ple_emb + (size_t)t * ple_in_stride + h_i * m->ple_head_dim);
+        // ------------------------------------------------------------------
+        // Phase A: PLE + Attention/GDN block, micro-sliced to Q4_SUB_BATCH.
+        // The per-slice scratch (d_xn/d_qfull/d_qkvz/d_ple_*) is shared, while
+        // d_res_hc/d_cur/d_block_out/d_inject stay full-batch.
+        // ------------------------------------------------------------------
+        for (int s0 = 0; s0 < n_tok; s0 += Q4_SUB_BATCH) {
+            const int sc = (n_tok - s0 < Q4_SUB_BATCH) ? (n_tok - s0) : Q4_SUB_BATCH;
+
+            if (hl->is_ple) {
+                if (m->per_layer_token_embd.data && m->ple_n_heads > 0) {
+                    for (int t = 0; t < sc; ++t) {
+                        int pos = pos0 + s0 + t;
+                        int64_t ctx[8];
+                        ctx[0] = c->tok_hist[pos];
+                        bool cut = false;
+                        for (uint32_t s = 1; s < m->ple_ngram_size; ++s) {
+                            int p = pos - (int)s;
+                            int32_t tk = (cut || p < 0) ? -1 : c->tok_hist[p];
+                            if (tk < 0 || tk == m->ple_eos_token_id) { cut = true; tk = m->ple_eos_token_id; }
+                            ctx[s] = tk;
+                        }
+                        for (uint32_t ng = 2; ng <= m->ple_ngram_size; ++ng) {
+                            uint64_t mixed = (uint64_t)ctx[0] * m->ple_multipliers[0];
+                            for (uint32_t j = 1; j < ng; ++j) mixed ^= (uint64_t)ctx[j] * m->ple_multipliers[j];
+                            uint32_t base = (ng - 2) * m->ple_heads_per_ngram;
+                            for (uint32_t g = 0; g < m->ple_heads_per_ngram; ++g) {
+                                uint32_t h_i = base + g;
+                                uint64_t row = (mixed % m->ple_head_vocab_sizes[h_i]) + m->ple_head_offsets[h_i];
+                                host_dequant_row(&m->per_layer_token_embd, (int64_t)row,
+                                                 c->h_ple_emb + (size_t)t * ple_in_stride + h_i * m->ple_head_dim);
+                            }
                         }
                     }
+                    cudaMemcpyAsync(c->d_ple_emb, c->h_ple_emb, (size_t)sc * ple_in_stride * sizeof(float), cudaMemcpyHostToDevice, c->stream);
                 }
-                cudaMemcpyAsync(c->d_ple_emb, c->h_ple_emb, (size_t)n_tok * ple_in_stride * sizeof(float), cudaMemcpyHostToDevice, c->stream);
-            }
-            launch_gemv_batch(&dl->ple_key, c->d_ple_emb, c->d_ple_key, n_tok,
-                              fast ? dl->ple_key.in_dim : ple_stride,
-                              fast ? dl->ple_key.out_dim : hc_dim, c->stream);
-            launch_gemv_batch(&dl->ple_value, c->d_ple_emb, c->d_ple_val, n_tok,
-                              fast ? dl->ple_value.in_dim : ple_stride,
-                              fast ? dl->ple_value.out_dim : n_embd, c->stream);
-            int kern = (int)m->ple_conv_kernel;
-            int dil = (int)m->ple_ngram_size;
-            int hist = (kern - 1) * dil;
-            if (hc_batch) {
-                // PF7: all tokens in one 2D launch.  k_ple_conv_add stays in the
-                // per-token loop below because it carries the temporal history.
-                k_ple_norm_gate_batch<<<dim3(hc, n_tok), 256, 0, c->stream>>>(
-                    c->d_ple_key, c->d_res_hc, c->d_ple_val,
-                    (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
-                    c->d_ple_gated, c->d_ple_norm_conv, n_embd, hc, m->rms_norm_eps
-                );
-            }
-            for (int t = 0; t < n_tok; ++t) {
-                if (!hc_batch) {
-                    k_ple_norm_gate<<<hc, 256, 0, c->stream>>>(
-                        c->d_ple_key + (size_t)t * hc_dim, c->d_res_hc + (size_t)t * hc_dim, c->d_ple_val + (size_t)t * n_embd,
+                launch_gemv_batch(&dl->ple_key, c->d_ple_emb, c->d_ple_key, sc,
+                                  fast ? dl->ple_key.in_dim : ple_stride,
+                                  fast ? dl->ple_key.out_dim : hc_dim, c->stream);
+                launch_gemv_batch(&dl->ple_value, c->d_ple_emb, c->d_ple_val, sc,
+                                  fast ? dl->ple_value.in_dim : ple_stride,
+                                  fast ? dl->ple_value.out_dim : n_embd, c->stream);
+                float *res_hc_s = c->d_res_hc + (size_t)s0 * hc_dim;
+                int kern = (int)m->ple_conv_kernel;
+                int dil = (int)m->ple_ngram_size;
+                int hist = (kern - 1) * dil;
+                if (hc_batch) {
+                    // PF7: all tokens in one 2D launch.  k_ple_conv_add stays in the
+                    // per-token loop below because it carries the temporal history.
+                    k_ple_norm_gate_batch<<<dim3(hc, sc), 256, 0, c->stream>>>(
+                        c->d_ple_key, res_hc_s, c->d_ple_val,
                         (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
-                        c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim, n_embd, m->rms_norm_eps
+                        c->d_ple_gated, c->d_ple_norm_conv, n_embd, hc, m->rms_norm_eps
                     );
                 }
-                k_ple_conv_add<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim,
-                    (const uint16_t *)dl->ple_conv1d.dev, c->d_ple_conv_hist,
-                    c->d_res_hc + (size_t)t * hc_dim, hc_dim, kern, dil, hist
-                );
-                if (c->allow_ckpt && t < n_tok - 1 && c->ple_hist_bytes > 0) {
-                    cudaMemcpyAsync(c->d_ckpt_ple[t], c->d_ple_conv_hist, c->ple_hist_bytes, cudaMemcpyDeviceToDevice, c->stream);
+                for (int t = 0; t < sc; ++t) {
+                    if (!hc_batch) {
+                        k_ple_norm_gate<<<hc, 256, 0, c->stream>>>(
+                            c->d_ple_key + (size_t)t * hc_dim, res_hc_s + (size_t)t * hc_dim, c->d_ple_val + (size_t)t * n_embd,
+                            (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
+                            c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim, n_embd, m->rms_norm_eps
+                        );
+                    }
+                    k_ple_conv_add<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
+                        c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim,
+                        (const uint16_t *)dl->ple_conv1d.dev, c->d_ple_conv_hist,
+                        res_hc_s + (size_t)t * hc_dim, hc_dim, kern, dil, hist
+                    );
+                    if (c->allow_ckpt && t < sc - 1 && c->ple_hist_bytes > 0) {
+                        cudaMemcpyAsync(c->d_ckpt_ple[t], c->d_ple_conv_hist, c->ple_hist_bytes, cudaMemcpyDeviceToDevice, c->stream);
+                    }
                 }
             }
-        }
 
-        // Attention / GDN block
-        launch_hc_mix_batch(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1, n_tok);
+            // Attention / GDN block
+            launch_hc_mix_batch(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1, sc, s0);
 
-        if (hl->is_attn) {
+            float *cur_s       = c->d_cur + (size_t)s0 * n_embd;
+            float *block_out_s = c->d_block_out + (size_t)s0 * n_embd;
+            float *res_hc_s    = c->d_res_hc + (size_t)s0 * hc_dim;
+            if (hl->is_attn) {
             int nh = (int)m->head_count;
             int nkv = (int)m->head_count_kv;
             int hd = (int)m->key_length;
@@ -5131,45 +5163,45 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int vcur_stride     = fast ? dl->attn_v.out_dim : 512;
             int attn_pre_stride = fast ? dl->attn_output.in_dim : 4096;
             int q_stride        = fast ? (nh * hd) : 4096;
-            launch_gemv_batch(&dl->attn_q, c->d_cur, c->d_qfull, n_tok, fast ? dl->attn_q.in_dim : n_embd, qfull_stride, c->stream);
-            launch_gemv_batch(&dl->attn_k, c->d_cur, c->d_kcur,  n_tok, fast ? dl->attn_k.in_dim : n_embd, kcur_stride,  c->stream);
-            launch_gemv_batch(&dl->attn_v, c->d_cur, c->d_vcur,  n_tok, fast ? dl->attn_v.in_dim : n_embd, vcur_stride,  c->stream);
+            launch_gemv_batch(&dl->attn_q, cur_s, c->d_qfull, sc, fast ? dl->attn_q.in_dim : n_embd, qfull_stride, c->stream);
+            launch_gemv_batch(&dl->attn_k, cur_s, c->d_kcur,  sc, fast ? dl->attn_k.in_dim : n_embd, kcur_stride,  c->stream);
+            launch_gemv_batch(&dl->attn_v, cur_s, c->d_vcur,  sc, fast ? dl->attn_v.in_dim : n_embd, vcur_stride,  c->stream);
             if (c->q8_kv) {
-                k_attn_prep_rope_kv_q8_batch<<<dim3(nh + nkv, n_tok), hd, 0, c->stream>>>(
+                k_attn_prep_rope_kv_q8_batch<<<dim3(nh + nkv, sc), hd, 0, c->stream>>>(
                     c->d_qfull, c->d_kcur, c->d_vcur,
                     (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
                     c->d_q, c->d_gate,
                     (q4_blk_q8_0 *)c->d_k_caches[il], (q4_blk_q8_0 *)c->d_v_caches[il],
-                    nh, nkv, hd, half_rot, pos0, m->rope_freq_base, m->rms_norm_eps,
+                    nh, nkv, hd, half_rot, pos0 + s0, m->rope_freq_base, m->rms_norm_eps,
                     qfull_stride, kcur_stride, vcur_stride, q_stride
                 );
             } else {
-                k_attn_prep_rope_kv_batch<<<dim3(nh + nkv, n_tok), hd, 0, c->stream>>>(
+                k_attn_prep_rope_kv_batch<<<dim3(nh + nkv, sc), hd, 0, c->stream>>>(
                     c->d_qfull, c->d_kcur, c->d_vcur,
                     (const float *)dl->attn_q_norm.dev, (const float *)dl->attn_k_norm.dev,
                     c->d_q, c->d_gate,
                     (__half *)c->d_k_caches[il], (__half *)c->d_v_caches[il],
-                    nh, nkv, hd, half_rot, pos0, m->rope_freq_base, m->rms_norm_eps,
+                    nh, nkv, hd, half_rot, pos0 + s0, m->rope_freq_base, m->rms_norm_eps,
                     qfull_stride, kcur_stride, vcur_stride, q_stride
                 );
             }
-            if (flash_sdpa && n_tok > 1) {
+            if (flash_sdpa && sc > 1) {
                 if (c->q8_kv) {
-                    k_attn_sdpa_batch_q8<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
+                    k_attn_sdpa_batch_q8<<<dim3(nh, sc), hd, 0, c->stream>>>(
                         c->d_q, c->d_gate,
                         (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                        c->d_attn_pre, nh, nkv, hd, pos0, q_stride, attn_pre_stride
+                        c->d_attn_pre, nh, nkv, hd, pos0 + s0, q_stride, attn_pre_stride
                     );
                 } else {
-                    k_attn_sdpa_batch_fp16<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
+                    k_attn_sdpa_batch_fp16<<<dim3(nh, sc), hd, 0, c->stream>>>(
                         c->d_q, c->d_gate,
                         (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                        c->d_attn_pre, nh, nkv, hd, pos0, q_stride, attn_pre_stride
+                        c->d_attn_pre, nh, nkv, hd, pos0 + s0, q_stride, attn_pre_stride
                     );
                 }
             } else {
-                for (int t = 0; t < n_tok; ++t) {
-                    int pos = pos0 + t;
+                for (int t = 0; t < sc; ++t) {
+                    int pos = pos0 + s0 + t;
                     if (flash_sdpa) {
                         // PF9: single-token scratch, reused sequentially per token.
                         float *m_t = c->d_sdpa_m;
@@ -5209,15 +5241,15 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     }
                 }
             }
-            launch_gemv_batch(&dl->attn_output, c->d_attn_pre, c->d_block_out, n_tok,
+            launch_gemv_batch(&dl->attn_output, c->d_attn_pre, block_out_s, sc,
                               attn_pre_stride, fast ? dl->attn_output.out_dim : n_embd, c->stream);
         } else {
             int qkvz_stride  = fast ? dl->attn_qkv_gate.out_dim : 12288;
             int ba_stride    = fast ? dl->ssm_beta_alpha.out_dim : 64;
             int out_v_stride = fast ? dl->ssm_out.in_dim : 4096;
-            launch_gemv_batch(&dl->attn_qkv_gate,  c->d_cur, c->d_qkvz, n_tok,
+            launch_gemv_batch(&dl->attn_qkv_gate,  cur_s, c->d_qkvz, sc,
                               fast ? dl->attn_qkv_gate.in_dim : n_embd, qkvz_stride, c->stream);
-            launch_gemv_batch(&dl->ssm_beta_alpha, c->d_cur, c->d_ba,   n_tok,
+            launch_gemv_batch(&dl->ssm_beta_alpha, cur_s, c->d_ba,   sc,
                               fast ? dl->ssm_beta_alpha.in_dim : n_embd, ba_stride, c->stream);
             int nk = (int)m->ssm_group_count;
             int nv = (int)m->ssm_time_step_rank;
@@ -5231,26 +5263,26 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             // PF4: three batch-wide launches instead of 3 * n_tok per-token
             // launches. Checkpointing needs the intermediate per-token states,
             // so it always takes the legacy loop.
-            int gdn_fused = q4_gdn_fused_enabled() && !c->allow_ckpt && n_tok > 1 &&
+            int gdn_fused = q4_gdn_fused_enabled() && !c->allow_ckpt && sc > 1 &&
                             hist == 3 && hd == 128 && q4_gdn_state_batch_smem_ok();
             if (gdn_fused) {
                 k_gdn_conv1d_batch<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
                     c->d_qkvz, (const float *)dl->ssm_conv1d.dev,
                     c->d_conv_states[il], c->d_qkv_conv,
-                    conv_ch, kern, hist, qkvz_stride, 8192, n_tok
+                    conv_ch, kern, hist, qkvz_stride, 8192, sc
                 );
-                k_gdn_l2_norm_batch<<<dim3(2 * nk, n_tok), hd, 0, c->stream>>>(
+                k_gdn_l2_norm_batch<<<dim3(2 * nk, sc), hd, 0, c->stream>>>(
                     c->d_qkv_conv, hd, m->rms_norm_eps, 8192
                 );
                 k_gdn_state_update_batch<128><<<nv, hd, 128 * 128 * sizeof(float), c->stream>>>(
                     c->d_qkv_conv, c->d_qkvz, c->d_ba,
                     (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
                     c->d_ssm_states[il], c->d_out_v,
-                    nk, nv, 8192, qkvz_stride, ba_stride, out_v_stride, n_tok,
+                    nk, nv, 8192, qkvz_stride, ba_stride, out_v_stride, sc,
                     m->rms_norm_eps
                 );
             } else {
-                for (int t = 0; t < n_tok; ++t) {
+                for (int t = 0; t < sc; ++t) {
                     k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
                         c->d_qkvz + (size_t)t * qkvz_stride, (const float *)dl->ssm_conv1d.dev,
                         c->d_conv_states[il], c->d_qkv_conv + (size_t)t * 8192,
@@ -5267,7 +5299,7 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         c->d_ssm_states[il], c->d_out_v + (size_t)t * out_v_stride,
                         nk, nv, hd, m->rms_norm_eps
                     );
-                    if (c->allow_ckpt && t < n_tok - 1) {
+                    if (c->allow_ckpt && t < sc - 1) {
                         cudaMemcpyAsync((uint8_t *)c->d_ckpt_conv[t] + (size_t)gdn_i * c->conv_layer_bytes,
                                         c->d_conv_states[il], c->conv_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
                         cudaMemcpyAsync((uint8_t *)c->d_ckpt_ssm[t] + (size_t)gdn_i * c->ssm_layer_bytes,
@@ -5275,27 +5307,31 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     }
                 }
             }
-            launch_gemv_batch(&dl->ssm_out, c->d_out_v, c->d_block_out, n_tok,
+            launch_gemv_batch(&dl->ssm_out, c->d_out_v, block_out_s, sc,
                               out_v_stride, fast ? dl->ssm_out.out_dim : n_embd, c->stream);
         }
         if (fast) {
-            k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
-                c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
+            k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, sc), 256, 0, c->stream>>>(
+                res_hc_s, block_out_s, c->d_inject + (size_t)s0 * 16, n_embd, hc);
         } else {
-            for (int t = 0; t < n_tok; ++t) {
+            for (int t = 0; t < sc; ++t) {
                 k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_res_hc + (size_t)t * hc_dim, c->d_block_out + (size_t)t * n_embd,
-                    c->d_inject + (size_t)t * 16, n_embd, hc);
+                    res_hc_s + (size_t)t * hc_dim, block_out_s + (size_t)t * n_embd,
+                    c->d_inject + (size_t)(s0 + t) * 16, n_embd, hc);
             }
         }
+        } // Phase A micro-slice loop
 
-        // MoE + Shared Expert block
-        launch_hc_mix_batch(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1, n_tok);
-        int r_stride = fast ? dl->ffn_gate_inp.out_dim : 256;
-        launch_gemv_batch(&dl->ffn_gate_inp, c->d_cur, c->d_r_logits, n_tok,
-                          fast ? dl->ffn_gate_inp.in_dim : n_embd, r_stride, c->stream);
+        // ------------------------------------------------------------------
+        // Phase B: FFN HC mix + Router + Shared Expert, micro-sliced to
+        // Q4_SUB_BATCH.  FFN HC mix writes full-batch d_cur/d_inject, the
+        // router writes full-batch d_r_logits/d_top_*, and the shared expert
+        // writes full-batch d_sd/d_sdot while using sub-batch d_sg/d_su.
+        // ------------------------------------------------------------------
         int k_used = (int)m->expert_used_count;
         int inter = (int)m->expert_ffn_len;
+        int r_stride = fast ? dl->ffn_gate_inp.out_dim : 256;
+        int sdot_stride = fast ? dl->ffn_gate_inp_shexp.out_dim : 4;
         // PF6 gate: only the homogeneous gate/up/down quant types supported by
         // both the Tensor-Core grouped GEMM and tuff_prefill_moe_layer() take
         // the streaming path; everything else keeps PF2+PF3 below.
@@ -5308,62 +5344,72 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                                q4_prefill_gemm_supports(pf_gtype, n_embd) &&
                                q4_prefill_gemm_supports(pf_dtype, inter) &&
                                hl->ffn_gate_exps.data && hl->ffn_up_exps.data && hl->ffn_down_exps.data;
-        if (fast) {
-            k_moe_router_topk_batch<<<dim3(1, n_tok), 256, 0, c->stream>>>(
-                c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used, r_stride);
-        } else {
-            for (int t = 0; t < n_tok; ++t) {
-                k_moe_router_topk<<<1, 256, 0, c->stream>>>(
-                    c->d_r_logits + (size_t)t * 256,
-                    c->d_top_idx + (size_t)t * 16,
-                    c->d_top_w + (size_t)t * 16,
-                    (int)m->expert_count, k_used);
-            }
-        }
 
+        for (int s0 = 0; s0 < n_tok; s0 += Q4_SUB_BATCH) {
+            const int sc = (n_tok - s0 < Q4_SUB_BATCH) ? (n_tok - s0) : Q4_SUB_BATCH;
+            float *cur_s = c->d_cur + (size_t)s0 * n_embd;
+
+            // MoE + Shared Expert block
+            launch_hc_mix_batch(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1, sc, s0);
+            launch_gemv_batch(&dl->ffn_gate_inp, cur_s, c->d_r_logits + (size_t)s0 * r_stride, sc,
+                              fast ? dl->ffn_gate_inp.in_dim : n_embd, r_stride, c->stream);
+            if (fast) {
+                k_moe_router_topk_batch<<<dim3(1, sc), 256, 0, c->stream>>>(
+                    c->d_r_logits + (size_t)s0 * r_stride,
+                    c->d_top_idx + (size_t)s0 * 16,
+                    c->d_top_w + (size_t)s0 * 16,
+                    (int)m->expert_count, k_used, r_stride);
+            } else {
+                for (int t = 0; t < sc; ++t) {
+                    k_moe_router_topk<<<1, 256, 0, c->stream>>>(
+                        c->d_r_logits + (size_t)(s0 + t) * 256,
+                        c->d_top_idx + (size_t)(s0 + t) * 16,
+                        c->d_top_w + (size_t)(s0 + t) * 16,
+                        (int)m->expert_count, k_used);
+                }
+            }
+
+            // Shared expert batched
+            launch_gemv_batch(&dl->ffn_gate_shexp, cur_s, c->d_sg, sc,
+                              fast ? dl->ffn_gate_shexp.in_dim : n_embd,
+                              fast ? dl->ffn_gate_shexp.out_dim : inter, c->stream);
+            launch_gemv_batch(&dl->ffn_up_shexp,   cur_s, c->d_su, sc,
+                              fast ? dl->ffn_up_shexp.in_dim : n_embd,
+                              fast ? dl->ffn_up_shexp.out_dim : inter, c->stream);
+            if (fast) {
+                k_swiglu_vec_batch<<<dim3((inter + 255) / 256, sc), 256, 0, c->stream>>>(
+                    c->d_sg, c->d_su, c->d_sg, inter);
+            } else {
+                for (int t = 0; t < sc; ++t) {
+                    k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(
+                        c->d_sg + (size_t)t * inter, c->d_su + (size_t)t * inter, c->d_sg + (size_t)t * inter, inter);
+                }
+            }
+            launch_gemv_batch(&dl->ffn_down_shexp, c->d_sg, c->d_sd + (size_t)s0 * n_embd, sc,
+                              fast ? dl->ffn_down_shexp.in_dim : inter,
+                              fast ? dl->ffn_down_shexp.out_dim : n_embd, c->stream);
+            launch_gemv_batch(&dl->ffn_gate_inp_shexp, cur_s, c->d_sdot + (size_t)s0 * sdot_stride, sc,
+                              fast ? dl->ffn_gate_inp_shexp.in_dim : n_embd, sdot_stride, c->stream);
+        } // Phase B micro-slice loop
+
+        // ------------------------------------------------------------------
+        // Phase C: full-batch routing readback, then MoE on the whole S batch.
+        // ------------------------------------------------------------------
         cudaMemcpyAsync(c->h_top_idx, c->d_top_idx, (size_t)n_tok * 16 * sizeof(int), cudaMemcpyDeviceToHost, c->stream);
         cudaMemcpyAsync(c->h_top_w,   c->d_top_w,   (size_t)n_tok * 16 * sizeof(float), cudaMemcpyDeviceToHost, c->stream);
         cudaMemcpyAsync(c->h_cur,     c->d_cur,     (size_t)n_tok * n_embd * sizeof(float), cudaMemcpyDeviceToHost, c->stream);
         cudaEventRecord(c->ev_router, c->stream);
 
-        // Shared expert batched
-        launch_gemv_batch(&dl->ffn_gate_shexp,     c->d_cur, c->d_sg,   n_tok,
-                          fast ? dl->ffn_gate_shexp.in_dim : n_embd,
-                          fast ? dl->ffn_gate_shexp.out_dim : inter, c->stream);
-        launch_gemv_batch(&dl->ffn_up_shexp,       c->d_cur, c->d_su,   n_tok,
-                          fast ? dl->ffn_up_shexp.in_dim : n_embd,
-                          fast ? dl->ffn_up_shexp.out_dim : inter, c->stream);
-        if (fast) {
-            k_swiglu_vec_batch<<<dim3((inter + 255) / 256, n_tok), 256, 0, c->stream>>>(
-                c->d_sg, c->d_su, c->d_sg, inter);
-        } else {
-            for (int t = 0; t < n_tok; ++t) {
-                k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_sg + (size_t)t * inter, c->d_su + (size_t)t * inter, c->d_sg + (size_t)t * inter, inter);
-            }
-        }
-        launch_gemv_batch(&dl->ffn_down_shexp,     c->d_sg,  c->d_sd,   n_tok,
-                          fast ? dl->ffn_down_shexp.in_dim : inter,
-                          fast ? dl->ffn_down_shexp.out_dim : n_embd, c->stream);
-        int sdot_stride = fast ? dl->ffn_gate_inp_shexp.out_dim : 4;
-        launch_gemv_batch(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_sdot, n_tok,
-                          fast ? dl->ffn_gate_inp_shexp.in_dim : n_embd, sdot_stride, c->stream);
-        if (!use_pf_moe) {
-            if (fast) {
-                k_shexp_set_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
-                    c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
-            } else {
-                cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
-                for (int t = 0; t < n_tok; ++t) {
-                    k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
-                        c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4, c->d_block_out + (size_t)t * n_embd, n_embd);
-                }
-            }
-        }
-
         double tb_ev0 = b_prof ? q4_now_ms() : 0.0;
         cudaEventSynchronize(c->ev_router);
         if (b_prof) b_ev_ms += q4_now_ms() - tb_ev0;
+
+        // PF13: the PF2+PF3 fallback accumulates its expert hits/misses into
+        // d_block_out, so it must start from zero.  The streaming path zeroes
+        // d_block_out itself.  The shared expert is added afterwards on the
+        // full batch in both cases.
+        if (!use_pf_moe)
+            cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
 
         if (use_pf_moe) {
             // PF6: pack routing to k_used stride, translate each unique expert
@@ -5517,10 +5563,6 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 return -1;
             }
 
-            // tuff_prefill_moe_layer() zeroed d_block_out, so add the already
-            // computed shared expert on top (no extra VRAM).
-            k_shexp_accum_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
-                c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
         } else {
         int *hit_slots = c->b_hit_slots, *hit_tok = c->b_hit_tok;
         float *hit_w = c->b_hit_w;
@@ -5730,6 +5772,19 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         }
         } // !use_pf_moe (PF2+PF3 fallback)
 
+        // PF13: deferred shared-expert add on the full n_tok batch, after the
+        // routed MoE output has been written by either path.
+        if (fast) {
+            k_shexp_accum_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4,
+                    c->d_block_out + (size_t)t * n_embd, n_embd);
+            }
+        }
+
         if (fast) {
             k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
                 c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
@@ -5746,7 +5801,12 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
     double tb_o0 = b_prof ? q4_now_ms() : 0.0;
     int32_t h_best[Q4_MAX_BATCH] = {0};
     if (logits_out || argmax_out) {
-        launch_hc_mix_batch(c, &c->output_hc_norm, &c->output_hc_down, &c->output_hc_up, 0, n_tok);
+        // PF13: output HC mix is micro-sliced too (d_xn/d_lo_* are per-slice
+        // scratch); it writes the full-batch d_cur consumed below.
+        for (int s0 = 0; s0 < n_tok; s0 += Q4_SUB_BATCH) {
+            const int sc = (n_tok - s0 < Q4_SUB_BATCH) ? (n_tok - s0) : Q4_SUB_BATCH;
+            launch_hc_mix_batch(c, &c->output_hc_norm, &c->output_hc_down, &c->output_hc_up, 0, sc, s0);
+        }
         for (int off = 0; off < n_tok; off += 4) {
             int c_out = (n_tok - off > 4) ? 4 : (n_tok - off);
             launch_gemv_batch(&c->output_weight, c->d_cur + (size_t)off * n_embd, c->d_logits,
@@ -5792,8 +5852,8 @@ int qwen4_gpu_max_batch(const qwen4_gpu_ctx_t *c) {
             static int chunk = -1;
             if (chunk < 0) {
                 const char *e = getenv("TUFF_QWEN4_PREFILL_CHUNK");
-                // PF9: default chunk is now 512; still clamped to a valid range.
-                int v = (e && e[0]) ? atoi(e) : 512;
+                // PF13: default chunk is now 1024 (Q4_MAX_BATCH); clamped to a valid range.
+                int v = (e && e[0]) ? atoi(e) : 1024;
                 if (v < 1) v = 1;
                 if (v > Q4_MAX_BATCH) v = Q4_MAX_BATCH;
                 chunk = v;
