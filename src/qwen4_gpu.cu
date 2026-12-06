@@ -3475,12 +3475,14 @@ typedef struct {
     q4_exp_cache_t *cache;
     int             layer;
     size_t          gb, ub, db;
+    uint8_t         allow_admit[256];
 } q4_prefill_d2d_cb_t;
 
 static void q4_prefill_on_miss_staged(void *user, int exp_id,
                                       const void *d_gate, const void *d_up,
                                       const void *d_down, cudaStream_t stream) {
     q4_prefill_d2d_cb_t *cb = (q4_prefill_d2d_cb_t *)user;
+    if (exp_id < 0 || exp_id >= 256 || !cb->allow_admit[exp_id]) return;
     q4_cache_admit_d2d(cb->cache, cb->layer, exp_id, d_gate, d_up, d_down,
                        cb->gb, cb->ub, cb->db, stream);
 }
@@ -5392,6 +5394,7 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             // staged for the same layer.
             int *layer_hits = (admit_mode == 2) ? c->b_hit_slots : NULL;
             int n_layer_hits = 0;
+            int miss_freq[256] = {0};
             for (int t = 0; t < n_tok; ++t) {
                 const int *t_top_idx = c->h_top_idx + t * 16;
                 const float *t_top_w = c->h_top_w + t * 16;
@@ -5411,6 +5414,8 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         c->d_down_tbl[e] = c->cache->d_down + (size_t)slots[k] * c->cache->down_slot;
                         if (layer_hits && n_layer_hits < Q4_MAX_BATCH * 16)
                             layer_hits[n_layer_hits++] = slots[k];
+                    } else if (admit_mode == 2) {
+                        if (e >= 0 && e < 256) miss_freq[e]++;
                     } else if (admit_mode == 1) {
                         // Legacy path needs the list up-front; D2D mode gets each
                         // miss id from tuff_prefill_moe_layer()'s callback.
@@ -5439,6 +5444,33 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
 
             q4_prefill_d2d_cb_t d2d_cb;
+            memset(d2d_cb.allow_admit, 0, sizeof(d2d_cb.allow_admit));
+            if (admit_mode == 2 && c->cache) {
+                // Fair per-layer quota: prevent later layers from thrashing
+                // earlier layers' hot experts during large-chunk prefill.
+                int quota = (c->cache->n_layers > 0) ? (c->cache->n_slots / c->cache->n_layers) : 48;
+                int res_cnt = 0;
+                pthread_mutex_lock(&c->cache->mu);
+                int base_key = (int)il * c->cache->n_experts;
+                for (int e = 0; e < n_experts && e < 256; ++e) {
+                    if (c->cache->map[base_key + e] >= 0) res_cnt++;
+                }
+                pthread_mutex_unlock(&c->cache->mu);
+                int budget = quota - res_cnt;
+                if (budget > 0) {
+                    for (int pick = 0; pick < budget; ++pick) {
+                        int best_e = -1, best_f = 0;
+                        for (int e = 0; e < n_experts && e < 256; ++e) {
+                            if (!d2d_cb.allow_admit[e] && miss_freq[e] > best_f) {
+                                best_f = miss_freq[e];
+                                best_e = e;
+                            }
+                        }
+                        if (best_e < 0) break;
+                        d2d_cb.allow_admit[best_e] = 1;
+                    }
+                }
+            }
             tuff_prefill_moe_layer_desc_t desc;
             memset(&desc, 0, sizeof(desc));
             desc.n_experts       = n_experts;
