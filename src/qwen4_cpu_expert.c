@@ -465,10 +465,10 @@ typedef struct {
     const float *cur_host_batch;
     int n_tok;
     int n_uniq;
-    int u_ids[64];
-    int u_cnt[64];
-    int u_toks[64][4];
-    int u_act_idx[64][4];
+    int u_ids[256];
+    int u_cnt[256];
+    int u_toks[256][16];
+    int u_act_idx[256][16];
     int total_pairs;
     int n_embd;
     int inter;
@@ -628,7 +628,7 @@ void qwen4_cpu_eval_misses_batch(
 
     const int exact = q4_is_exact();
     const int q5k_fast = q4_q5k_fast();
-    block_q8_K q8_cur[4 * 16];
+    block_q8_K q8_cur[16 * 16];
     for (int t = 0; t < n_tok; ++t) {
         if (n_miss_per_tok[t] > 0) {
             quantize_row_q8_K(cur_host_batch + (size_t)t * n_embd, q8_cur + (size_t)t * 16, n_embd);
@@ -650,7 +650,7 @@ void qwen4_cpu_eval_misses_batch(
     ctx.u_exp_sz = ggml_row_size((ggml_type_t)l->ffn_up_exps.info.type, n_embd) * (size_t)inter;
     ctx.d_exp_sz = ggml_row_size((ggml_type_t)l->ffn_down_exps.info.type, inter) * (size_t)n_embd;
 
-    float u_wts[64][4];
+    float u_wts[256][16];
     int act_cursor = 0;
     for (int t = 0; t < n_tok; ++t) {
         for (int k = 0; k < n_miss_per_tok[t]; ++k) {

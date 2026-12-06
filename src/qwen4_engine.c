@@ -894,10 +894,11 @@ int32_t qwen4_engine_forward_token(qwen4_engine_t *e, int32_t token, int pos, fl
 int qwen4_engine_forward_batch(qwen4_engine_t *e, const int32_t *tokens, int n, int pos0,
                                int32_t *argmax_out, float *logits_out) {
     if (!e || !e->gpu) return -1;
+    int max_chunk = qwen4_gpu_max_batch(e->gpu);
     int off = 0;
     while (off < n) {
         int chunk = n - off;
-        if (chunk > 4) chunk = 4;
+        if (chunk > max_chunk) chunk = max_chunk;
         int rc = qwen4_gpu_forward_batch(
             e->gpu, tokens + off, chunk, pos0 + off,
             argmax_out ? argmax_out + off : NULL,
