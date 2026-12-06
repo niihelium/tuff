@@ -3406,6 +3406,7 @@ static inline int q4_prefill_gemm_supports(int w_type, int in_dim) {
         case GGML_TYPE_Q8_0:
             return (in_dim % QK8_0) == 0;
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return (in_dim % QK_K) == 0;
         default:
