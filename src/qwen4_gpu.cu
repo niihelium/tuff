@@ -2357,7 +2357,7 @@ static inline int q4_prefill_gemm_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("TUFF_QWEN4_PREFILL_GEMM");
-        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        cached = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return cached && !tuff_exact();
 }
@@ -2543,7 +2543,7 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     uint32_t kv_dim  = m->head_count_kv * m->key_length;
     {
         const char *q8kv_env = getenv("TUFF_QWEN4_Q8KV");
-        int want_q8kv = (!tuff_exact() && !(q8kv_env && strcmp(q8kv_env, "0") == 0)) ? 1 : 0;
+        int want_q8kv = (!tuff_exact() && q8kv_env && strcmp(q8kv_env, "1") == 0) ? 1 : 0;
         c->q8_kv = (want_q8kv && (kv_dim % QK8_0) == 0 && (m->key_length % QK8_0) == 0) ? 1 : 0;
     }
     size_t kv_cache_bytes = c->q8_kv
