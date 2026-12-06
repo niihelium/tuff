@@ -1213,6 +1213,193 @@ __global__ void k_gdn_state_update(
     out_v[h * hd + j] = norm_v * d_sigmoid(z_raw[h * hd + j]);
 }
 
+// ============================================================================
+// PF4: fused GDN batch kernels (TUFF_QWEN4_GDN_FUSED, default on).
+//
+// The prefill/batched path used to launch conv1d + L2-norm + state-update once
+// per token for every DeltaNet layer (3 * n_tok launches/layer) and round-trip
+// the conv history and the hd x hd SSM state through global memory every token.
+// The three kernels below march all t = 0..n_tok-1 inside a *single* launch and
+// touch the recurrent state exactly once. They are used only when
+// n_tok > 1, allow_ckpt == 0 (checkpoint snapshots are per-token), hist == 3
+// and hd == 128, which is the Qwen3.5 GDN configuration.
+// ============================================================================
+
+// 1 thread per conv channel (conv_ch = 8192), 256 threads/block. Each thread
+// keeps the kern-1 == 3 sliding-window history elements in registers while it
+// walks all tokens, then writes the final history back once.
+__global__ void k_gdn_conv1d_batch(
+    const float * __restrict__ qkv_raw,
+    const float * __restrict__ cw,
+    float * __restrict__ conv_state,
+    float * __restrict__ qkv_conv,
+    int conv_ch,
+    int kern,
+    int hist,
+    int qkvz_stride,
+    int conv_stride,
+    int n_tok
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_ch) return;
+
+    // hist == 3 is guaranteed by the host-side fast-path predicate.
+    float *ch = conv_state + (size_t)c * hist;
+    float h0 = ch[0], h1 = ch[1], h2 = ch[2];
+    const float w0 = cw[(size_t)c * kern + 0];
+    const float w1 = cw[(size_t)c * kern + 1];
+    const float w2 = cw[(size_t)c * kern + 2];
+    const float w3 = cw[(size_t)c * kern + 3];
+
+    for (int t = 0; t < n_tok; ++t) {
+        float xr = qkv_raw[(size_t)t * qkvz_stride + c];
+        float acc = 0.0f;
+        acc += w0 * h0;
+        acc += w1 * h1;
+        acc += w2 * h2;
+        acc += w3 * xr;
+        qkv_conv[(size_t)t * conv_stride + c] = d_silu(acc);
+        h0 = h1;
+        h1 = h2;
+        h2 = xr;
+    }
+
+    ch[0] = h0;
+    ch[1] = h1;
+    ch[2] = h2;
+}
+
+// L2 norm on Q and K heads for all tokens at once: grid (2 * nk, n_tok),
+// 128 threads/block. Same block-level reduction order as k_gdn_l2_norm.
+__global__ void k_gdn_l2_norm_batch(
+    float * __restrict__ qk,
+    int hd,
+    float eps,
+    int conv_stride
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int d = threadIdx.x;
+    float *row = qk + (size_t)t * conv_stride + h * hd;
+    float v = row[d];
+    __shared__ float s_sum[128];
+    s_sum[d] = v * v;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (d < off) s_sum[d] += s_sum[d + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(s_sum[0] + eps);
+    row[d] = v * inv;
+}
+
+// DeltaNet state update for all tokens in one launch: grid nv (one block per
+// V-head), hd threads/block (one thread per state column j). The hd x hd state
+// matrix lives in shared memory (hd * hd * 4 = 64 KiB for hd = 128) for the
+// whole token loop: loaded from d_ssm_states once and stored once instead of
+// once per token. Each thread owns column j, so the shared accesses are
+// conflict-free (consecutive j) and need no cross-thread sync. With nv = 32
+// blocks on a 40-SM RTX 3070 this is already one block per SM; keeping S in
+// shared rather than 128 registers/thread avoids register spills entirely.
+// Arithmetic mirrors k_gdn_state_update exactly, in the same order.
+template <int HD>
+__global__ __launch_bounds__(HD)
+void k_gdn_state_update_batch(
+    const float * __restrict__ qkv_conv,
+    const float * __restrict__ qkvz,
+    const float * __restrict__ ba,
+    const float * __restrict__ ssm_a,
+    const float * __restrict__ dt_b,
+    const float * __restrict__ sn_w,
+    float * __restrict__ ssm_state_layer,
+    float * __restrict__ out_v,
+    int nk,
+    int nv,
+    int conv_stride,
+    int qkvz_stride,
+    int ba_stride,
+    int out_v_stride,
+    int n_tok,
+    float eps
+) {
+    int h = blockIdx.x;
+    int j = threadIdx.x; // 0..HD-1
+    int kh = h % nk;
+    const int key_dim = nk * HD;
+    const int conv_ch = 2 * key_dim + nv * HD;
+
+    __shared__ float s_k[HD], s_q[HD], s_oh[HD];
+    extern __shared__ float s_state[]; // HD * HD
+
+    // Column j of S is owned by thread j for the whole token loop.
+    float *S = ssm_state_layer + (size_t)h * HD * HD;
+    #pragma unroll 4
+    for (int i = 0; i < HD; ++i) s_state[i * HD + j] = S[i * HD + j];
+
+    for (int t = 0; t < n_tok; ++t) {
+        const float *qkv_conv_t = qkv_conv + (size_t)t * conv_stride;
+        const float *qkvz_t = qkvz + (size_t)t * qkvz_stride;
+        const float *ba_t = ba + (size_t)t * ba_stride;
+        float *out_v_t = out_v + (size_t)t * out_v_stride;
+
+        s_k[j] = qkv_conv_t[key_dim + kh * HD + j];
+        s_q[j] = qkv_conv_t[kh * HD + j] * rsqrtf((float)HD);
+        __syncthreads();
+
+        float beta = d_sigmoid(ba_t[h]);
+        float alpha_sp = log1pf(expf(ba_t[nv + h] + dt_b[h]));
+        float decay = expf(alpha_sp * ssm_a[h]);
+
+        float kv_mem = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < HD; ++i) {
+            float s_ij = s_state[i * HD + j] * decay;
+            s_state[i * HD + j] = s_ij;
+            kv_mem += s_ij * s_k[i];
+        }
+        float delta = beta * (qkv_conv_t[2 * key_dim + h * HD + j] - kv_mem);
+
+        float oh = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < HD; ++i) {
+            float s_ij = s_state[i * HD + j] + s_k[i] * delta;
+            s_state[i * HD + j] = s_ij;
+            oh += s_ij * s_q[i];
+        }
+        s_oh[j] = oh * oh;
+        __syncthreads();
+
+        for (int off = HD / 2; off > 0; off >>= 1) {
+            if (j < off) s_oh[j] += s_oh[j + off];
+            __syncthreads();
+        }
+        float inv = rsqrtf(s_oh[0] / (float)HD + eps);
+        float norm_v = oh * inv * sn_w[j];
+        out_v_t[h * HD + j] = norm_v * d_sigmoid(qkvz_t[conv_ch + h * HD + j]);
+        __syncthreads();
+    }
+
+    // Store the final column of S once.
+    #pragma unroll 4
+    for (int i = 0; i < HD; ++i) S[i * HD + j] = s_state[i * HD + j];
+}
+
+// Opt in to the 64 KiB dynamic shared-memory carveout required by the fused
+// state-update kernel. Done once; if the device cannot provide it the caller
+// falls back to the legacy per-token loop.
+static int q4_gdn_state_batch_smem_ok(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        cudaError_t err = cudaFuncSetAttribute(
+            k_gdn_state_update_batch<128>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            128 * 128 * (int)sizeof(float));
+        ok = (err == cudaSuccess) ? 1 : 0;
+        if (!ok) (void)cudaGetLastError();
+    }
+    return ok;
+}
+
 // Full GQA Attention: split qfull -> q + gate, RMSNorm Q/K, NeoX RoPE, write F16 KV cache
 // Launch (nh + nkv) blocks x 256 threads
 __device__ __forceinline__ void d_attn_prep_rope_kv(
@@ -2715,6 +2902,18 @@ static inline int q4_flash_sdpa_enabled(void) {
     return cached;
 }
 
+// PF4: fuse the per-token GDN kernel loop (conv1d + L2 norm + state update)
+// into three batch-wide launches. Default on; TUFF_QWEN4_GDN_FUSED=0 restores
+// the old per-token loop (also used automatically when checkpoints are on).
+static inline int q4_gdn_fused_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_GDN_FUSED");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
 static inline void q4_quantize_if_dp4a(const float *d_x, q4_blk_q8_1 *d_xq8, int in_dim, cudaStream_t stream) {
     if (q4_dp4a_enabled() && d_xq8 != NULL && (in_dim & 31) == 0 && (in_dim >> 5) <= 512) {
         k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
@@ -4114,28 +4313,51 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int kern = (int)m->ssm_conv_kernel;
             int hist = kern - 1;
             int gdn_i = c->gdn_idx_of_layer[il];
-            for (int t = 0; t < n_tok; ++t) {
-                k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_qkvz + (size_t)t * qkvz_stride, (const float *)dl->ssm_conv1d.dev,
-                    c->d_conv_states[il], c->d_qkv_conv + (size_t)t * 8192,
-                    conv_ch, kern, hist
+            // PF4: three batch-wide launches instead of 3 * n_tok per-token
+            // launches. Checkpointing needs the intermediate per-token states,
+            // so it always takes the legacy loop.
+            int gdn_fused = q4_gdn_fused_enabled() && !c->allow_ckpt && n_tok > 1 &&
+                            hist == 3 && hd == 128 && q4_gdn_state_batch_smem_ok();
+            if (gdn_fused) {
+                k_gdn_conv1d_batch<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_qkvz, (const float *)dl->ssm_conv1d.dev,
+                    c->d_conv_states[il], c->d_qkv_conv,
+                    conv_ch, kern, hist, qkvz_stride, 8192, n_tok
                 );
-                k_gdn_l2_norm<<<2 * nk, hd, 0, c->stream>>>(c->d_qkv_conv + (size_t)t * 8192, hd, m->rms_norm_eps);
-                k_gdn_state_update<<<nv, hd, 0, c->stream>>>(
-                    c->d_qkv_conv + (size_t)t * 8192,
-                    c->d_qkv_conv + (size_t)t * 8192 + key_dim,
-                    c->d_qkv_conv + (size_t)t * 8192 + 2 * key_dim,
-                    c->d_qkvz + (size_t)t * qkvz_stride + conv_ch,
-                    c->d_ba + (size_t)t * ba_stride,
+                k_gdn_l2_norm_batch<<<dim3(2 * nk, n_tok), hd, 0, c->stream>>>(
+                    c->d_qkv_conv, hd, m->rms_norm_eps, 8192
+                );
+                k_gdn_state_update_batch<128><<<nv, hd, 128 * 128 * sizeof(float), c->stream>>>(
+                    c->d_qkv_conv, c->d_qkvz, c->d_ba,
                     (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
-                    c->d_ssm_states[il], c->d_out_v + (size_t)t * out_v_stride,
-                    nk, nv, hd, m->rms_norm_eps
+                    c->d_ssm_states[il], c->d_out_v,
+                    nk, nv, 8192, qkvz_stride, ba_stride, out_v_stride, n_tok,
+                    m->rms_norm_eps
                 );
-                if (c->allow_ckpt && t < n_tok - 1) {
-                    cudaMemcpyAsync((uint8_t *)c->d_ckpt_conv[t] + (size_t)gdn_i * c->conv_layer_bytes,
-                                    c->d_conv_states[il], c->conv_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
-                    cudaMemcpyAsync((uint8_t *)c->d_ckpt_ssm[t] + (size_t)gdn_i * c->ssm_layer_bytes,
-                                    c->d_ssm_states[il], c->ssm_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
+            } else {
+                for (int t = 0; t < n_tok; ++t) {
+                    k_gdn_conv_silu<<<(conv_ch + 255) / 256, 256, 0, c->stream>>>(
+                        c->d_qkvz + (size_t)t * qkvz_stride, (const float *)dl->ssm_conv1d.dev,
+                        c->d_conv_states[il], c->d_qkv_conv + (size_t)t * 8192,
+                        conv_ch, kern, hist
+                    );
+                    k_gdn_l2_norm<<<2 * nk, hd, 0, c->stream>>>(c->d_qkv_conv + (size_t)t * 8192, hd, m->rms_norm_eps);
+                    k_gdn_state_update<<<nv, hd, 0, c->stream>>>(
+                        c->d_qkv_conv + (size_t)t * 8192,
+                        c->d_qkv_conv + (size_t)t * 8192 + key_dim,
+                        c->d_qkv_conv + (size_t)t * 8192 + 2 * key_dim,
+                        c->d_qkvz + (size_t)t * qkvz_stride + conv_ch,
+                        c->d_ba + (size_t)t * ba_stride,
+                        (const float *)dl->ssm_a.dev, (const float *)dl->ssm_dt_bias.dev, (const float *)dl->ssm_norm.dev,
+                        c->d_ssm_states[il], c->d_out_v + (size_t)t * out_v_stride,
+                        nk, nv, hd, m->rms_norm_eps
+                    );
+                    if (c->allow_ckpt && t < n_tok - 1) {
+                        cudaMemcpyAsync((uint8_t *)c->d_ckpt_conv[t] + (size_t)gdn_i * c->conv_layer_bytes,
+                                        c->d_conv_states[il], c->conv_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
+                        cudaMemcpyAsync((uint8_t *)c->d_ckpt_ssm[t] + (size_t)gdn_i * c->ssm_layer_bytes,
+                                        c->d_ssm_states[il], c->ssm_layer_bytes, cudaMemcpyDeviceToDevice, c->stream);
+                    }
                 }
             }
             launch_gemv_batch(&dl->ssm_out, c->d_out_v, c->d_block_out, n_tok,
