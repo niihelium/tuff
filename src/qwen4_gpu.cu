@@ -1395,6 +1395,203 @@ __global__ void k_attn_sdpa_gate_dpos(
     d_attn_sdpa_gate(q, gate, k_cache, v_cache, attn_pre, nh, nkv, hd, (*d_pos) + 1);
 }
 
+#define Q4_SDPA_SPLITS 16
+
+__device__ __forceinline__ float d_sdpa_warp_reduce_sum_256(
+    float dot,
+    int d,
+    int iter,
+    float s_warp[2][8]
+) {
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        dot += __shfl_xor_sync(0xffffffff, dot, mask);
+    }
+    if ((d & 31) == 0) {
+        s_warp[iter & 1][d >> 5] = dot;
+    }
+    __syncthreads();
+    float total = s_warp[iter & 1][d & 7];
+    total += __shfl_xor_sync(0xffffffff, total, 4);
+    total += __shfl_xor_sync(0xffffffff, total, 2);
+    total += __shfl_xor_sync(0xffffffff, total, 1);
+    return total;
+}
+
+__device__ __forceinline__ void d_attn_sdpa_split_fp16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    int seq_len
+) {
+    int h = blockIdx.x;
+    int s = blockIdx.y;
+    int d = threadIdx.x;
+    int chunk = (seq_len + Q4_SDPA_SPLITS - 1) / Q4_SDPA_SPLITS;
+    int t_beg = s * chunk;
+    int t_end = t_beg + chunk;
+    if (t_end > seq_len) t_end = seq_len;
+
+    int split_idx = h * Q4_SDPA_SPLITS + s;
+    if (t_beg >= t_end) {
+        out_o[(size_t)split_idx * hd + d] = 0.0f;
+        if (d == 0) {
+            out_m[split_idx] = -1e30f;
+            out_l[split_idx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = h / (nh / nkv);
+    int kv_dim = nkv * hd;
+    float qd = q[h * hd + d];
+    float kq_scale = rsqrtf((float)hd);
+
+    __shared__ float s_warp[2][8];
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float out_acc = 0.0f;
+
+    for (int t = t_beg; t < t_end; ++t) {
+        const __half *kt = k_cache + (size_t)t * kv_dim + kvh * hd;
+        const __half *vt = v_cache + (size_t)t * kv_dim + kvh * hd;
+        float dot = qd * __half2float(kt[d]);
+        float sc = d_sdpa_warp_reduce_sum_256(dot, d, t - t_beg, s_warp) * kq_scale;
+        float new_max = fmaxf(max_s, sc);
+        float exp_old = (t == t_beg) ? 0.0f : expf(max_s - new_max);
+        float exp_cur = expf(sc - new_max);
+        sum_e = sum_e * exp_old + exp_cur;
+        out_acc = out_acc * exp_old + exp_cur * __half2float(vt[d]);
+        max_s = new_max;
+    }
+
+    out_o[(size_t)split_idx * hd + d] = out_acc;
+    if (d == 0) {
+        out_m[split_idx] = max_s;
+        out_l[split_idx] = sum_e;
+    }
+}
+
+__global__ void k_attn_sdpa_split_fp16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    int seq_len
+) {
+    d_attn_sdpa_split_fp16(q, k_cache, v_cache, out_m, out_l, out_o, nh, nkv, hd, seq_len);
+}
+
+__global__ void k_attn_sdpa_split_fp16_dpos(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    const int * __restrict__ d_pos
+) {
+    d_attn_sdpa_split_fp16(q, k_cache, v_cache, out_m, out_l, out_o, nh, nkv, hd, (*d_pos) + 1);
+}
+
+__global__ void k_attn_sdpa_combine(
+    const float * __restrict__ in_m,
+    const float * __restrict__ in_l,
+    const float * __restrict__ in_o,
+    const float * __restrict__ gate,
+    float * __restrict__ attn_pre,
+    int nh,
+    int hd
+) {
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+
+    __shared__ float s_m[Q4_SDPA_SPLITS];
+    __shared__ float s_l[Q4_SDPA_SPLITS];
+    if (d < Q4_SDPA_SPLITS) {
+        int idx = h * Q4_SDPA_SPLITS + d;
+        s_m[d] = in_m[idx];
+        s_l[d] = in_l[idx];
+    }
+    __syncthreads();
+
+    float M = -1e30f;
+    for (int s = 0; s < Q4_SDPA_SPLITS; ++s) {
+        if (s_l[s] > 0.0f) {
+            M = fmaxf(M, s_m[s]);
+        }
+    }
+
+    float L = 0.0f;
+    float O = 0.0f;
+    for (int s = 0; s < Q4_SDPA_SPLITS; ++s) {
+        float l_s = s_l[s];
+        if (l_s > 0.0f) {
+            float w = expf(s_m[s] - M);
+            L += l_s * w;
+            O += in_o[(size_t)(h * Q4_SDPA_SPLITS + s) * hd + d] * w;
+        }
+    }
+
+    float val = (L > 0.0f) ? (O / L) : 0.0f;
+    attn_pre[h * hd + d] = val * d_sigmoid(gate[h * hd + d]);
+}
+
+__global__ void k_attn_sdpa_batch_fp16(
+    const float * __restrict__ q,
+    const float * __restrict__ gate,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ attn_pre,
+    int nh,
+    int nkv,
+    int hd,
+    int pos0
+) {
+    int h = blockIdx.x;
+    int tok = blockIdx.y;
+    int d = threadIdx.x;
+    int seq_len = pos0 + tok + 1;
+    int kvh = h / (nh / nkv);
+    int kv_dim = nkv * hd;
+    size_t tok_off = (size_t)tok * (size_t)(nh * hd);
+    float qd = q[tok_off + h * hd + d];
+    float kq_scale = rsqrtf((float)hd);
+
+    __shared__ float s_warp[2][8];
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float out_acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const __half *kt = k_cache + (size_t)t * kv_dim + kvh * hd;
+        const __half *vt = v_cache + (size_t)t * kv_dim + kvh * hd;
+        float dot = qd * __half2float(kt[d]);
+        float sc = d_sdpa_warp_reduce_sum_256(dot, d, t, s_warp) * kq_scale;
+        float new_max = fmaxf(max_s, sc);
+        float exp_old = (t == 0) ? 0.0f : expf(max_s - new_max);
+        float exp_cur = expf(sc - new_max);
+        sum_e = sum_e * exp_old + exp_cur;
+        out_acc = out_acc * exp_old + exp_cur * __half2float(vt[d]);
+        max_s = new_max;
+    }
+    float val = out_acc / sum_e;
+    attn_pre[tok_off + h * hd + d] = val * d_sigmoid(gate[tok_off + h * hd + d]);
+}
+
 // Q8_0 KV cache kernels (34 bytes per 32 floats; warp-per-block quantization)
 __device__ __forceinline__ void d_quantize_q8_0_warp(float val, int d, q4_blk_q8_0 * __restrict__ out_blocks) {
     float amax = fabsf(val);
@@ -1608,6 +1805,148 @@ __global__ void k_attn_sdpa_gate_q8_dpos(
     const int * __restrict__ d_pos
 ) {
     d_attn_sdpa_gate_q8(q, gate, k_cache, v_cache, attn_pre, nh, nkv, hd, (*d_pos) + 1);
+}
+
+__device__ __forceinline__ void d_attn_sdpa_split_q8(
+    const float * __restrict__ q,
+    const q4_blk_q8_0 * __restrict__ k_cache,
+    const q4_blk_q8_0 * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    int seq_len
+) {
+    int h = blockIdx.x;
+    int s = blockIdx.y;
+    int d = threadIdx.x;
+    int chunk = (seq_len + Q4_SDPA_SPLITS - 1) / Q4_SDPA_SPLITS;
+    int t_beg = s * chunk;
+    int t_end = t_beg + chunk;
+    if (t_end > seq_len) t_end = seq_len;
+
+    int split_idx = h * Q4_SDPA_SPLITS + s;
+    if (t_beg >= t_end) {
+        out_o[(size_t)split_idx * hd + d] = 0.0f;
+        if (d == 0) {
+            out_m[split_idx] = -1e30f;
+            out_l[split_idx] = 0.0f;
+        }
+        return;
+    }
+
+    int kvh = h / (nh / nkv);
+    int blk_per_head = hd >> 5;
+    int kv_blks = nkv * blk_per_head;
+    int blk = d >> 5;
+    int lane = d & 31;
+    float qd = q[h * hd + d];
+    float kq_scale = rsqrtf((float)hd);
+
+    __shared__ float s_warp[2][8];
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float out_acc = 0.0f;
+
+    for (int t = t_beg; t < t_end; ++t) {
+        const q4_blk_q8_0 *kt = k_cache + (size_t)t * kv_blks + kvh * blk_per_head;
+        const q4_blk_q8_0 *vt = v_cache + (size_t)t * kv_blks + kvh * blk_per_head;
+        float k_val = d_fp16(kt[blk].d) * (float)kt[blk].qs[lane];
+        float v_val = d_fp16(vt[blk].d) * (float)vt[blk].qs[lane];
+        float dot = qd * k_val;
+        float sc = d_sdpa_warp_reduce_sum_256(dot, d, t - t_beg, s_warp) * kq_scale;
+        float new_max = fmaxf(max_s, sc);
+        float exp_old = (t == t_beg) ? 0.0f : expf(max_s - new_max);
+        float exp_cur = expf(sc - new_max);
+        sum_e = sum_e * exp_old + exp_cur;
+        out_acc = out_acc * exp_old + exp_cur * v_val;
+        max_s = new_max;
+    }
+
+    out_o[(size_t)split_idx * hd + d] = out_acc;
+    if (d == 0) {
+        out_m[split_idx] = max_s;
+        out_l[split_idx] = sum_e;
+    }
+}
+
+__global__ void k_attn_sdpa_split_q8(
+    const float * __restrict__ q,
+    const q4_blk_q8_0 * __restrict__ k_cache,
+    const q4_blk_q8_0 * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    int seq_len
+) {
+    d_attn_sdpa_split_q8(q, k_cache, v_cache, out_m, out_l, out_o, nh, nkv, hd, seq_len);
+}
+
+__global__ void k_attn_sdpa_split_q8_dpos(
+    const float * __restrict__ q,
+    const q4_blk_q8_0 * __restrict__ k_cache,
+    const q4_blk_q8_0 * __restrict__ v_cache,
+    float * __restrict__ out_m,
+    float * __restrict__ out_l,
+    float * __restrict__ out_o,
+    int nh,
+    int nkv,
+    int hd,
+    const int * __restrict__ d_pos
+) {
+    d_attn_sdpa_split_q8(q, k_cache, v_cache, out_m, out_l, out_o, nh, nkv, hd, (*d_pos) + 1);
+}
+
+__global__ void k_attn_sdpa_batch_q8(
+    const float * __restrict__ q,
+    const float * __restrict__ gate,
+    const q4_blk_q8_0 * __restrict__ k_cache,
+    const q4_blk_q8_0 * __restrict__ v_cache,
+    float * __restrict__ attn_pre,
+    int nh,
+    int nkv,
+    int hd,
+    int pos0
+) {
+    int h = blockIdx.x;
+    int tok = blockIdx.y;
+    int d = threadIdx.x;
+    int seq_len = pos0 + tok + 1;
+    int kvh = h / (nh / nkv);
+    int blk_per_head = hd >> 5;
+    int kv_blks = nkv * blk_per_head;
+    int blk = d >> 5;
+    int lane = d & 31;
+    size_t tok_off = (size_t)tok * (size_t)(nh * hd);
+    float qd = q[tok_off + h * hd + d];
+    float kq_scale = rsqrtf((float)hd);
+
+    __shared__ float s_warp[2][8];
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float out_acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const q4_blk_q8_0 *kt = k_cache + (size_t)t * kv_blks + kvh * blk_per_head;
+        const q4_blk_q8_0 *vt = v_cache + (size_t)t * kv_blks + kvh * blk_per_head;
+        float k_val = d_fp16(kt[blk].d) * (float)kt[blk].qs[lane];
+        float v_val = d_fp16(vt[blk].d) * (float)vt[blk].qs[lane];
+        float dot = qd * k_val;
+        float sc = d_sdpa_warp_reduce_sum_256(dot, d, t, s_warp) * kq_scale;
+        float new_max = fmaxf(max_s, sc);
+        float exp_old = (t == 0) ? 0.0f : expf(max_s - new_max);
+        float exp_cur = expf(sc - new_max);
+        sum_e = sum_e * exp_old + exp_cur;
+        out_acc = out_acc * exp_old + exp_cur * v_val;
+        max_s = new_max;
+    }
+    float val = out_acc / sum_e;
+    attn_pre[tok_off + h * hd + d] = val * d_sigmoid(gate[tok_off + h * hd + d]);
 }
 
 // Router softmax + top-k on device (1 block, 256 threads)
@@ -2183,6 +2522,7 @@ struct qwen4_gpu_ctx {
     float *d_res_hc, *d_xn, *d_lo_inj, *d_hc_gate, *d_cur, *d_block_out, *d_inject;
     float *d_ple_emb, *d_ple_key, *d_ple_val, *d_ple_gated, *d_ple_norm_conv, *d_ple_conv_hist;
     float *d_qfull, *d_kcur, *d_vcur, *d_q, *d_gate, *d_attn_pre;
+    float *d_sdpa_m, *d_sdpa_l, *d_sdpa_o;
     float *d_qkvz, *d_ba, *d_qkv_conv, *d_out_v;
     float *d_r_logits, *d_miss_buf;
     float *d_sg, *d_su, *d_sd, *d_sdot;
@@ -2275,6 +2615,15 @@ static inline int q4_hc_opt_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("TUFF_QWEN4_HC_OPT");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int q4_flash_sdpa_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_FLASH_SDPA");
         cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
     }
     return cached;
@@ -2503,6 +2852,9 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_q, Q4_MAX_BATCH * 4096 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_gate, Q4_MAX_BATCH * 4096 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_attn_pre, Q4_MAX_BATCH * 4096 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_m, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_l, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdpa_o, (size_t)Q4_MAX_BATCH * m->head_count * Q4_SDPA_SPLITS * m->key_length * sizeof(float)));
 
     Q4_CUDA_CHECK(cudaMalloc(&c->d_qkvz, Q4_MAX_BATCH * 12288 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_ba, Q4_MAX_BATCH * 64 * sizeof(float)));
@@ -2714,6 +3066,7 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     cudaFree(c->d_ple_gated); cudaFree(c->d_ple_norm_conv); cudaFree(c->d_ple_conv_hist);
     cudaFree(c->d_qfull); cudaFree(c->d_kcur); cudaFree(c->d_vcur);
     cudaFree(c->d_q); cudaFree(c->d_gate); cudaFree(c->d_attn_pre);
+    cudaFree(c->d_sdpa_m); cudaFree(c->d_sdpa_l); cudaFree(c->d_sdpa_o);
     cudaFree(c->d_qkvz); cudaFree(c->d_ba); cudaFree(c->d_qkv_conv); cudaFree(c->d_out_v);
     cudaFree(c->d_r_logits); cudaFree(c->d_miss_buf);
     cudaFree(c->d_sg); cudaFree(c->d_su); cudaFree(c->d_sd); cudaFree(c->d_sdot);
@@ -2846,6 +3199,7 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
         int nh = (int)m->head_count;
         int nkv = (int)m->head_count_kv;
         int half_rot = (int)m->rope_dim_count / 2;
+        int flash_sdpa = q4_flash_sdpa_enabled();
         if (use_dpos) {
             if (c->q8_kv) {
                 k_attn_prep_rope_kv_q8_dpos<<<nh + nkv, hd, 0, c->stream>>>(
@@ -2855,11 +3209,22 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
                     (q4_blk_q8_0 *)c->d_k_caches[il], (q4_blk_q8_0 *)c->d_v_caches[il],
                     nh, nkv, hd, half_rot, c->d_pos, m->rope_freq_base, m->rms_norm_eps
                 );
-                k_attn_sdpa_gate_q8_dpos<<<nh, hd, 0, c->stream>>>(
-                    c->d_q, c->d_gate,
-                    (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                    c->d_attn_pre, nh, nkv, hd, c->d_pos
-                );
+                if (flash_sdpa) {
+                    k_attn_sdpa_split_q8_dpos<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                        c->d_q,
+                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, nh, nkv, hd, c->d_pos
+                    );
+                    k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, c->d_gate, c->d_attn_pre, nh, hd
+                    );
+                } else {
+                    k_attn_sdpa_gate_q8_dpos<<<nh, hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, c->d_pos
+                    );
+                }
             } else {
                 k_attn_prep_rope_kv_dpos<<<nh + nkv, hd, 0, c->stream>>>(
                     c->d_qfull, c->d_kcur, c->d_vcur,
@@ -2868,11 +3233,22 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
                     (__half *)c->d_k_caches[il], (__half *)c->d_v_caches[il],
                     nh, nkv, hd, half_rot, c->d_pos, m->rope_freq_base, m->rms_norm_eps
                 );
-                k_attn_sdpa_gate_dpos<<<nh, hd, 0, c->stream>>>(
-                    c->d_q, c->d_gate,
-                    (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                    c->d_attn_pre, nh, nkv, hd, c->d_pos
-                );
+                if (flash_sdpa) {
+                    k_attn_sdpa_split_fp16_dpos<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                        c->d_q,
+                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, nh, nkv, hd, c->d_pos
+                    );
+                    k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, c->d_gate, c->d_attn_pre, nh, hd
+                    );
+                } else {
+                    k_attn_sdpa_gate_dpos<<<nh, hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, c->d_pos
+                    );
+                }
             }
         } else {
             int kv_dim = nkv * hd;
@@ -2886,11 +3262,22 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
                     (q4_blk_q8_0 *)c->d_v_caches[il] + (size_t)pos * kv_blks,
                     nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                 );
-                k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
-                    c->d_q, c->d_gate,
-                    (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                    c->d_attn_pre, nh, nkv, hd, pos + 1
-                );
+                if (flash_sdpa) {
+                    k_attn_sdpa_split_q8<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                        c->d_q,
+                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, nh, nkv, hd, pos + 1
+                    );
+                    k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, c->d_gate, c->d_attn_pre, nh, hd
+                    );
+                } else {
+                    k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, pos + 1
+                    );
+                }
             } else {
                 k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
                     c->d_qfull, c->d_kcur, c->d_vcur,
@@ -2900,11 +3287,22 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
                     (__half *)c->d_v_caches[il] + (size_t)pos * kv_dim,
                     nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                 );
-                k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
-                    c->d_q, c->d_gate,
-                    (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                    c->d_attn_pre, nh, nkv, hd, pos + 1
-                );
+                if (flash_sdpa) {
+                    k_attn_sdpa_split_fp16<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                        c->d_q,
+                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, nh, nkv, hd, pos + 1
+                    );
+                    k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
+                        c->d_sdpa_m, c->d_sdpa_l, c->d_sdpa_o, c->d_gate, c->d_attn_pre, nh, hd
+                    );
+                } else {
+                    k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, pos + 1
+                    );
+                }
             }
         }
         launch_gemv(&dl->attn_output, c->d_attn_pre, c->d_xq8, c->d_block_out, c->stream);
@@ -3501,6 +3899,7 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int hd = (int)m->key_length;
             int kv_dim = nkv * hd;
             int half_rot = (int)m->rope_dim_count / 2;
+            int flash_sdpa = q4_flash_sdpa_enabled();
             for (int t = 0; t < n_tok; ++t) {
                 int pos = pos0 + t;
                 if (c->q8_kv) {
@@ -3513,12 +3912,6 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         (q4_blk_q8_0 *)c->d_v_caches[il] + (size_t)pos * kv_blks,
                         nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                     );
-                    k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
-                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
-                        c->d_attn_pre + (size_t)t * 4096,
-                        nh, nkv, hd, pos + 1
-                    );
                 } else {
                     k_attn_prep_rope_kv<<<nh + nkv, hd, 0, c->stream>>>(
                         c->d_qfull + (size_t)t * 16384, c->d_kcur + (size_t)t * 512, c->d_vcur + (size_t)t * 512,
@@ -3528,12 +3921,60 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                         (__half *)c->d_v_caches[il] + (size_t)pos * kv_dim,
                         nh, nkv, hd, half_rot, pos, m->rope_freq_base, m->rms_norm_eps
                     );
-                    k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
-                        c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
-                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
-                        c->d_attn_pre + (size_t)t * 4096,
-                        nh, nkv, hd, pos + 1
+                }
+            }
+            if (flash_sdpa && n_tok > 1 && pos0 < 256) {
+                if (c->q8_kv) {
+                    k_attn_sdpa_batch_q8<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, pos0
                     );
+                } else {
+                    k_attn_sdpa_batch_fp16<<<dim3(nh, n_tok), hd, 0, c->stream>>>(
+                        c->d_q, c->d_gate,
+                        (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                        c->d_attn_pre, nh, nkv, hd, pos0
+                    );
+                }
+            } else {
+                for (int t = 0; t < n_tok; ++t) {
+                    int pos = pos0 + t;
+                    if (flash_sdpa) {
+                        float *m_t = c->d_sdpa_m + (size_t)t * nh * Q4_SDPA_SPLITS;
+                        float *l_t = c->d_sdpa_l + (size_t)t * nh * Q4_SDPA_SPLITS;
+                        float *o_t = c->d_sdpa_o + (size_t)t * nh * Q4_SDPA_SPLITS * hd;
+                        if (c->q8_kv) {
+                            k_attn_sdpa_split_q8<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                                c->d_q + (size_t)t * 4096,
+                                (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                                m_t, l_t, o_t, nh, nkv, hd, pos + 1
+                            );
+                        } else {
+                            k_attn_sdpa_split_fp16<<<dim3(nh, Q4_SDPA_SPLITS), hd, 0, c->stream>>>(
+                                c->d_q + (size_t)t * 4096,
+                                (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                                m_t, l_t, o_t, nh, nkv, hd, pos + 1
+                            );
+                        }
+                        k_attn_sdpa_combine<<<nh, hd, 0, c->stream>>>(
+                            m_t, l_t, o_t, c->d_gate + (size_t)t * 4096, c->d_attn_pre + (size_t)t * 4096, nh, hd
+                        );
+                    } else if (c->q8_kv) {
+                        k_attn_sdpa_gate_q8<<<nh, hd, 0, c->stream>>>(
+                            c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                            (const q4_blk_q8_0 *)c->d_k_caches[il], (const q4_blk_q8_0 *)c->d_v_caches[il],
+                            c->d_attn_pre + (size_t)t * 4096,
+                            nh, nkv, hd, pos + 1
+                        );
+                    } else {
+                        k_attn_sdpa_gate<<<nh, hd, 0, c->stream>>>(
+                            c->d_q + (size_t)t * 4096, c->d_gate + (size_t)t * 4096,
+                            (const __half *)c->d_k_caches[il], (const __half *)c->d_v_caches[il],
+                            c->d_attn_pre + (size_t)t * 4096,
+                            nh, nkv, hd, pos + 1
+                        );
+                    }
                 }
             }
             launch_gemv_batch(&dl->attn_output, c->d_attn_pre, c->d_block_out, n_tok, 4096, n_embd, c->stream);
