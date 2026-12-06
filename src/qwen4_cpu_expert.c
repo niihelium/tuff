@@ -172,6 +172,17 @@ static inline int q4_cpu_1bar(void) {
     return on;
 }
 
+// P3: grouped multi-token CPU prefill path. Default on; TUFF_QWEN4_CPU_GROUPED=0 restores the
+// legacy per-pair/dual-column evaluator (also used for tiny batches, n_tok < 4).
+static inline int q4_cpu_grouped(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("TUFF_QWEN4_CPU_GROUPED");
+        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return on;
+}
+
 typedef struct {
     const q4_layer_t *l;
     const block_q8_K *q8_cur;
@@ -481,6 +492,24 @@ typedef struct {
     float *downs;  // [total_pairs * n_embd]
     atomic_int phase_gu;
     atomic_int phase_dn;
+
+    // P3 grouped path: one task queue covering (expert, row_tile) for gate/up and down.
+    // Gate/up tiles write acts; the last tile of an expert quantizes that expert's acts and
+    // publishes group_ready[u]; down tiles spin on it. All buffers are pair-indexed, so tasks
+    // never touch the same output element.
+    int fast_gu;
+    int fast_dn;
+    int gu_tiles;
+    int dn_tiles;
+    int gu_tile_rows;
+    int dn_tile_rows;
+    int group_total_gu;
+    int group_total_tasks;
+    float *gu_scratch;        // [nthreads][8 * inter]: 4 gate cols + 4 up cols
+    size_t gu_scratch_stride;
+    atomic_int group_task;
+    atomic_int group_gu_done[256];
+    atomic_int group_ready[256];
 } batch_miss_ctx_t;
 
 static void batch_miss_gu_worker(int tid, int nthreads, void *arg) {
@@ -616,6 +645,173 @@ static void batch_miss_dn_worker(int tid, int nthreads, void *arg) {
     }
 }
 
+static void batch_group_gateup_task(batch_miss_ctx_t *c, int tid, int u, int r0, int r1) {
+    const int cnt = c->u_cnt[u];
+    const int base = c->u_off[u];
+    const int ex = c->u_ids[u];
+    const ggml_type_t gtype = (ggml_type_t)c->l->ffn_gate_exps.info.type;
+    const ggml_type_t utype = (ggml_type_t)c->l->ffn_up_exps.info.type;
+    const uint8_t *gw = c->l->ffn_gate_exps.data + (size_t)ex * c->g_exp_sz;
+    const uint8_t *uw = c->l->ffn_up_exps.data   + (size_t)ex * c->u_exp_sz;
+
+    float *g_base = c->gu_scratch + (size_t)tid * c->gu_scratch_stride;
+    float *u_base = g_base + (size_t)4 * c->inter;
+
+    if (c->fast_gu) {
+        for (int p = 0; p < cnt; p += 4) {
+            int ncols = cnt - p;
+            if (ncols > 4) ncols = 4;
+
+            if (ncols == 1) {
+                int idx = c->u_act_idx[base + p];
+                int tok = c->u_toks[base + p];
+                const block_q8_K *q8 = c->q8_cur + (size_t)tok * c->q8_embd_blocks;
+                float *act = c->acts + (size_t)idx * c->inter;
+                if (gtype == GGML_TYPE_Q4_K && utype == GGML_TYPE_Q4_K) {
+                    cpu_expert_gateup_swiglu_rows(act, gw, uw, q8, c->n_embd, c->inter, r0, r1);
+                } else {
+                    expert_mat_vec_cpu_rows(g_base, gw, gtype, c->n_embd, c->inter, q8, r0, r1);
+                    expert_mat_vec_cpu_rows(u_base, uw, utype, c->n_embd, c->inter, q8, r0, r1);
+                    for (int r = r0; r < r1; ++r) {
+                        float g = g_base[r];
+                        act[r] = (g / (1.0f + expf(-g))) * u_base[r];
+                    }
+                }
+                continue;
+            }
+
+            float *gdst[4] = { g_base, g_base + c->inter,
+                               g_base + 2 * c->inter, g_base + 3 * c->inter };
+            float *udst[4] = { u_base, u_base + c->inter,
+                               u_base + 2 * c->inter, u_base + 3 * c->inter };
+            const block_q8_K *q8[4] = { NULL, NULL, NULL, NULL };
+            for (int cc = 0; cc < ncols; ++cc) {
+                int tok = c->u_toks[base + p + cc];
+                q8[cc] = c->q8_cur + (size_t)tok * c->q8_embd_blocks;
+            }
+
+            // Load each gate/up weight row once, dot it against 4 quantized tokens at a time.
+            expert_mat_vec_cpu_multi_rows(gdst, gw, gtype, c->n_embd, c->inter, q8, ncols, r0, r1);
+            expert_mat_vec_cpu_multi_rows(udst, uw, utype, c->n_embd, c->inter, q8, ncols, r0, r1);
+
+            for (int cc = 0; cc < ncols; ++cc) {
+                int idx = c->u_act_idx[base + p + cc];
+                float *act = c->acts + (size_t)idx * c->inter;
+                for (int r = r0; r < r1; ++r) {
+                    float g = gdst[cc][r];
+                    act[r] = (g / (1.0f + expf(-g))) * udst[cc][r];
+                }
+            }
+        }
+    } else {
+        const size_t grb = ggml_row_size(gtype, c->n_embd);
+        const size_t urb = ggml_row_size(utype, c->n_embd);
+        for (int p = 0; p < cnt; ++p) {
+            int idx = c->u_act_idx[base + p];
+            int tok = c->u_toks[base + p];
+            const float *cur = c->cur_host_batch + (size_t)tok * c->n_embd;
+            float *act = c->acts + (size_t)idx * c->inter;
+            for (int r = r0; r < r1; ++r) {
+                float g = dot_row_cpu(gw + (size_t)r * grb, gtype, cur, c->n_embd);
+                float uval = dot_row_cpu(uw + (size_t)r * urb, utype, cur, c->n_embd);
+                act[r] = (g / (1.0f + expf(-g))) * uval;
+            }
+        }
+    }
+}
+
+static void batch_group_down_task(batch_miss_ctx_t *c, int u, int r0, int r1) {
+    const int cnt = c->u_cnt[u];
+    const int base = c->u_off[u];
+    const int ex = c->u_ids[u];
+    const ggml_type_t dtype = (ggml_type_t)c->l->ffn_down_exps.info.type;
+    const uint8_t *dw = c->l->ffn_down_exps.data + (size_t)ex * c->d_exp_sz;
+
+    if (c->fast_dn) {
+        for (int p = 0; p < cnt; p += 4) {
+            int ncols = cnt - p;
+            if (ncols > 4) ncols = 4;
+
+            if (ncols == 1) {
+                int idx = c->u_act_idx[base + p];
+                expert_mat_vec_cpu_rows(c->downs + (size_t)idx * c->n_embd, dw, dtype,
+                                        c->inter, c->n_embd,
+                                        c->q8_acts + (size_t)idx * c->q8_inter_blocks, r0, r1);
+                continue;
+            }
+
+            float *dst[4] = { NULL, NULL, NULL, NULL };
+            const block_q8_K *q8[4] = { NULL, NULL, NULL, NULL };
+            for (int cc = 0; cc < ncols; ++cc) {
+                int idx = c->u_act_idx[base + p + cc];
+                dst[cc] = c->downs + (size_t)idx * c->n_embd;
+                q8[cc] = c->q8_acts + (size_t)idx * c->q8_inter_blocks;
+            }
+            expert_mat_vec_cpu_multi_rows(dst, dw, dtype, c->inter, c->n_embd, q8, ncols, r0, r1);
+        }
+    } else {
+        const size_t drb = ggml_row_size(dtype, c->inter);
+        for (int p = 0; p < cnt; ++p) {
+            int idx = c->u_act_idx[base + p];
+            const float *act = c->acts + (size_t)idx * c->inter;
+            float *dst = c->downs + (size_t)idx * c->n_embd;
+            for (int r = r0; r < r1; ++r) {
+                dst[r] = dot_row_cpu(dw + (size_t)r * drb, dtype, act, c->inter);
+            }
+        }
+    }
+}
+
+// Single task queue: all gate/up (expert, row_tile) tasks come before all down tasks, so a down
+// task can only be claimed after every gate/up task has an owner (it then spins until that
+// expert's acts are quantized, never deadlocking because the owner makes progress). This keeps
+// the whole grouped pass in one parallel region instead of a barrier per expert.
+static void batch_group_worker(int tid, int nthreads, void *arg) {
+    (void)nthreads;
+    batch_miss_ctx_t *c = (batch_miss_ctx_t *)arg;
+
+    for (;;) {
+        int task = atomic_fetch_add_explicit(&c->group_task, 1, memory_order_relaxed);
+        if (task >= c->group_total_tasks) break;
+
+        if (task < c->group_total_gu) {
+            int u = task / c->gu_tiles;
+            int ch = task % c->gu_tiles;
+            int r0 = ch * c->gu_tile_rows;
+            int r1 = r0 + c->gu_tile_rows;
+            if (r1 > c->inter) r1 = c->inter;
+
+            if (r0 < r1) batch_group_gateup_task(c, tid, u, r0, r1);
+
+            int done = atomic_fetch_add_explicit(&c->group_gu_done[u], 1, memory_order_acq_rel) + 1;
+            if (done == c->gu_tiles) {
+                if (c->fast_dn) {
+                    int base = c->u_off[u];
+                    for (int p = 0; p < c->u_cnt[u]; ++p) {
+                        int idx = c->u_act_idx[base + p];
+                        quantize_row_q8_K(c->acts + (size_t)idx * c->inter,
+                                          (block_q8_K *)c->q8_acts + (size_t)idx * c->q8_inter_blocks,
+                                          c->inter);
+                    }
+                }
+                atomic_store_explicit(&c->group_ready[u], 1, memory_order_release);
+            }
+        } else {
+            int dt = task - c->group_total_gu;
+            int u = dt / c->dn_tiles;
+            int ch = dt % c->dn_tiles;
+            int r0 = ch * c->dn_tile_rows;
+            int r1 = r0 + c->dn_tile_rows;
+            if (r1 > c->n_embd) r1 = c->n_embd;
+
+            while (atomic_load_explicit(&c->group_ready[u], memory_order_acquire) == 0) {
+                _mm_pause();
+            }
+            if (r0 < r1) batch_group_down_task(c, u, r0, r1);
+        }
+    }
+}
+
 void qwen4_cpu_eval_misses_batch(
     const q4_layer_t *l,
     const float *cur_host_batch,
@@ -728,8 +924,11 @@ void qwen4_cpu_eval_misses_batch(
             }
             int pos = ctx.u_off[u] + ctx.u_cnt[u]++;
             ctx.u_toks[pos] = t;
-            ctx.u_act_idx[pos] = act_cursor++;
+            // Pair slots are contiguous per expert, so acts[q8_acts] for one expert form the
+            // [M * inter] grouped buffer the P3 kernels stream through.
+            ctx.u_act_idx[pos] = pos;
             u_wts[pos] = w;
+            act_cursor++;
         }
     }
     ctx.total_pairs = act_cursor;
@@ -740,16 +939,52 @@ void qwen4_cpu_eval_misses_batch(
     atomic_init(&ctx.phase_dn, 0);
 
     tuff_cpool_t *pool = get_q4_cpool();
-    tuff_cpool_run(pool, batch_miss_gu_worker, &ctx);
-
     const ggml_type_t dtype = (ggml_type_t)l->ffn_down_exps.info.type;
-    if (q4_type_fast_q8k(dtype, exact, q5k_fast)) {
-        for (int idx = 0; idx < ctx.total_pairs; ++idx) {
-            quantize_row_q8_K(tl_acts + (size_t)idx * inter, tl_q8_acts + (size_t)idx * ctx.q8_inter_blocks, inter);
+    const int fast_dn = q4_type_fast_q8k(dtype, exact, q5k_fast) && (inter % QK_K == 0);
+
+    int grouped = q4_cpu_grouped() && (n_tok >= 4) && (ctx.n_uniq > 0);
+    if (grouped) {
+        const ggml_type_t gtype = (ggml_type_t)l->ffn_gate_exps.info.type;
+        const ggml_type_t utype = (ggml_type_t)l->ffn_up_exps.info.type;
+        ctx.fast_gu = q4_type_fast_q8k(gtype, exact, q5k_fast) &&
+                      q4_type_fast_q8k(utype, exact, q5k_fast) &&
+                      (n_embd % QK_K == 0);
+        ctx.fast_dn = fast_dn;
+        ctx.gu_tiles = 4;
+        ctx.dn_tiles = 8;
+        ctx.gu_tile_rows = (inter + ctx.gu_tiles - 1) / ctx.gu_tiles;
+        ctx.dn_tile_rows = (n_embd + ctx.dn_tiles - 1) / ctx.dn_tiles;
+        ctx.group_total_gu = ctx.n_uniq * ctx.gu_tiles;
+        ctx.group_total_tasks = ctx.group_total_gu + ctx.n_uniq * ctx.dn_tiles;
+
+        const int nthreads = tuff_cpool_threads(pool);
+        ctx.gu_scratch_stride = (size_t)8 * (size_t)inter;
+        ctx.gu_scratch = (float *)malloc((size_t)nthreads * ctx.gu_scratch_stride * sizeof(float));
+        if (!ctx.gu_scratch) {
+            grouped = 0;
+        } else {
+            atomic_init(&ctx.group_task, 0);
+            for (int u = 0; u < ctx.n_uniq; ++u) {
+                atomic_init(&ctx.group_gu_done[u], 0);
+                atomic_init(&ctx.group_ready[u], 0);
+            }
+            tuff_cpool_run(pool, batch_group_worker, &ctx);
+            free(ctx.gu_scratch);
+            ctx.gu_scratch = NULL;
         }
     }
 
-    tuff_cpool_run(pool, batch_miss_dn_worker, &ctx);
+    if (!grouped) {
+        tuff_cpool_run(pool, batch_miss_gu_worker, &ctx);
+
+        if (fast_dn) {
+            for (int idx = 0; idx < ctx.total_pairs; ++idx) {
+                quantize_row_q8_K(tl_acts + (size_t)idx * inter, tl_q8_acts + (size_t)idx * ctx.q8_inter_blocks, inter);
+            }
+        }
+
+        tuff_cpool_run(pool, batch_miss_dn_worker, &ctx);
+    }
 
     for (int u = 0; u < ctx.n_uniq; ++u) {
         int base = ctx.u_off[u];
