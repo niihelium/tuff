@@ -1296,12 +1296,49 @@ __global__ void k_hc_init(const float * __restrict__ inpL, float * __restrict__ 
     }
 }
 
+// PF7: one launch for all tokens; same math as k_hc_init.
+__global__ void k_hc_init_batch(const float * __restrict__ inpL, float * __restrict__ res_hc, int n_embd, int hc) {
+    int t = blockIdx.y;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int hc_dim = hc * n_embd;
+    if (idx < hc_dim) {
+        res_hc[(size_t)t * hc_dim + idx] = inpL[(size_t)t * n_embd + (idx % n_embd)];
+    }
+}
+
 // 4 blocks (1 per stream s=0..3), 256 threads/block
 __global__ void k_hc_norm(const float * __restrict__ res_hc, const float * __restrict__ wn, float * __restrict__ xn, int n_embd, float eps) {
     int s = blockIdx.x;
     const float *x = res_hc + s * n_embd;
     const float *w = wn + s * n_embd;
     float *y = xn + s * n_embd;
+
+    __shared__ float s_sum[256];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        float v = x[i];
+        ss += v * v;
+    }
+    s_sum[threadIdx.x] = ss;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(s_sum[0] / (float)n_embd + eps);
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        y[i] = x[i] * inv * w[i];
+    }
+}
+
+// PF7: 2D grid (hc streams, n_tok tokens); same math as k_hc_norm.
+__global__ void k_hc_norm_batch(const float * __restrict__ res_hc, const float * __restrict__ wn, float * __restrict__ xn, int n_embd, int hc, float eps) {
+    int s = blockIdx.x;
+    int t = blockIdx.y;
+    int hc_dim = hc * n_embd;
+    const float *x = res_hc + (size_t)t * hc_dim + s * n_embd;
+    const float *w = wn + s * n_embd;
+    float *y = xn + (size_t)t * hc_dim + s * n_embd;
 
     __shared__ float s_sum[256];
     float ss = 0.0f;
@@ -1330,6 +1367,21 @@ __global__ void k_hc_lo_inject(float * __restrict__ lo_inj, float * __restrict__
     }
 }
 
+// PF7: 2D grid (out_dim rows, n_tok tokens).  Reads the tightly-strided GEMM
+// output (row stride = out_dim), writes the SiLU'd low-rank activations into a
+// packed (row stride = n_lo) buffer and the inject values into d_inject.
+__global__ void k_hc_lo_inject_batch(const float * __restrict__ lo_inj, float * __restrict__ lo_packed, float * __restrict__ inject_out, int out_dim, int n_lo, int hc, float inv_hc, int has_inject) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= out_dim) return;
+    float v = lo_inj[(size_t)t * out_dim + i];
+    if (i < n_lo) {
+        lo_packed[(size_t)t * n_lo + i] = d_silu(v * inv_hc);
+    } else if (has_inject && i < n_lo + hc) {
+        inject_out[(size_t)t * 16 + (i - n_lo)] = v * inv_hc;
+    }
+}
+
 __global__ void k_hc_gate_reduce(const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ cur, int n_embd, int hc, float inv_hc) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_embd) return;
@@ -1338,6 +1390,21 @@ __global__ void k_hc_gate_reduce(const float * __restrict__ xn, const float * __
         acc += xn[s * n_embd + j] * d_sigmoid(gate[s * n_embd + j]);
     }
     cur[j] = acc * inv_hc;
+}
+
+// PF7: 2D grid (n_embd columns, n_tok tokens); same math as k_hc_gate_reduce.
+__global__ void k_hc_gate_reduce_batch(const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ cur, int n_embd, int hc, float inv_hc) {
+    int t = blockIdx.y;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_embd) return;
+    int hc_dim = hc * n_embd;
+    const float *x = xn + (size_t)t * hc_dim;
+    const float *g = gate + (size_t)t * hc_dim;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        acc += x[s * n_embd + j] * d_sigmoid(g[s * n_embd + j]);
+    }
+    cur[(size_t)t * n_embd + j] = acc * inv_hc;
 }
 
 __global__ void k_hc_combine(float * __restrict__ res_hc, const float * __restrict__ block_out, const float * __restrict__ inject, int n_embd, int hc) {
@@ -1466,6 +1533,86 @@ __global__ void k_ple_norm_gate(
     }
     float inv_c = rsqrtf(s_c[0] / (float)n_embd + eps);
     float *nc = norm_conv_out + s * n_embd;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        nc[j] = gs[j] * inv_c * wc[j];
+    }
+}
+
+// PF7: 2D grid (hc streams, n_tok tokens); same math as k_ple_norm_gate.
+__global__ void k_ple_norm_gate_batch(
+    const float * __restrict__ key,
+    const float * __restrict__ res_hc,
+    const float * __restrict__ val,
+    const float * __restrict__ wn_k,
+    const float * __restrict__ wn_q,
+    const float * __restrict__ wn_c,
+    float * __restrict__ gated_out,
+    float * __restrict__ norm_conv_out,
+    int n_embd,
+    int hc,
+    float eps
+) {
+    int s = blockIdx.x;
+    int t = blockIdx.y;
+    int hc_dim = hc * n_embd;
+    const float *ks = key + (size_t)t * hc_dim + s * n_embd;
+    const float *qs = res_hc + (size_t)t * hc_dim + s * n_embd;
+    const float *v = val + (size_t)t * n_embd;
+    const float *wk = wn_k + s * n_embd;
+    const float *wq = wn_q + s * n_embd;
+    const float *wc = wn_c + s * n_embd;
+
+    __shared__ float s_k[256], s_q[256], s_dot[256], s_c[256];
+    float sk = 0.0f, sq = 0.0f;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        float vk = ks[j], vq = qs[j];
+        sk += vk * vk;
+        sq += vq * vq;
+    }
+    s_k[threadIdx.x] = sk;
+    s_q[threadIdx.x] = sq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            s_k[threadIdx.x] += s_k[threadIdx.x + off];
+            s_q[threadIdx.x] += s_q[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    float inv_k = rsqrtf(s_k[0] / (float)n_embd + eps);
+    float inv_q = rsqrtf(s_q[0] / (float)n_embd + eps);
+
+    float dot = 0.0f;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        float kn = ks[j] * inv_k * wk[j];
+        float qn = qs[j] * inv_q * wq[j];
+        dot += kn * qn;
+    }
+    s_dot[threadIdx.x] = dot;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_dot[threadIdx.x] += s_dot[threadIdx.x + off];
+        __syncthreads();
+    }
+    float sc = s_dot[0] * rsqrtf((float)n_embd);
+    float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+    float g = d_sigmoid((sc >= 0.0f ? 1.0f : -1.0f) * mag);
+
+    float sc_norm = 0.0f;
+    float *gs = gated_out + (size_t)t * hc_dim + s * n_embd;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        float gv = v[j] * g;
+        gs[j] = gv;
+        sc_norm += gv * gv;
+    }
+    s_c[threadIdx.x] = sc_norm;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_c[threadIdx.x] += s_c[threadIdx.x + off];
+        __syncthreads();
+    }
+    float inv_c = rsqrtf(s_c[0] / (float)n_embd + eps);
+    float *nc = norm_conv_out + (size_t)t * hc_dim + s * n_embd;
     for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
         nc[j] = gs[j] * inv_c * wc[j];
     }
@@ -3282,7 +3429,7 @@ struct qwen4_gpu_ctx {
     q4_dev_layer_t *layers;
 
     // Device states (sized for Q4_MAX_BATCH)
-    float *d_res_hc, *d_xn, *d_lo_inj, *d_hc_gate, *d_cur, *d_block_out, *d_inject;
+    float *d_res_hc, *d_xn, *d_lo_inj, *d_lo_packed, *d_hc_gate, *d_cur, *d_block_out, *d_inject;
     float *d_ple_emb, *d_ple_key, *d_ple_val, *d_ple_gated, *d_ple_norm_conv, *d_ple_conv_hist;
     float *d_qfull, *d_kcur, *d_vcur, *d_q, *d_gate, *d_attn_pre;
     float *d_sdpa_m, *d_sdpa_l, *d_sdpa_o;
@@ -3410,6 +3557,19 @@ static inline int q4_hc_opt_enabled(void) {
         cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
     }
     return cached;
+}
+
+// PF7: batch the per-token HyperConnections / PLE norm launches into 2D-grid
+// kernels and give the HC down/up GEMMs tightly-packed strides so they can use
+// the Tensor-Core prefill path. Default on; TUFF_QWEN4_HC_BATCH=0 restores the
+// per-token loop path (also disabled in exact mode).
+static inline int q4_hc_batch_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_HC_BATCH");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached && !tuff_exact();
 }
 
 static inline int q4_flash_sdpa_enabled(void) {
@@ -3705,6 +3865,7 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_res_hc, Q4_MAX_BATCH * hc_dim * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_xn, Q4_MAX_BATCH * hc_dim * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_inj, Q4_MAX_BATCH * 512 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_lo_packed, Q4_MAX_BATCH * 512 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hc_gate, Q4_MAX_BATCH * hc_dim * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_cur, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_block_out, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
@@ -3976,7 +4137,7 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     if (c->output_hc_up.dev)   cudaFree(c->output_hc_up.dev);
     if (c->output_weight.dev)  cudaFree(c->output_weight.dev);
 
-    cudaFree(c->d_res_hc); cudaFree(c->d_xn); cudaFree(c->d_lo_inj); cudaFree(c->d_hc_gate);
+    cudaFree(c->d_res_hc); cudaFree(c->d_xn); cudaFree(c->d_lo_inj); cudaFree(c->d_lo_packed); cudaFree(c->d_hc_gate);
     cudaFree(c->d_cur); cudaFree(c->d_block_out); cudaFree(c->d_inject);
     cudaFree(c->d_ple_emb); cudaFree(c->d_ple_key); cudaFree(c->d_ple_val);
     cudaFree(c->d_ple_gated); cudaFree(c->d_ple_norm_conv); cudaFree(c->d_ple_conv_hist);
@@ -4696,6 +4857,23 @@ static void launch_hc_mix_batch(
     float inv_hc = 1.0f / (float)hc;
     int n_lo = w_down_inject->out_dim - (has_inject ? hc : 0);
 
+    if (q4_hc_batch_enabled() && n_tok > 1) {
+        // PF7: one 2D launch per stage, and tightly-packed GEMM strides so
+        // launch_gemv_batch() selects the Tensor-Core prefill GEMM.
+        k_hc_norm_batch<<<dim3(hc, n_tok), 256, 0, c->stream>>>(
+            c->d_res_hc, (const float *)w_norm->dev, c->d_xn, n_embd, hc, m->rms_norm_eps);
+        launch_gemv_batch(w_down_inject, c->d_xn, c->d_lo_inj, n_tok,
+                          hc_dim, w_down_inject->out_dim, c->stream);
+        k_hc_lo_inject_batch<<<dim3((w_down_inject->out_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
+            c->d_lo_inj, c->d_lo_packed, c->d_inject,
+            w_down_inject->out_dim, n_lo, hc, inv_hc, has_inject);
+        launch_gemv_batch(w_up, c->d_lo_packed, c->d_hc_gate, n_tok,
+                          n_lo, hc_dim, c->stream);
+        k_hc_gate_reduce_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
+            c->d_xn, c->d_hc_gate, c->d_cur, n_embd, hc, inv_hc);
+        return;
+    }
+
     for (int t = 0; t < n_tok; ++t) {
         k_hc_norm<<<hc, 256, 0, c->stream>>>(
             c->d_res_hc + (size_t)t * hc_dim, (const float *)w_norm->dev,
@@ -4757,15 +4935,21 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
     const int hc_dim = hc * n_embd;
     const int ple_stride = (((int)m->ple_n_heads * (int)m->ple_head_dim + 3) / 4) * 4;
     const int ple_in_stride = fast ? (int)(m->ple_n_heads * m->ple_head_dim) : ple_stride;
+    const int hc_batch = q4_hc_batch_enabled() && n_tok > 1;
 
     for (int t = 0; t < n_tok; ++t) {
         if (pos0 + t < c->max_seq_len) c->tok_hist[pos0 + t] = tokens[t];
         host_dequant_row(&m->token_embd, tokens[t], c->h_inpL + (size_t)t * n_embd);
     }
     cudaMemcpyAsync(c->d_cur, c->h_inpL, (size_t)n_tok * n_embd * sizeof(float), cudaMemcpyHostToDevice, c->stream);
-    for (int t = 0; t < n_tok; ++t) {
-        k_hc_init<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
-            c->d_cur + (size_t)t * n_embd, c->d_res_hc + (size_t)t * hc_dim, n_embd, hc);
+    if (hc_batch) {
+        k_hc_init_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
+            c->d_cur, c->d_res_hc, n_embd, hc);
+    } else {
+        for (int t = 0; t < n_tok; ++t) {
+            k_hc_init<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
+                c->d_cur + (size_t)t * n_embd, c->d_res_hc + (size_t)t * hc_dim, n_embd, hc);
+        }
     }
 
     for (uint32_t il = 0; il < m->block_count; ++il) {
@@ -4808,12 +4992,23 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             int kern = (int)m->ple_conv_kernel;
             int dil = (int)m->ple_ngram_size;
             int hist = (kern - 1) * dil;
-            for (int t = 0; t < n_tok; ++t) {
-                k_ple_norm_gate<<<hc, 256, 0, c->stream>>>(
-                    c->d_ple_key + (size_t)t * hc_dim, c->d_res_hc + (size_t)t * hc_dim, c->d_ple_val + (size_t)t * n_embd,
+            if (hc_batch) {
+                // PF7: all tokens in one 2D launch.  k_ple_conv_add stays in the
+                // per-token loop below because it carries the temporal history.
+                k_ple_norm_gate_batch<<<dim3(hc, n_tok), 256, 0, c->stream>>>(
+                    c->d_ple_key, c->d_res_hc, c->d_ple_val,
                     (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
-                    c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim, n_embd, m->rms_norm_eps
+                    c->d_ple_gated, c->d_ple_norm_conv, n_embd, hc, m->rms_norm_eps
                 );
+            }
+            for (int t = 0; t < n_tok; ++t) {
+                if (!hc_batch) {
+                    k_ple_norm_gate<<<hc, 256, 0, c->stream>>>(
+                        c->d_ple_key + (size_t)t * hc_dim, c->d_res_hc + (size_t)t * hc_dim, c->d_ple_val + (size_t)t * n_embd,
+                        (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
+                        c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim, n_embd, m->rms_norm_eps
+                    );
+                }
                 k_ple_conv_add<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(
                     c->d_ple_gated + (size_t)t * hc_dim, c->d_ple_norm_conv + (size_t)t * hc_dim,
                     (const uint16_t *)dl->ple_conv1d.dev, c->d_ple_conv_hist,
