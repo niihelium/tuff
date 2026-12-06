@@ -255,6 +255,10 @@ static int qwen4_vt_forward_batch(void *e, const int32_t *tokens, int n, int pos
     return qwen4_engine_forward_batch((qwen4_engine_t*)e, tokens, n, pos0, argmax_out, logits_out);
 }
 
+static int32_t qwen4_vt_prefill(void *e, const int32_t *tokens, int n, int pos0) {
+    return qwen4_engine_prefill((qwen4_engine_t*)e, tokens, n, pos0);
+}
+
 static int qwen4_vt_rollback(void *e, int n_keep) {
     return qwen4_engine_rollback((qwen4_engine_t*)e, n_keep);
 }
@@ -277,7 +281,7 @@ static const engine_vtable_t qwen4_engine_vtable = {
     .engine_forward_token   = qwen4_vt_forward,
     .engine_forward_batch   = qwen4_vt_forward_batch,
     .engine_rollback        = qwen4_vt_rollback,
-    .engine_prefill         = NULL,
+    .engine_prefill         = qwen4_vt_prefill,
 };
 
 const engine_vtable_t* tuff_get_vtable(tuff_arch_t arch) {

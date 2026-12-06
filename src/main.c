@@ -272,16 +272,21 @@ static double proc_age_sec(void) {
 // plain loop would have returned (the argmax after the last prompt token), or -1 on error. With a batched forward
 // (LFM2.5) the prompt goes through engine_forward_batch in chunks of up to `chunk` (<= 8) tokens; that path is
 // byte-identical per token to engine_forward_token (same per-(row, column) accumulation order, sequential conv
-// recurrence), and leaves the same KV/conv state. When the logit sink is armed, the logits of the last prompt position are
-// delivered to it exactly as the single-token path does (forward_batch itself does not capture). A one-token prompt and
-// engines without forward_batch use the plain single-token loop (which is also the CUDA-graphed path).
+// recurrence), and leaves the same KV/conv state. Qwen4 has a dedicated engine_prefill that batches every prompt token
+// except the last through the trunk without the LM head, then runs the final token normally; it is used even for short
+// prompts and is not subject to the generic chunk<=8 cap. When the logit sink is armed, the logits of the last prompt
+// position are delivered to it exactly as the single-token path does (forward_batch itself does not capture), so the
+// dedicated prefill is bypassed and the batched path still captures the last row. A one-token prompt and engines without
+// forward_batch use the plain single-token loop (which is also the CUDA-graphed path).
 // TUFF_TIMING=1 prints one line with the time and tok/s.
 // ---------------------------------------------------------------------------------------------------------------
 static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks, int n, int pos0, int chunk, bool prefill_batch_explicit, uint32_t vocab) {
     double t0 = tm_mono();
     int32_t last = toks[0];
     const int cap = tuff_logit_capture_is_enabled() && vocab > 0;
-    if (!prefill_batch_explicit && n >= 16 && vt->engine_prefill != NULL && !cap && !tuff_exact() && chunk_prefill_enabled()) {
+    const bool qwen4 = (vt->arch == TUFF_ARCH_QWEN4_MOE || vt->arch == TUFF_ARCH_QWEN4EXP_MOE);
+    const int engine_prefill_min_n = qwen4 ? 2 : 16;
+    if (!prefill_batch_explicit && n >= engine_prefill_min_n && vt->engine_prefill != NULL && !cap && !tuff_exact() && chunk_prefill_enabled()) {
         last = vt->engine_prefill(eng, toks, n, pos0);
         if (last < 0) {
             fprintf(stderr, "[Tuff] FATAL: engine_prefill failed (n=%d, pos0=%d)\n", n, pos0);
@@ -293,7 +298,9 @@ static int32_t prefill(const engine_vtable_t *vt, void *eng, const int32_t *toks
         }
         return last;
     }
-    if (chunk > 8) chunk = 8;
+    // The generic chunked path is capped at 8 rows; Qwen4_engine_forward_batch applies
+    // its own (much larger, env-tunable) max_batch and splits safely, so do not clamp it.
+    if (!qwen4 && chunk > 8) chunk = 8;
     if (chunk < 2 || n < 2 || !vt->engine_forward_batch) {
         for (int i = 0; i < n; ++i) {
             last = vt->engine_forward_token(eng, toks[i], pos0 + i);
