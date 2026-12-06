@@ -721,7 +721,11 @@ int tuff_prefill_moe_layer(
     memset(exp_counts, 0, (size_t)n_experts * sizeof(int));
     for (int p = 0; p < total_pairs; ++p) {
         const int e = h_topk_ids[p];
-        if (e < 0 || e >= n_experts) return -1;
+        // PF11: slots masked by the hybrid CPU-tail path are encoded as -1.
+        // Skip them so they are neither counted nor scattered below; the
+        // caller accumulates those pairs on the CPU instead.
+        if (e < 0) continue;
+        if (e >= n_experts) return -1;
         exp_counts[e]++;
     }
 
@@ -760,7 +764,8 @@ int tuff_prefill_moe_layer(
     for (int t = 0; t < S; ++t) {
         const int base = t * k_used;
         for (int r = 0; r < k_used; ++r) {
-            const int e   = h_topk_ids[base + r];
+            const int e = h_topk_ids[base + r];
+            if (e < 0) continue;  // PF11 hybrid CPU-tail slot
             const int dst = exp_cursor[e]++;
             all_tok_idx[dst] = t;
             all_pw[dst]      = h_topk_w[base + r];

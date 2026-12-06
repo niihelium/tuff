@@ -3,28 +3,36 @@
 #include "tuff_cpu_pool.h"
 #include <immintrin.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 static tuff_cpool_t *g_q4_cpool = NULL;
+static pthread_mutex_t g_q4_cpool_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static tuff_cpool_t* get_q4_cpool(void) {
+    // PF11: the prefill CPU tail calls this from a dedicated worker thread,
+    // concurrently with the main thread, so the lazy init must be locked.
+    pthread_mutex_lock(&g_q4_cpool_mu);
     if (!g_q4_cpool) {
         int nth = 0;
         const char *env = getenv("TUFF_Q4_THREADS");
         if (env && atoi(env) > 0) nth = atoi(env);
         g_q4_cpool = tuff_cpool_create(nth, 1);
     }
-    return g_q4_cpool;
+    tuff_cpool_t *p = g_q4_cpool;
+    pthread_mutex_unlock(&g_q4_cpool_mu);
+    return p;
 }
 
 void qwen4_cpu_pool_shutdown(void) {
-    if (g_q4_cpool) {
-        tuff_cpool_destroy(g_q4_cpool);
-        g_q4_cpool = NULL;
-    }
+    pthread_mutex_lock(&g_q4_cpool_mu);
+    tuff_cpool_t *p = g_q4_cpool;
+    g_q4_cpool = NULL;
+    pthread_mutex_unlock(&g_q4_cpool_mu);
+    if (p) tuff_cpool_destroy(p);
 }
 
 static inline float q4c_fp16(uint16_t h) {

@@ -35,6 +35,7 @@ struct tuff_cpool {
     atomic_int quit;
     atomic_int sleepers;
     pthread_mutex_t mu;
+    pthread_mutex_t run_mu;
     pthread_cond_t cv;
     long spin_ns;
 };
@@ -234,6 +235,7 @@ tuff_cpool_t *tuff_cpool_create(int nthreads, int pin_affinity) {
     tuff_cpool_t *p = (tuff_cpool_t *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     pthread_mutex_init(&p->mu, NULL);
+    pthread_mutex_init(&p->run_mu, NULL);
     pthread_cond_init(&p->cv, NULL);
     const char *e = getenv("TUFF_CPU_SPIN_US");
     long spin_us = (e && *e) ? atol(e) : 2000L;
@@ -249,6 +251,7 @@ tuff_cpool_t *tuff_cpool_create(int nthreads, int pin_affinity) {
     p->th = (pthread_t *)calloc((size_t)p->nth + 1, sizeof(pthread_t));
     if (!p->th) {
         pthread_mutex_destroy(&p->mu);
+        pthread_mutex_destroy(&p->run_mu);
         pthread_cond_destroy(&p->cv);
         free(p);
         return NULL;
@@ -269,6 +272,9 @@ tuff_cpool_t *tuff_cpool_create(int nthreads, int pin_affinity) {
 
 void tuff_cpool_destroy(tuff_cpool_t *p) {
     if (!p) return;
+    // Wait for an in-flight tuff_cpool_run() before tearing the workers down;
+    // otherwise a concurrent master could spin forever on `done`.
+    pthread_mutex_lock(&p->run_mu);
     atomic_store(&p->quit, 1);
     pthread_mutex_lock(&p->mu);
     pthread_cond_broadcast(&p->cv);
@@ -277,7 +283,9 @@ void tuff_cpool_destroy(tuff_cpool_t *p) {
         pthread_join(p->th[i], NULL);
     }
     free(p->th);
+    pthread_mutex_unlock(&p->run_mu);
     pthread_mutex_destroy(&p->mu);
+    pthread_mutex_destroy(&p->run_mu);
     pthread_cond_destroy(&p->cv);
     free(p);
 }
@@ -288,8 +296,15 @@ int tuff_cpool_threads(const tuff_cpool_t *p) {
 
 void tuff_cpool_run(tuff_cpool_t *p, tuff_cpool_fn fn, void *ctx) {
     if (!p || !fn) return;
+    // PF11: serialize concurrent tuff_cpool_run() calls on the same pool.
+    // A pool owns a single generation/descriptor slot pair and a single
+    // done counter, so two masters would corrupt each other.  Calls on
+    // *different* pools (e.g. tuff_prefill_moe's packing pool vs the qwen4
+    // CPU-miss pool) remain fully concurrent: this mutex is per-pool.
+    pthread_mutex_lock(&p->run_mu);
     if (p->nth <= 0) {
         fn(0, 1, ctx);
+        pthread_mutex_unlock(&p->run_mu);
         return;
     }
     const int total = p->nth + 1;
@@ -308,6 +323,7 @@ void tuff_cpool_run(tuff_cpool_t *p, tuff_cpool_fn fn, void *ctx) {
     while (atomic_load_explicit(&p->done, memory_order_acquire) < p->nth) {
         _mm_pause();
     }
+    pthread_mutex_unlock(&p->run_mu);
 }
 
 void tuff_madvise_hugepage(void *addr, size_t len) {

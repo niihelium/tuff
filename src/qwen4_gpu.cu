@@ -3506,6 +3506,104 @@ static void q4_prefill_on_miss_staged(void *user, int exp_id,
                        cb->gb, cb->ub, cb->db, stream);
 }
 
+// PF11: persistent CPU-tail worker.  During streaming prefill the rare miss
+// experts (routed to <= TUFF_QWEN4_HYBRID_MAX_TOK tokens) are evaluated on the
+// CPU while tuff_prefill_moe_layer() packs and queues the PCIe H2D transfers
+// for the heavier misses.  The worker is a dedicated pthread so the CPU-tail
+// path never blocks the CUDA submission thread; qwen4_cpu_eval_misses_batch()
+// uses its own tuff_cpool (independent of tuff_prefill_moe's packing pool), so
+// the two pools run concurrently and each tuff_cpool_run() is mutex-serialized
+// per pool (see src/tuff_cpu_pool.c).
+typedef struct {
+    const q4_layer_t *l;
+    const float      *cur;
+    int               n_tok;
+    const int        *ids;
+    const float      *w;
+    const int        *n_miss;
+    int               n_embd;
+    int               inter;
+    float            *out;
+} q4_hybrid_tail_job_t;
+
+typedef struct {
+    pthread_t            th;
+    pthread_mutex_t      mu;
+    pthread_cond_t       cv;
+    q4_hybrid_tail_job_t job;
+    int                  has_job;
+    int                  done;
+    int                  quit;
+} q4_hybrid_tail_t;
+
+static void *q4_hybrid_tail_worker(void *arg) {
+    q4_hybrid_tail_t *h = (q4_hybrid_tail_t *)arg;
+    pthread_mutex_lock(&h->mu);
+    for (;;) {
+        while (!h->quit && !h->has_job) pthread_cond_wait(&h->cv, &h->mu);
+        if (h->quit) break;
+        q4_hybrid_tail_job_t job = h->job;
+        h->has_job = 0;
+        pthread_mutex_unlock(&h->mu);
+
+        qwen4_cpu_eval_misses_batch(job.l, job.cur, job.n_tok, job.ids, job.w,
+                                    job.n_miss, job.n_embd, job.inter, job.out);
+
+        pthread_mutex_lock(&h->mu);
+        h->done = 1;
+        pthread_cond_broadcast(&h->cv);
+    }
+    pthread_mutex_unlock(&h->mu);
+    return NULL;
+}
+
+static q4_hybrid_tail_t *q4_hybrid_tail_create(void) {
+    q4_hybrid_tail_t *h = (q4_hybrid_tail_t *)calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    if (pthread_mutex_init(&h->mu, NULL) != 0) { free(h); return NULL; }
+    if (pthread_cond_init(&h->cv, NULL) != 0) {
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+        return NULL;
+    }
+    if (pthread_create(&h->th, NULL, q4_hybrid_tail_worker, h) != 0) {
+        pthread_cond_destroy(&h->cv);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+        return NULL;
+    }
+    return h;
+}
+
+static void q4_hybrid_tail_destroy(q4_hybrid_tail_t *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->quit = 1;
+    pthread_cond_broadcast(&h->cv);
+    pthread_mutex_unlock(&h->mu);
+    pthread_join(h->th, NULL);
+    pthread_cond_destroy(&h->cv);
+    pthread_mutex_destroy(&h->mu);
+    free(h);
+}
+
+static void q4_hybrid_tail_submit(q4_hybrid_tail_t *h, const q4_hybrid_tail_job_t *job) {
+    pthread_mutex_lock(&h->mu);
+    h->job = *job;
+    h->done = 0;
+    h->has_job = 1;
+    pthread_cond_broadcast(&h->cv);
+    pthread_mutex_unlock(&h->mu);
+}
+
+static void q4_hybrid_tail_wait(q4_hybrid_tail_t *h) {
+    pthread_mutex_lock(&h->mu);
+    while (!h->done) pthread_cond_wait(&h->cv, &h->mu);
+    h->done = 0;
+    pthread_mutex_unlock(&h->mu);
+}
+
+
 // ============================================================================
 // GPU Context & Upload
 // ============================================================================
@@ -3577,6 +3675,9 @@ struct qwen4_gpu_ctx {
     int   *h_top_idx;
     int   *b_hit_slots, *b_hit_tok, *b_miss_ids, *b_uniq_miss, *b_cpu_miss_ids;
     float *b_hit_w, *b_miss_w, *b_cpu_miss_w;
+    // PF11: per-(token, rank) miss flag, so hybrid masking never confuses a
+    // hit occurrence of an expert with a miss occurrence of the same expert.
+    uint8_t *b_pair_miss;
     int   *b_g_slot, *b_g_off, *b_g_len, *b_sorted_tok, *b_sorted_orig;
     float *b_sorted_w;
     int32_t *tok_hist;
@@ -3606,6 +3707,9 @@ struct qwen4_gpu_ctx {
     // runs never pay for its VRAM).
     tuff_prefill_moe_ctx_t *prefill_moe_ctx;
     int                     prefill_moe_tried;
+    // PF11: dedicated pthread running the rare-expert CPU tail concurrently
+    // with tuff_prefill_moe_layer()'s PCIe staging.
+    q4_hybrid_tail_t       *hybrid_tail;
     // Host-side per-expert pointer tables handed to tuff_prefill_moe_layer():
     // d_* point at LFRU cache slots (hits) or stay NULL (misses); h_* always
     // point at the mmap'ed expert weights.
@@ -3703,6 +3807,32 @@ static inline int q4_prefill_admit_mode(void) {
         int v = (e && e[0]) ? atoi(e) : 2;
         if (v < 0) v = 0;
         if (v > 2) v = 2;
+        cached = v;
+    }
+    return cached;
+}
+
+// PF11: Hybrid CPU-tail + PCIe-streaming MoE prefill.  Rare miss experts
+// (routed to at most TUFF_QWEN4_HYBRID_MAX_TOK tokens in this chunk) are
+// evaluated by the CPU-tail worker while the heavier misses stream over PCIe.
+// Default on; TUFF_QWEN4_HYBRID_PREFILL_MOE=0 restores pure PCIe streaming.
+// Disabled in exact mode, and requires the PF6 streaming engine to be active.
+static inline int q4_hybrid_prefill_moe_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_HYBRID_PREFILL_MOE");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached && !tuff_exact();
+}
+
+static inline int q4_hybrid_max_tok(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_HYBRID_MAX_TOK");
+        int v = (e && e[0]) ? atoi(e) : 2;
+        if (v < 1) v = 1;
+        if (v > 16) v = 16;
         cached = v;
     }
     return cached;
@@ -3842,7 +3972,7 @@ static int q4_prefill_moe_ensure(qwen4_gpu_ctx_t *c) {
     if (!q4_prefill_moe_enabled()) return 0;
     if (!c->d_gate_tbl || !c->d_up_tbl || !c->d_down_tbl ||
         !c->h_gate_tbl || !c->h_up_tbl || !c->h_down_tbl ||
-        !c->h_topk_ids || !c->h_topk_w) {
+        !c->h_topk_ids || !c->h_topk_w || !c->b_pair_miss) {
         return 0;
     }
 
@@ -4138,6 +4268,7 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     c->b_uniq_miss    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_cpu_miss_ids = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_cpu_miss_w   = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
+    c->b_pair_miss    = (uint8_t *)calloc((size_t)Q4_MAX_BATCH * 16, sizeof(uint8_t));
     c->tok_hist = (int32_t *)calloc((size_t)c->max_seq_len, sizeof(int32_t));
 
     if (c->has_mtp) {
@@ -4227,6 +4358,11 @@ static void free_dev_layer(q4_dev_layer_t *d) {
 
 void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     if (!c) return;
+    // PF11: join the CPU-tail worker before releasing any host scratch it uses.
+    if (c->hybrid_tail) {
+        q4_hybrid_tail_destroy(c->hybrid_tail);
+        c->hybrid_tail = NULL;
+    }
     if (c->prefill_moe_ctx) {
         tuff_prefill_moe_ctx_free(c->prefill_moe_ctx);
         c->prefill_moe_ctx = NULL;
@@ -4296,6 +4432,7 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     free(c->b_sorted_tok); free(c->b_sorted_orig); free(c->b_sorted_w);
     free(c->b_miss_ids); free(c->b_miss_w); free(c->b_uniq_miss);
     free(c->b_cpu_miss_ids); free(c->b_cpu_miss_w);
+    free(c->b_pair_miss);
     free(c->d_gate_tbl); free(c->d_up_tbl); free(c->d_down_tbl);
     free(c->h_gate_tbl); free(c->h_up_tbl); free(c->h_down_tbl);
     free(c->h_topk_ids); free(c->h_topk_w);
@@ -5475,24 +5612,30 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 }
                 memcpy(c->h_topk_ids + (size_t)t * k_used, t_top_idx, (size_t)k_used * sizeof(int));
                 memcpy(c->h_topk_w   + (size_t)t * k_used, t_top_w,   (size_t)k_used * sizeof(float));
+                const size_t pbase = (size_t)t * (size_t)k_used;
                 for (int k = 0; k < k_used; ++k) {
                     const int e = t_top_idx[k];
                     if (slots[k] >= 0) {
+                        c->b_pair_miss[pbase + k] = 0;
                         c->d_gate_tbl[e] = c->cache->d_gate + (size_t)slots[k] * c->cache->gate_slot;
                         c->d_up_tbl[e]   = c->cache->d_up   + (size_t)slots[k] * c->cache->up_slot;
                         c->d_down_tbl[e] = c->cache->d_down + (size_t)slots[k] * c->cache->down_slot;
                         if (layer_hits && n_layer_hits < Q4_MAX_BATCH * 16)
                             layer_hits[n_layer_hits++] = slots[k];
-                    } else if (admit_mode == 2) {
+                    } else {
+                        c->b_pair_miss[pbase + k] = 1;
+                        // PF11 needs the miss histogram in every admit mode; D2D
+                        // admission and the hybrid CPU/PCIe split both use it.
                         if (e >= 0 && e < 256) miss_freq[e]++;
-                    } else if (admit_mode == 1) {
-                        // Legacy path needs the list up-front; D2D mode gets each
-                        // miss id from tuff_prefill_moe_layer()'s callback.
-                        int seen = 0;
-                        for (int u = 0; u < n_uniq_miss; ++u) {
-                            if (uniq_miss[u] == e) { seen = 1; break; }
+                        if (admit_mode == 1) {
+                            // Legacy path needs the list up-front; D2D mode gets each
+                            // miss id from tuff_prefill_moe_layer()'s callback.
+                            int seen = 0;
+                            for (int u = 0; u < n_uniq_miss; ++u) {
+                                if (uniq_miss[u] == e) { seen = 1; break; }
+                            }
+                            if (!seen && n_uniq_miss < Q4_MAX_BATCH * 16) uniq_miss[n_uniq_miss++] = e;
                         }
-                        if (!seen && n_uniq_miss < Q4_MAX_BATCH * 16) uniq_miss[n_uniq_miss++] = e;
                     }
                 }
             }
@@ -5540,6 +5683,65 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                     }
                 }
             }
+
+            // PF11: split rare misses to the CPU tail.  Experts selected by
+            // D2D admission must stay in the GPU stream so on_miss_staged()
+            // can copy them into the LFRU cache; all other misses with
+            // 1 <= miss_freq[e] <= TUFF_QWEN4_HYBRID_MAX_TOK are masked out of
+            // the streaming layer and handed to the CPU-tail worker.
+            const int hybrid_on      = q4_hybrid_prefill_moe_enabled();
+            const int hybrid_max_tok = q4_hybrid_max_tok();
+            int *cpu_miss_ids = c->b_cpu_miss_ids;
+            float *cpu_miss_w = c->b_cpu_miss_w;
+            int cpu_n_miss[Q4_MAX_BATCH];
+            memset(cpu_n_miss, 0, sizeof(cpu_n_miss));
+            int cpu_total = 0;
+            int hybrid_submitted = 0;
+            if (hybrid_on) {
+                for (int t = 0; t < n_tok; ++t) {
+                    const size_t pbase = (size_t)t * (size_t)k_used;
+                    for (int k = 0; k < k_used; ++k) {
+                        const size_t p = pbase + k;
+                        if (!c->b_pair_miss[p]) continue;
+                        const int e = c->h_topk_ids[p];
+                        if (e < 0 || e >= 256) continue;
+                        const int f = miss_freq[e];
+                        if (f < 1 || f > hybrid_max_tok) continue;
+                        if (admit_mode == 2 && d2d_cb.allow_admit[e]) continue;
+                        const int m = cpu_n_miss[t]++;
+                        cpu_miss_ids[t * 16 + m] = e;
+                        cpu_miss_w[t * 16 + m]   = c->h_topk_w[p];
+                        c->h_topk_ids[p] = -1;
+                        c->h_topk_w[p]   = 0.0f;
+                        cpu_total++;
+                    }
+                }
+            }
+            // Start the CPU tail before tuff_prefill_moe_layer() so its expert
+            // GEMMs overlap the host packing + PCIe H2D issue of the heavier
+            // misses.  tuff_prefill_moe_layer() only queues async GPU work, so
+            // the join below overlaps the whole streaming pipeline.
+            // Reusing the pinned h_miss_accum is safe because the ev_router
+            // sync above was recorded after the previous layer's D2H/H2D use of
+            // it on c->stream, i.e. that DMA has already completed.
+            if (cpu_total > 0) {
+                if (!c->hybrid_tail) c->hybrid_tail = q4_hybrid_tail_create();
+                if (c->hybrid_tail) {
+                    q4_hybrid_tail_job_t job;
+                    job.l      = hl;
+                    job.cur    = c->h_cur;
+                    job.n_tok  = n_tok;
+                    job.ids    = cpu_miss_ids;
+                    job.w      = cpu_miss_w;
+                    job.n_miss = cpu_n_miss;
+                    job.n_embd = n_embd;
+                    job.inter  = inter;
+                    job.out    = c->h_miss_accum;
+                    q4_hybrid_tail_submit(c->hybrid_tail, &job);
+                    hybrid_submitted = 1;
+                }
+            }
+
             tuff_prefill_moe_layer_desc_t desc;
             memset(&desc, 0, sizeof(desc));
             desc.n_experts       = n_experts;
@@ -5581,11 +5783,33 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
             if (tuff_prefill_moe_layer(c->prefill_moe_ctx, &desc, n_tok,
                                        c->h_topk_ids, c->h_topk_w,
                                        c->d_cur, c->d_block_out, c->stream) != 0) {
+                if (hybrid_submitted) q4_hybrid_tail_wait(c->hybrid_tail);
                 fprintf(stderr, "[qwen4_gpu] PF6: tuff_prefill_moe_layer failed at layer %u (S=%d)\n",
                         il, n_tok);
                 return -1;
             }
 
+            // PF11: join the CPU tail and add its (zeroed-for-empty-token)
+            // [n_tok, n_embd] accumulator to d_block_out with one launch.
+            // h_miss_accum is pinned, so the H2D copy and the add are queued
+            // behind the streaming layer on the same compute stream.
+            if (cpu_total > 0) {
+                if (hybrid_submitted) {
+                    q4_hybrid_tail_wait(c->hybrid_tail);
+                } else {
+                    // Thread creation failed: fall back to running the tail
+                    // synchronously after the async streaming work is queued.
+                    qwen4_cpu_eval_misses_batch(hl, c->h_cur, n_tok, cpu_miss_ids,
+                                                cpu_miss_w, cpu_n_miss, n_embd, inter,
+                                                c->h_miss_accum);
+                }
+                cudaMemcpyAsync(c->d_miss_buf, c->h_miss_accum,
+                                (size_t)n_tok * n_embd * sizeof(float),
+                                cudaMemcpyHostToDevice, c->stream);
+                const size_t n_vals = (size_t)n_tok * (size_t)n_embd;
+                k_add_vec<<<(int)((n_vals + 255) / 256), 256, 0, c->stream>>>(
+                    c->d_block_out, c->d_miss_buf, (int)n_vals);
+            }
         } else {
         int *hit_slots = c->b_hit_slots, *hit_tok = c->b_hit_tok;
         float *hit_w = c->b_hit_w;
