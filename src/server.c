@@ -23,6 +23,7 @@
 #include "gpu.h"
 #include "tokenizer.h"
 #include "qwen35.h"
+#include "qwen4.h"
 #include "q35_server.h"
 #include "tuff_vtable.h"
 #include "tuff_exact.h"
@@ -702,6 +703,8 @@ typedef struct {
     q35_model      *q35m;
     q35_engine     *q35e;
     q35_server     *q35srv;
+    qwen4_model_t  *q4m;
+    qwen4_engine_t *q4e;
     int             nslots;
     int             slot_ctx;
 } server_t;
@@ -831,20 +834,32 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
     int n_prompt = tokenizer_tokenize(s->tok, prompt, tokens, max_seq);
     if (n_prompt <= 0) { tokens[0] = s->tok->bos_id; n_prompt = 1; }
 
-    engine_reset_context(s->eng);
-    if (sampler_params) {
-        engine_set_sampler(s->eng, sampler_params);
+    if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
+        qwen4_engine_reset(s->q4e);
     } else {
-        sampler_params_t def_s = sampler_params_default();
-        engine_set_sampler(s->eng, &def_s);
+        engine_reset_context(s->eng);
+        if (sampler_params) {
+            engine_set_sampler(s->eng, sampler_params);
+        } else {
+            sampler_params_t def_s = sampler_params_default();
+            engine_set_sampler(s->eng, &def_s);
+        }
     }
 
     double t_start = get_time_s();
 
     int pos = 0;
     int32_t curr = tokens[0];
-    for (int i = 0; i < n_prompt; i++) {
-        curr = engine_forward_token(s->eng, tokens[i], pos++);
+    if (s->arch == TUFF_ARCH_QWEN4EXP_MOE) {
+        if (n_prompt > 1) {
+            qwen4_engine_forward_batch(s->q4e, tokens, n_prompt - 1, 0, NULL, NULL);
+        }
+        curr = qwen4_engine_forward_token(s->q4e, tokens[n_prompt - 1], n_prompt - 1, NULL);
+        pos = n_prompt;
+    } else {
+        for (int i = 0; i < n_prompt; i++) {
+            curr = engine_forward_token(s->eng, tokens[i], pos++);
+        }
     }
 
     double t_prefill = get_time_s();
@@ -925,7 +940,9 @@ static void generate_impl(server_t *s, const char *prompt, int max_gen,
                 }
             }
         }
-        curr = engine_forward_token(s->eng, curr, pos++);
+        curr = (s->arch == TUFF_ARCH_QWEN4EXP_MOE)
+                   ? qwen4_engine_forward_token(s->q4e, curr, pos++, NULL)
+                   : engine_forward_token(s->eng, curr, pos++);
         n_gen++;
     }
 
@@ -1357,9 +1374,20 @@ int main(int argc, char **argv) {
             tuff_exact() ? "bit-exact reference kernels" : "fast paths permitted");
     fprintf(stderr, "[tuff-server] Loading GGUF model from: %s\n", model_path);
 
-    // tuff-server only needs to distinguish the dense qwen35 backend from the existing
-    // qwen35moe engine; lfm25_model.c (which defines tuff_detect_arch) is not linked here.
-    tuff_arch_t arch = q35_model_is_arch(model_path) ? TUFF_ARCH_QWEN35 : TUFF_ARCH_QWEN35MOE;
+    // tuff-server distinguishes qwen35 dense, qwen4exp, and qwen35moe.
+    tuff_arch_t arch = TUFF_ARCH_QWEN35MOE;
+    if (q35_model_is_arch(model_path)) {
+        arch = TUFF_ARCH_QWEN35;
+    } else {
+        gguf_context_t *probe_g = tuff_gguf_parse_file(model_path);
+        if (probe_g) {
+            const gguf_kv_t *akv = tuff_gguf_get_kv(probe_g, "general.architecture");
+            if (akv && akv->type == GGUF_TYPE_STRING && strcmp(akv->val.str, "qwen4exp") == 0) {
+                arch = TUFF_ARCH_QWEN4EXP_MOE;
+            }
+            tuff_gguf_free(probe_g);
+        }
+    }
     if (arch != TUFF_ARCH_QWEN35 && parallel > 1) {
         fprintf(stderr, "[tuff-server] Error: -np/--parallel > 1 requires the qwen35 dense backend "
                         "(this model uses the serialized backend A)\n");
@@ -1370,6 +1398,8 @@ int main(int argc, char **argv) {
     tokenizer_t *tok = NULL;
     q35_model *q35m = NULL;
     q35_engine *q35e = NULL;
+    qwen4_model_t *q4m = NULL;
+    qwen4_engine_t *q4e = NULL;
     int slot_ctx = max_seq;
     if (arch == TUFF_ARCH_QWEN35) {
         q35m = q35_model_load(model_path);
@@ -1388,6 +1418,28 @@ int main(int argc, char **argv) {
         model->context_length = (uint32_t)ctx;
         slot_ctx = ctx;
         fprintf(stderr, "[tuff-server] backend B: qwen35 dense, slots=%d ctx/slot=%d\n", parallel, ctx);
+    } else if (arch == TUFF_ARCH_QWEN4EXP_MOE) {
+        q4m = qwen4_model_load(model_path);
+        if (!q4m) { fprintf(stderr, "[tuff-server] qwen4exp load failed\n"); return 1; }
+        {
+            double rss_before = vmrss_mib();
+            double t0 = (double)clock() / CLOCKS_PER_SEC;
+            tuff_gguf_warmup_memory(q4m->gguf);
+            double t1 = (double)clock() / CLOCKS_PER_SEC;
+            double rss_after = vmrss_mib();
+            fprintf(stderr, "[tuff-server] Page-warmup: %.2f s; VmRSS %.0f MiB -> %.0f MiB\n",
+                    t1 - t0, rss_before, rss_after);
+        }
+        q4e = qwen4_engine_init(q4m, max_seq);
+        if (!q4e) { fprintf(stderr, "[tuff-server] qwen4exp engine_init failed\n"); return 1; }
+        tok = tokenizer_init(q4m->gguf);
+        slot_ctx = max_seq;
+        model = (model_t *)calloc(1, sizeof(model_t));
+        model->vocab_size = q4m->vocab_size;
+        model->embedding_length = q4m->n_embd;
+        model->block_count = q4m->block_count;
+        model->context_length = (uint32_t)max_seq;
+        fprintf(stderr, "[tuff-server] backend qwen4exp: layers=%u ctx=%d\n", q4m->block_count, max_seq);
     } else {
         model = model_load(model_path);
         if (!model) {
@@ -1418,17 +1470,21 @@ int main(int argc, char **argv) {
     s.arch = arch;
     s.q35m = q35m;
     s.q35e = q35e;
+    s.q35srv = NULL;
+    s.q4m = q4m;
+    s.q4e = q4e;
     s.nslots = parallel;
     s.slot_ctx = slot_ctx;
-    s.q35srv = NULL;
     pthread_mutex_init(&s.lock, NULL);
 
-    if (arch != TUFF_ARCH_QWEN35) {
+    if (arch != TUFF_ARCH_QWEN35 && arch != TUFF_ARCH_QWEN4EXP_MOE) {
         s.eng = engine_init(model, max_seq);
         if (!s.eng) {
             fprintf(stderr, "[tuff-server] engine_init failed\n");
             return 1;
         }
+    } else if (arch == TUFF_ARCH_QWEN4EXP_MOE) {
+        s.eng = NULL;
     } else {
         s.eng = NULL;
         q35_server_cfg cfg;
