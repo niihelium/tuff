@@ -58,7 +58,8 @@ typedef struct {
 // 3. Streams all routed non-resident miss experts via 2-bank ping-pong pinned H2D on `copy_stream`
 //    overlapped with `compute_stream` Tensor-Core GEMMs.
 // Writes accumulated expert outputs to `d_out[S, in_dim]` (zeroes `d_out` first).
-// Returns 0 on success, -1 on error.
+// Entries of h_topk_ids equal to -1 are skipped (used by the PF11 hybrid path
+// for pairs routed to the CPU tail).  Returns 0 on success, -1 on error.
 int tuff_prefill_moe_layer(
     tuff_prefill_moe_ctx_t              *ctx,
     const tuff_prefill_moe_layer_desc_t *desc,
