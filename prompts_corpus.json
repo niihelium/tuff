@@ -28,5 +28,17 @@
     "domain": "Literature & Philosophy",
     "title": "Analysis of The Picture of Dorian Gray",
     "prompt": "Provide a deep literary and philosophical analysis of Oscar Wilde's 'The Picture of Dorian Gray'. Discuss aestheticism vs hedonism, the Faustian bargain archetype, and the symbolism of the deteriorating portrait."
+  },
+  {
+    "id": "biochem_kinase_inhibitor",
+    "domain": "Medicine / Biology / Chemistry",
+    "title": "Allosteric Kinase Inhibition & Pharmacokinetics",
+    "prompt": "Explain the molecular mechanism of covalent versus allosteric tyrosine kinase inhibitors in oncology, including ATP-binding pocket conformational dynamics, CYP3A4 hepatic metabolism, Michaelis-Menten clearance kinetics, and acquired T790M resistance mutations."
+  },
+  {
+    "id": "antitrust_economics",
+    "domain": "Law & Economics",
+    "title": "Antitrust Law & Platform Market Economics",
+    "prompt": "Analyze the intersection of antitrust law and two-sided platform economics under the Sherman Act and EU Digital Markets Act. Discuss market definition, SSNIP tests, predatory pricing standards, network effects, and structural versus behavioral remedies."
   }
 ]

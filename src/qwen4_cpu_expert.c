@@ -153,7 +153,7 @@ static inline int q4_q5k_fast(void) {
     static int fast = -1;
     if (fast < 0) {
         const char *e = getenv("TUFF_QWEN4_Q5K_FAST");
-        fast = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        fast = (e && strcmp(e, "0") == 0) ? 0 : 1;
     }
     return fast;
 }
