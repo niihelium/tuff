@@ -11,6 +11,8 @@
 #include <string.h>
 #include <time.h>
 
+#define Q4_MAX_BATCH 64
+
 static inline double q4_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -808,6 +810,384 @@ __global__ void k_moe_down_accum_batch(
     if (lane == 0) {
         block_out_batch[(size_t)tok * n_embd + r] += total;
     }
+}
+
+// ============================================================================
+// Grouped-by-slot batched GPU MoE (P2)
+//
+// Each cached expert weight row is loaded from VRAM once per sub-tile of
+// Q4_GROUP_T tokens, dequantized once into registers, and reused for every
+// token in the sub-tile.  Per-token accumulation keeps exactly the same
+// floating-point operation order as d_dot_quant_row(), so the grouped path is
+// numerically identical to the per-token path (and can be toggled freely).
+// ============================================================================
+
+#define Q4_GROUP_T 8
+
+// Accumulate NTOK dot products of one quantized weight row against NTOK
+// activation vectors.  Weight blocks are decoded once; m <= NTOK valid tokens.
+template <int QTYPE, int NTOK>
+__device__ __forceinline__ void d_quant_tile_accum(
+    const uint8_t * __restrict__ row,
+    const float * const * __restrict__ xt,
+    int in_dim,
+    int lane,
+    int m,
+    float * __restrict__ sum
+) {
+    int nb = in_dim / QK_K;
+    if constexpr (QTYPE == GGML_TYPE_Q4_K) {
+        for (int b_idx = 0; b_idx < nb; ++b_idx) {
+            const block_q4_K *b = (const block_q4_K *)(row + (size_t)b_idx * sizeof(block_q4_K));
+            float d = d_fp16(b->d), min = d_fp16(b->dmin);
+            int is = 0;
+            for (int j = 0; j < QK_K; j += 64) {
+                uint8_t sc1, mn1, sc2, mn2;
+                q4k_sc_min_dev(is + 0, b->scales, &sc1, &mn1);
+                q4k_sc_min_dev(is + 1, b->scales, &sc2, &mn2);
+                float d1 = d * sc1, m1 = min * mn1;
+                float d2 = d * sc2, m2 = min * mn2;
+                const uint8_t *q = b->qs + (j >> 1);
+                float w1 = d1 * (float)(q[lane] & 0xF) - m1;
+                float w2 = d2 * (float)(q[lane] >> 4)  - m2;
+                #pragma unroll
+                for (int t = 0; t < NTOK; ++t) {
+                    if (t < m) {
+                        const float *xp = xt[t] + b_idx * QK_K;
+                        sum[t] += w1 * xp[j + lane] + w2 * xp[j + 32 + lane];
+                    }
+                }
+                is += 2;
+            }
+        }
+    } else if constexpr (QTYPE == GGML_TYPE_Q5_K) {
+        for (int b_idx = 0; b_idx < nb; ++b_idx) {
+            const block_q5_K *b = (const block_q5_K *)(row + (size_t)b_idx * sizeof(block_q5_K));
+            float d = d_fp16(b->d), min = d_fp16(b->dmin);
+            int is = 0;
+            uint8_t u1 = 1, u2 = 2;
+            const uint8_t *ql = b->qs;
+            const uint8_t *qh = b->qh;
+            for (int j = 0; j < QK_K; j += 64) {
+                uint8_t sc1, mn1, sc2, mn2;
+                q5k_sc_min_dev(is + 0, b->scales, &sc1, &mn1);
+                q5k_sc_min_dev(is + 1, b->scales, &sc2, &mn2);
+                float d1 = d * sc1, m1 = min * mn1;
+                float d2 = d * sc2, m2 = min * mn2;
+                float w1 = d1 * (float)((ql[lane] & 0xF) + ((qh[lane] & u1) ? 16 : 0)) - m1;
+                float w2 = d2 * (float)((ql[lane] >> 4)  + ((qh[lane] & u2) ? 16 : 0)) - m2;
+                #pragma unroll
+                for (int t = 0; t < NTOK; ++t) {
+                    if (t < m) {
+                        const float *xp = xt[t] + b_idx * QK_K;
+                        sum[t] += w1 * xp[j + lane] + w2 * xp[j + 32 + lane];
+                    }
+                }
+                ql += 32;
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+    } else if constexpr (QTYPE == GGML_TYPE_Q6_K) {
+        for (int b_idx = 0; b_idx < nb; ++b_idx) {
+            const block_q6_K *b = (const block_q6_K *)(row + (size_t)b_idx * sizeof(block_q6_K));
+            float d = d_fp16(b->d);
+            for (int n = 0; n < QK_K; n += 128) {
+                const uint8_t *ql = b->ql + (n >> 1);
+                const uint8_t *qh = b->qh + (n >> 2);
+                const int8_t *sc = b->scales + (n >> 4);
+                int is = lane >> 4;
+                int8_t q1 = (int8_t)((ql[lane] & 0xF) | (((qh[lane] >> 0) & 3) << 4)) - 32;
+                int8_t q2 = (int8_t)((ql[lane + 32] & 0xF) | (((qh[lane] >> 2) & 3) << 4)) - 32;
+                int8_t q3 = (int8_t)((ql[lane] >> 4) | (((qh[lane] >> 4) & 3) << 4)) - 32;
+                int8_t q4 = (int8_t)((ql[lane + 32] >> 4) | (((qh[lane] >> 6) & 3) << 4)) - 32;
+                #pragma unroll
+                for (int t = 0; t < NTOK; ++t) {
+                    if (t < m) {
+                        const float *xp = xt[t] + b_idx * QK_K;
+                        sum[t] += d * (
+                            (float)sc[is + 0] * (float)q1 * xp[n + lane + 0] +
+                            (float)sc[is + 2] * (float)q2 * xp[n + lane + 32] +
+                            (float)sc[is + 4] * (float)q3 * xp[n + lane + 64] +
+                            (float)sc[is + 6] * (float)q4 * xp[n + lane + 96]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int GT, int UT, int NTOK>
+__global__ void k_moe_gateup_swiglu_grouped(
+    const uint8_t * __restrict__ d_gate_pool,
+    const uint8_t * __restrict__ d_up_pool,
+    const int * __restrict__ g_slot,
+    const int * __restrict__ g_off,
+    const int * __restrict__ g_len,
+    const int * __restrict__ sorted_tok,
+    const float * __restrict__ x_batch,
+    float * __restrict__ act_out, // [n_hit_total * inter], in grouped order
+    size_t gate_slot_bytes,
+    size_t up_slot_bytes,
+    size_t g_row_bytes,
+    size_t u_row_bytes,
+    int in_dim,
+    int inter,
+    int n_groups
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id / inter;
+    int r = warp_id - g * inter;
+    if (g >= n_groups) return;
+
+    int slot = g_slot[g];
+    int off = g_off[g];
+    int len = g_len[g];
+    const uint8_t *gw = d_gate_pool + (size_t)slot * gate_slot_bytes + (size_t)r * g_row_bytes;
+    const uint8_t *uw = d_up_pool   + (size_t)slot * up_slot_bytes   + (size_t)r * u_row_bytes;
+
+    for (int p = 0; p < len; p += NTOK) {
+        int m = len - p;
+        if (m > NTOK) m = NTOK;
+        const float *xt[NTOK];
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) {
+            int tt = (t < m) ? t : (m - 1);
+            xt[t] = x_batch + (size_t)sorted_tok[off + p + tt] * in_dim;
+        }
+        float sg[NTOK], su[NTOK];
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) { sg[t] = 0.0f; su[t] = 0.0f; }
+
+        d_quant_tile_accum<GT, NTOK>(gw, xt, in_dim, lane, m, sg);
+        d_quant_tile_accum<UT, NTOK>(uw, xt, in_dim, lane, m, su);
+
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) {
+            if (t < m) {
+                float a = warp_sum(sg[t]);
+                float b = warp_sum(su[t]);
+                if (lane == 0) {
+                    act_out[(size_t)(off + p + t) * inter + r] = d_silu(a) * b;
+                }
+            }
+        }
+    }
+}
+
+template <int DT, int NTOK>
+__global__ void k_moe_down_accum_grouped(
+    const uint8_t * __restrict__ d_down_pool,
+    const int * __restrict__ g_slot,
+    const int * __restrict__ g_off,
+    const int * __restrict__ g_len,
+    const int * __restrict__ sorted_tok,
+    const float * __restrict__ sorted_w,
+    const int * __restrict__ sorted_orig,
+    const float * __restrict__ act_all, // [n_hit_total * inter], in grouped order
+    float * __restrict__ terms,         // [n_hit_total], in original hit order
+    size_t down_slot_bytes,
+    size_t d_row_bytes,
+    int inter,
+    int n_embd,
+    int n_groups
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id / n_embd;
+    int r = warp_id - g * n_embd;
+    if (g >= n_groups) return;
+
+    int slot = g_slot[g];
+    int off = g_off[g];
+    int len = g_len[g];
+    const uint8_t *dw = d_down_pool + (size_t)slot * down_slot_bytes + (size_t)r * d_row_bytes;
+
+    for (int p = 0; p < len; p += NTOK) {
+        int m = len - p;
+        if (m > NTOK) m = NTOK;
+        const float *xt[NTOK];
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) {
+            int tt = (t < m) ? t : (m - 1);
+            xt[t] = act_all + (size_t)(off + p + tt) * inter;
+        }
+        float s[NTOK];
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) s[t] = 0.0f;
+
+        d_quant_tile_accum<DT, NTOK>(dw, xt, inter, lane, m, s);
+
+        #pragma unroll
+        for (int t = 0; t < NTOK; ++t) {
+            if (t < m) {
+                float v = warp_sum(s[t]);
+                if (lane == 0) {
+                    int i = off + p + t;
+                    terms[sorted_orig[i]] = sorted_w[i] * v;
+                }
+            }
+        }
+    }
+}
+
+// Fold the per-hit down terms back into block_out in the original hit order.
+// This reproduces the exact left-to-right accumulation of
+// k_moe_down_accum_batch even though the dot products were computed grouped.
+__global__ void k_moe_down_finalize_grouped(
+    const int * __restrict__ hit_tok,
+    const float * __restrict__ terms,
+    float * __restrict__ block_out,
+    int n_embd,
+    int n_hit_total
+) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    int tok = blockIdx.y;
+    if (r >= n_embd) return;
+
+    float total = 0.0f;
+    for (int k = 0; k < n_hit_total; ++k) {
+        if (hit_tok[k] == tok) total += terms[k];
+    }
+    atomicAdd(block_out + (size_t)tok * n_embd + r, total);
+}
+
+static inline int q4_grouped_type_ok(int type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+}
+
+static void launch_moe_gateup_swiglu_grouped(
+    cudaStream_t stream,
+    const uint8_t *d_gate_pool,
+    const uint8_t *d_up_pool,
+    const int *g_slot,
+    const int *g_off,
+    const int *g_len,
+    const int *sorted_tok,
+    const float *x_batch,
+    float *act_out,
+    size_t gate_slot_bytes,
+    size_t up_slot_bytes,
+    size_t g_row_bytes,
+    size_t u_row_bytes,
+    int gtype,
+    int utype,
+    int in_dim,
+    int inter,
+    int n_groups
+) {
+    int total_warps = n_groups * inter;
+    dim3 grid((total_warps + 7) / 8);
+#define Q4_GU_LAUNCH(GT, UT)                                                              \
+    if (gtype == (GT) && utype == (UT)) {                                                 \
+        k_moe_gateup_swiglu_grouped<GT, UT, Q4_GROUP_T><<<grid, 256, 0, stream>>>(        \
+            d_gate_pool, d_up_pool, g_slot, g_off, g_len, sorted_tok, x_batch, act_out,   \
+            gate_slot_bytes, up_slot_bytes, g_row_bytes, u_row_bytes,                     \
+            in_dim, inter, n_groups);                                                     \
+        return;                                                                           \
+    }
+    Q4_GU_LAUNCH(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q5_K, GGML_TYPE_Q4_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K)
+    Q4_GU_LAUNCH(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K)
+#undef Q4_GU_LAUNCH
+}
+
+static void launch_moe_down_accum_grouped(
+    cudaStream_t stream,
+    const uint8_t *d_down_pool,
+    const int *g_slot,
+    const int *g_off,
+    const int *g_len,
+    const int *sorted_tok,
+    const float *sorted_w,
+    const int *sorted_orig,
+    const float *act_all,
+    float *terms,
+    size_t down_slot_bytes,
+    size_t d_row_bytes,
+    int dtype,
+    int inter,
+    int n_embd,
+    int n_groups
+) {
+    int total_warps = n_groups * n_embd;
+    dim3 grid((total_warps + 7) / 8);
+#define Q4_DN_LAUNCH(DT)                                                                  \
+    if (dtype == (DT)) {                                                                  \
+        k_moe_down_accum_grouped<DT, Q4_GROUP_T><<<grid, 256, 0, stream>>>(                \
+            d_down_pool, g_slot, g_off, g_len, sorted_tok, sorted_w, sorted_orig,          \
+            act_all, terms, down_slot_bytes, d_row_bytes, inter, n_embd, n_groups);        \
+        return;                                                                            \
+    }
+    Q4_DN_LAUNCH(GGML_TYPE_Q4_K)
+    Q4_DN_LAUNCH(GGML_TYPE_Q5_K)
+    Q4_DN_LAUNCH(GGML_TYPE_Q6_K)
+#undef Q4_DN_LAUNCH
+}
+
+static int q4_group_hits(
+    const int *hit_slots,
+    const int *hit_tok,
+    const float *hit_w,
+    int n_hit,
+    int *g_slot,
+    int *g_off,
+    int *g_len,
+    int *sorted_tok,
+    float *sorted_w,
+    int *sorted_orig
+) {
+    enum { Q4_GROUP_CAP = 2048 }; // power of two, > 2 * Q4_MAX_BATCH * 16
+    int hkey[Q4_GROUP_CAP];
+    int hval[Q4_GROUP_CAP];
+    for (int i = 0; i < Q4_GROUP_CAP; ++i) hkey[i] = -1;
+
+    int n_groups = 0;
+    for (int i = 0; i < n_hit; ++i) {
+        int s = hit_slots[i];
+        unsigned h = ((unsigned)s * 2654435761u) & (Q4_GROUP_CAP - 1);
+        while (hkey[h] != -1 && hkey[h] != s) h = (h + 1) & (Q4_GROUP_CAP - 1);
+        int g;
+        if (hkey[h] == -1) {
+            hkey[h] = s;
+            g = hval[h] = n_groups++;
+            g_slot[g] = s;
+            g_len[g] = 0;
+        } else {
+            g = hval[h];
+        }
+        g_len[g]++;
+    }
+
+    int acc = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        g_off[g] = acc;
+        acc += g_len[g];
+    }
+
+    int cursor[Q4_MAX_BATCH * 16];
+    for (int g = 0; g < n_groups; ++g) cursor[g] = g_off[g];
+
+    for (int i = 0; i < n_hit; ++i) {
+        int s = hit_slots[i];
+        unsigned h = ((unsigned)s * 2654435761u) & (Q4_GROUP_CAP - 1);
+        while (hkey[h] != -1 && hkey[h] != s) h = (h + 1) & (Q4_GROUP_CAP - 1);
+        int g = hval[h];
+        int pos = cursor[g]++;
+        sorted_tok[pos] = hit_tok[i];
+        sorted_w[pos] = hit_w[i];
+        sorted_orig[pos] = i;
+    }
+    return n_groups;
 }
 
 __global__ void k_gemv_q5_K(const uint8_t * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int in_dim, int n_rows) {
@@ -2590,7 +2970,6 @@ typedef struct {
     q4_dev_t ffn_gate_inp, ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 } q4_dev_layer_t;
 
-#define Q4_MAX_BATCH 64
 #define Q4_CKPT_MAX  3
 
 struct qwen4_gpu_ctx {
@@ -2614,6 +2993,9 @@ struct qwen4_gpu_ctx {
     float *d_logits, *d_blk_val;
     int   *d_blk_idx, *d_best_tok, *d_hit_slots, *d_hit_tok, *d_top_idx;
     float *d_hit_w, *d_top_w;
+    // Grouped-by-slot MoE metadata (sized Q4_MAX_BATCH * 16)
+    int   *d_g_slot, *d_g_off, *d_g_len, *d_sorted_tok, *d_sorted_orig;
+    float *d_sorted_w, *d_hit_term;
     q4_blk_q8_1 *d_xq8;
 
     float  *d_conv_pool, *d_ssm_pool;
@@ -2639,6 +3021,8 @@ struct qwen4_gpu_ctx {
     int   *h_top_idx;
     int   *b_hit_slots, *b_hit_tok, *b_miss_ids, *b_uniq_miss, *b_cpu_miss_ids;
     float *b_hit_w, *b_miss_w, *b_cpu_miss_w;
+    int   *b_g_slot, *b_g_off, *b_g_len, *b_sorted_tok, *b_sorted_orig;
+    float *b_sorted_w;
     int32_t *tok_hist;
 
     q4_exp_cache_t *cache;
@@ -2692,6 +3076,15 @@ static inline int q4_merge_proj_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("TUFF_QWEN4_MERGE_PROJ");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int q4_grouped_moe_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_GROUPED_MOE");
         cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
     }
     return cached;
@@ -2971,6 +3364,13 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_slots, Q4_MAX_BATCH * 16 * sizeof(int)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_tok, Q4_MAX_BATCH * 16 * sizeof(int)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_w, Q4_MAX_BATCH * 16 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_g_slot, Q4_MAX_BATCH * 16 * sizeof(int)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_g_off, Q4_MAX_BATCH * 16 * sizeof(int)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_g_len, Q4_MAX_BATCH * 16 * sizeof(int)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sorted_tok, Q4_MAX_BATCH * 16 * sizeof(int)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sorted_orig, Q4_MAX_BATCH * 16 * sizeof(int)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sorted_w, Q4_MAX_BATCH * 16 * sizeof(float)));
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_term, Q4_MAX_BATCH * 16 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_top_idx, Q4_MAX_BATCH * 16 * sizeof(int)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_top_w, Q4_MAX_BATCH * 16 * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_xq8, 512 * sizeof(q4_blk_q8_1)));
@@ -3033,6 +3433,12 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     c->b_hit_slots    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_hit_tok      = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_hit_w        = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
+    c->b_g_slot       = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_g_off        = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_g_len        = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_sorted_tok   = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_sorted_orig  = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
+    c->b_sorted_w     = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
     c->b_miss_ids     = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_miss_w       = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
     c->b_uniq_miss    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
@@ -3176,6 +3582,8 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     cudaFree(c->d_hit_act);
     cudaFree(c->d_logits); cudaFree(c->d_blk_val); cudaFree(c->d_blk_idx); cudaFree(c->d_best_tok);
     cudaFree(c->d_hit_slots); cudaFree(c->d_hit_tok); cudaFree(c->d_hit_w); cudaFree(c->d_top_idx); cudaFree(c->d_top_w);
+    cudaFree(c->d_g_slot); cudaFree(c->d_g_off); cudaFree(c->d_g_len);
+    cudaFree(c->d_sorted_tok); cudaFree(c->d_sorted_orig); cudaFree(c->d_sorted_w); cudaFree(c->d_hit_term);
     cudaFree(c->d_xq8);
     if (c->d_pos) cudaFree(c->d_pos);
     for (int i = 0; i < 64; ++i) {
@@ -3186,6 +3594,8 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     cudaFreeHost(c->h_inpL); cudaFreeHost(c->h_ple_emb); cudaFreeHost(c->h_cur);
     cudaFreeHost(c->h_miss_accum); cudaFreeHost(c->h_top_idx); cudaFreeHost(c->h_top_w);
     free(c->b_hit_slots); free(c->b_hit_tok); free(c->b_hit_w);
+    free(c->b_g_slot); free(c->b_g_off); free(c->b_g_len);
+    free(c->b_sorted_tok); free(c->b_sorted_orig); free(c->b_sorted_w);
     free(c->b_miss_ids); free(c->b_miss_w); free(c->b_uniq_miss);
     free(c->b_cpu_miss_ids); free(c->b_cpu_miss_w);
     free(c->tok_hist);
@@ -4255,25 +4665,67 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         }
 
         if (n_hit_total > 0) {
-            cudaMemcpyAsync(c->d_hit_slots, hit_slots, (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
-            cudaMemcpyAsync(c->d_hit_tok,   hit_tok,   (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
-            cudaMemcpyAsync(c->d_hit_w,     hit_w,     (size_t)n_hit_total * sizeof(float), cudaMemcpyHostToDevice, c->stream);
-            int gu_warps = n_hit_total * inter;
             ggml_type_t gtype = (ggml_type_t)hl->ffn_gate_exps.info.type;
             ggml_type_t utype = (ggml_type_t)hl->ffn_up_exps.info.type;
             ggml_type_t dtype = (ggml_type_t)hl->ffn_down_exps.info.type;
-            k_moe_gateup_swiglu_batch<<<(gu_warps + 7) / 8, 256, 0, c->stream>>>(
-                c->cache->d_gate, c->cache->d_up, c->d_hit_slots, c->d_hit_tok, c->d_cur, c->d_hit_act,
-                c->cache->gate_slot, c->cache->up_slot,
-                ggml_row_size(gtype, n_embd), ggml_row_size(utype, n_embd),
-                (int)gtype, (int)utype, n_embd, inter, n_hit_total
-            );
-            dim3 dn_grid((n_embd + 7) / 8, n_tok);
-            k_moe_down_accum_batch<<<dn_grid, 256, 0, c->stream>>>(
-                c->cache->d_down, c->d_hit_slots, c->d_hit_tok, c->d_hit_w, c->d_hit_act, c->d_block_out,
-                c->cache->down_slot, ggml_row_size(dtype, inter), (int)dtype,
-                inter, n_embd, n_hit_total
-            );
+            int grouped = q4_grouped_moe_enabled() && n_tok >= 4
+                       && q4_grouped_type_ok((int)gtype)
+                       && q4_grouped_type_ok((int)utype)
+                       && q4_grouped_type_ok((int)dtype)
+                       && (n_embd % QK_K) == 0 && (inter % QK_K) == 0;
+            if (grouped) {
+                int n_groups = q4_group_hits(
+                    hit_slots, hit_tok, hit_w, n_hit_total,
+                    c->b_g_slot, c->b_g_off, c->b_g_len,
+                    c->b_sorted_tok, c->b_sorted_w, c->b_sorted_orig);
+
+                cudaMemcpyAsync(c->d_g_slot,     c->b_g_slot,     (size_t)n_groups   * sizeof(int),   cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_g_off,      c->b_g_off,      (size_t)n_groups   * sizeof(int),   cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_g_len,      c->b_g_len,      (size_t)n_groups   * sizeof(int),   cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_sorted_tok, c->b_sorted_tok, (size_t)n_hit_total * sizeof(int),  cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_sorted_w,   c->b_sorted_w,   (size_t)n_hit_total * sizeof(float), cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_sorted_orig,c->b_sorted_orig,(size_t)n_hit_total * sizeof(int),  cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_hit_tok,    hit_tok,         (size_t)n_hit_total * sizeof(int),  cudaMemcpyHostToDevice, c->stream);
+
+                size_t g_row = ggml_row_size(gtype, n_embd);
+                size_t u_row = ggml_row_size(utype, n_embd);
+                size_t d_row = ggml_row_size(dtype, inter);
+
+                launch_moe_gateup_swiglu_grouped(
+                    c->stream, c->cache->d_gate, c->cache->d_up,
+                    c->d_g_slot, c->d_g_off, c->d_g_len, c->d_sorted_tok,
+                    c->d_cur, c->d_hit_act,
+                    c->cache->gate_slot, c->cache->up_slot, g_row, u_row,
+                    (int)gtype, (int)utype, n_embd, inter, n_groups);
+
+                launch_moe_down_accum_grouped(
+                    c->stream, c->cache->d_down,
+                    c->d_g_slot, c->d_g_off, c->d_g_len,
+                    c->d_sorted_tok, c->d_sorted_w, c->d_sorted_orig,
+                    c->d_hit_act, c->d_hit_term,
+                    c->cache->down_slot, d_row, (int)dtype, inter, n_embd, n_groups);
+
+                dim3 fin_grid((n_embd + 255) / 256, n_tok);
+                k_moe_down_finalize_grouped<<<fin_grid, 256, 0, c->stream>>>(
+                    c->d_hit_tok, c->d_hit_term, c->d_block_out, n_embd, n_hit_total);
+            } else {
+                cudaMemcpyAsync(c->d_hit_slots, hit_slots, (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_hit_tok,   hit_tok,   (size_t)n_hit_total * sizeof(int), cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_hit_w,     hit_w,     (size_t)n_hit_total * sizeof(float), cudaMemcpyHostToDevice, c->stream);
+                int gu_warps = n_hit_total * inter;
+                k_moe_gateup_swiglu_batch<<<(gu_warps + 7) / 8, 256, 0, c->stream>>>(
+                    c->cache->d_gate, c->cache->d_up, c->d_hit_slots, c->d_hit_tok, c->d_cur, c->d_hit_act,
+                    c->cache->gate_slot, c->cache->up_slot,
+                    ggml_row_size(gtype, n_embd), ggml_row_size(utype, n_embd),
+                    (int)gtype, (int)utype, n_embd, inter, n_hit_total
+                );
+                dim3 dn_grid((n_embd + 7) / 8, n_tok);
+                k_moe_down_accum_batch<<<dn_grid, 256, 0, c->stream>>>(
+                    c->cache->d_down, c->d_hit_slots, c->d_hit_tok, c->d_hit_w, c->d_hit_act, c->d_block_out,
+                    c->cache->down_slot, ggml_row_size(dtype, inter), (int)dtype,
+                    inter, n_embd, n_hit_total
+                );
+            }
         }
 
         if (total_miss > 0) {
