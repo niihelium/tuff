@@ -213,8 +213,14 @@ static int gguf_parse_shard(const uint8_t *ptr, size_t fsize, uint32_t alignment
     return 0;
 }
 
+static int tuff_lazy_engram_enabled(void) {
+    const char *env = getenv("TUFF_LAZY_ENGRAM");
+    return !(env && strcmp(env, "0") == 0);
+}
+
 gguf_context_t* tuff_gguf_parse_file(const char *filepath) {
     if (!filepath) return NULL;
+    const int lazy_engram = tuff_lazy_engram_enabled();
 
     int fd = open(filepath, O_RDONLY);
     if (fd < 0) {
@@ -245,8 +251,11 @@ gguf_context_t* tuff_gguf_parse_file(const char *filepath) {
 
     const uint8_t *ptr = (const uint8_t*)addr;
 
-    // Advise kernel of random/sequential read pattern
-    madvise(addr, st.st_size, MADV_WILLNEED);
+    // Advise kernel of random/sequential read pattern (skip when lazy_engram is on so
+    // per_layer_token_embd is not prefaulted before tuff_gguf_warmup_memory).
+    if (!lazy_engram) {
+        madvise(addr, st.st_size, MADV_WILLNEED);
+    }
 
     const uint8_t *blob = NULL;
     if (gguf_parse_shard(ptr, (size_t)st.st_size, ctx->alignment, ctx, 0, NULL, &blob) != 0) {
@@ -315,7 +324,9 @@ gguf_context_t* tuff_gguf_parse_file(const char *filepath) {
             tuff_madvise_hugepage(saddr, (size_t)sst.st_size);
 
             const uint8_t *sp = (const uint8_t*)saddr;
-            madvise(saddr, (size_t)sst.st_size, MADV_WILLNEED);
+            if (!lazy_engram) {
+                madvise(saddr, (size_t)sst.st_size, MADV_WILLNEED);
+            }
 
             // Shard KV tables are redundant metadata (only general.alignment matters for
             // locating the tensor-data region); skip them rather than allocating a second
@@ -391,24 +402,78 @@ gguf_context_t* tuff_gguf_parse_file(const char *filepath) {
     return ctx;
 }
 
+static void warmup_range(const volatile char *p, size_t beg, size_t end, uint64_t *acc) {
+    if (beg >= end) return;
+    const size_t page_sz = 4096;
+    const size_t len = end - beg;
+    madvise((void *)(p + beg), len, MADV_SEQUENTIAL);
+    for (size_t off = beg; off < end; off += page_sz) {
+        *acc += (uint8_t)p[off];
+    }
+    *acc += (uint8_t)p[end - 1];
+    madvise((void *)(p + beg), len, MADV_RANDOM);
+}
+
 // Iteration 11: warm every mmap'd byte of model weights into RAM before timed decode begins.
 // Linux lazily faults mmap pages on first access. During token generation, missed-expert reads
 // stall on disk I/O / page faults unless the pages are already hot in the page cache.
 // Touching one byte per 4096-byte page forces the kernel to populate the page table.
+// When TUFF_LAZY_ENGRAM != "0", skip touching pages inside per_layer_token_embd (only ~0.09%
+// of its ~10.7 GiB rows are ever read) and advise that range with MADV_RANDOM instead.
 void tuff_gguf_warmup_memory(gguf_context_t *ctx) {
     if (!ctx) return;
     const size_t page_sz = 4096;
+    const int lazy_engram = tuff_lazy_engram_enabled();
     uint64_t acc = 0;
     uint32_t n_shards = (ctx->split_mmaps && ctx->n_splits > 0) ? ctx->n_splits : 1;
     for (uint32_t s = 0; s < n_shards; ++s) {
         const volatile char *p = (const volatile char *)(ctx->split_mmaps ? ctx->split_mmaps[s] : ctx->mmap_addr);
         size_t sz = ctx->split_sizes ? ctx->split_sizes[s] : ctx->file_size;
         if (!p || sz == 0) continue;
-        madvise((void *)p, sz, MADV_SEQUENTIAL);
-        const size_t n_pages = sz / page_sz;
-        for (size_t i = 0; i < n_pages; ++i) acc += (uint8_t)p[i * page_sz];
-        acc += (uint8_t)p[sz - 1];
-        madvise((void *)p, sz, MADV_RANDOM);
+
+        if (lazy_engram && ctx->tensors) {
+            const uint8_t *base = (const uint8_t *)p;
+            const uint8_t *blob = (ctx->split_data_blobs && s < ctx->n_splits)
+                                      ? ctx->split_data_blobs[s]
+                                      : ctx->tensor_data_blob;
+            size_t min_off = 0, max_off = 0;
+            int has_skip = 0;
+            if (blob) {
+                for (uint64_t i = 0; i < ctx->n_tensors; ++i) {
+                    const gguf_tensor_info_t *ti = &ctx->tensors[i];
+                    uint32_t ts = (ctx->split_mmaps && ctx->n_splits > 0)
+                                      ? (ti->split_idx < ctx->n_splits ? ti->split_idx : 0)
+                                      : 0;
+                    if (ts != s) continue;
+                    if (!strstr(ti->name, "per_layer_token_embd")) continue;
+                    const uint8_t *t_lo = blob + ti->offset;
+                    const uint8_t *t_hi = t_lo + ti->size_bytes;
+                    if (t_lo < base || t_hi > base + sz || t_lo >= t_hi) continue;
+                    size_t off_lo = (size_t)(t_lo - base);
+                    size_t off_hi = (size_t)(t_hi - base);
+                    if (!has_skip) {
+                        min_off = off_lo;
+                        max_off = off_hi;
+                        has_skip = 1;
+                    } else {
+                        if (off_lo < min_off) min_off = off_lo;
+                        if (off_hi > max_off) max_off = off_hi;
+                    }
+                }
+            }
+            if (has_skip) {
+                size_t skip_beg = (min_off + page_sz - 1) & ~(page_sz - 1);
+                size_t skip_end = max_off & ~(page_sz - 1);
+                if (skip_beg < skip_end && skip_end <= sz) {
+                    warmup_range(p, 0, skip_beg, &acc);
+                    madvise((void *)(p + skip_beg), skip_end - skip_beg, MADV_RANDOM);
+                    warmup_range(p, skip_end, sz, &acc);
+                    continue;
+                }
+            }
+        }
+
+        warmup_range(p, 0, sz, &acc);
     }
     (void)acc;
 }
