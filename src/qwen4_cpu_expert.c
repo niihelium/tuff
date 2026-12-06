@@ -452,13 +452,14 @@ void qwen4_cpu_eval_misses(
 }
 
 // ============================================================================
-// Batched CPU-miss evaluator (deduplicates shared experts across n_tok <= 4)
+// Batched CPU-miss evaluator (deduplicates shared experts across n_tok <= 64)
 // ============================================================================
 
 typedef struct {
     const q4_layer_t *l;
-    const block_q8_K *q8_cur; // [n_tok * 16]
-    const block_q8_K *q8_acts; // [total_pairs * 4]
+    const block_q8_K *q8_cur; // [n_tok * q8_embd_blocks]
+    const block_q8_K *q8_acts; // [total_pairs * q8_inter_blocks]
+    int q8_embd_blocks;
     int q8_inter_blocks;
     int exact;
     int q5k_fast;
@@ -467,8 +468,9 @@ typedef struct {
     int n_uniq;
     int u_ids[256];
     int u_cnt[256];
-    int u_toks[256][16];
-    int u_act_idx[256][16];
+    int u_off[256];
+    int *u_toks;    // [total_pairs]
+    int *u_act_idx; // [total_pairs]
     int total_pairs;
     int n_embd;
     int inter;
@@ -503,32 +505,33 @@ static void batch_miss_gu_worker(int tid, int nthreads, void *arg) {
         const uint8_t *gw = c->l->ffn_gate_exps.data + (size_t)ex * c->g_exp_sz;
         const uint8_t *uw = c->l->ffn_up_exps.data   + (size_t)ex * c->u_exp_sz;
         int cnt = c->u_cnt[u];
+        int base = c->u_off[u];
 
         int p = 0;
         if (!exact && gtype == GGML_TYPE_Q4_K && utype == GGML_TYPE_Q4_K) {
             for (; p + 1 < cnt; p += 2) {
-                int t0 = c->u_toks[u][p], t1 = c->u_toks[u][p + 1];
-                float *a0 = c->acts + (size_t)c->u_act_idx[u][p] * c->inter;
-                float *a1 = c->acts + (size_t)c->u_act_idx[u][p + 1] * c->inter;
+                int t0 = c->u_toks[base + p], t1 = c->u_toks[base + p + 1];
+                float *a0 = c->acts + (size_t)c->u_act_idx[base + p] * c->inter;
+                float *a1 = c->acts + (size_t)c->u_act_idx[base + p + 1] * c->inter;
                 cpu_expert_gateup_swiglu_dual_rows(a0, a1, gw, uw,
-                                                   c->q8_cur + (size_t)t0 * 16,
-                                                   c->q8_cur + (size_t)t1 * 16,
+                                                   c->q8_cur + (size_t)t0 * c->q8_embd_blocks,
+                                                   c->q8_cur + (size_t)t1 * c->q8_embd_blocks,
                                                    c->n_embd, c->inter, r0, r1);
             }
             for (; p < cnt; ++p) {
-                int t0 = c->u_toks[u][p];
-                float *a0 = c->acts + (size_t)c->u_act_idx[u][p] * c->inter;
-                cpu_expert_gateup_swiglu_rows(a0, gw, uw, c->q8_cur + (size_t)t0 * 16,
+                int t0 = c->u_toks[base + p];
+                float *a0 = c->acts + (size_t)c->u_act_idx[base + p] * c->inter;
+                cpu_expert_gateup_swiglu_rows(a0, gw, uw, c->q8_cur + (size_t)t0 * c->q8_embd_blocks,
                                               c->n_embd, c->inter, r0, r1);
             }
         } else if (q4_type_fast_q8k(gtype, exact, c->q5k_fast) &&
                    q4_type_fast_q8k(utype, exact, c->q5k_fast)) {
             float g_tmp[1024], u_tmp[1024];
             for (p = 0; p < cnt; ++p) {
-                int t0 = c->u_toks[u][p];
-                float *a0 = c->acts + (size_t)c->u_act_idx[u][p] * c->inter;
-                expert_mat_vec_cpu_rows(g_tmp, gw, gtype, c->n_embd, c->inter, c->q8_cur + (size_t)t0 * 16, r0, r1);
-                expert_mat_vec_cpu_rows(u_tmp, uw, utype, c->n_embd, c->inter, c->q8_cur + (size_t)t0 * 16, r0, r1);
+                int t0 = c->u_toks[base + p];
+                float *a0 = c->acts + (size_t)c->u_act_idx[base + p] * c->inter;
+                expert_mat_vec_cpu_rows(g_tmp, gw, gtype, c->n_embd, c->inter, c->q8_cur + (size_t)t0 * c->q8_embd_blocks, r0, r1);
+                expert_mat_vec_cpu_rows(u_tmp, uw, utype, c->n_embd, c->inter, c->q8_cur + (size_t)t0 * c->q8_embd_blocks, r0, r1);
                 for (int r = r0; r < r1; ++r) {
                     float g = g_tmp[r];
                     a0[r] = (g / (1.0f + expf(-g))) * u_tmp[r];
@@ -538,9 +541,9 @@ static void batch_miss_gu_worker(int tid, int nthreads, void *arg) {
             size_t grb = ggml_row_size(gtype, c->n_embd);
             size_t urb = ggml_row_size(utype, c->n_embd);
             for (p = 0; p < cnt; ++p) {
-                int t0 = c->u_toks[u][p];
+                int t0 = c->u_toks[base + p];
                 const float *cur = c->cur_host_batch + (size_t)t0 * c->n_embd;
-                float *a0 = c->acts + (size_t)c->u_act_idx[u][p] * c->inter;
+                float *a0 = c->acts + (size_t)c->u_act_idx[base + p] * c->inter;
                 for (int r = r0; r < r1; ++r) {
                     float g = dot_row_cpu(gw + (size_t)r * grb, gtype, cur, c->n_embd);
                     float uval = dot_row_cpu(uw + (size_t)r * urb, utype, cur, c->n_embd);
@@ -574,11 +577,12 @@ static void batch_miss_dn_worker(int tid, int nthreads, void *arg) {
         int ex = c->u_ids[u];
         const uint8_t *dw = c->l->ffn_down_exps.data + (size_t)ex * c->d_exp_sz;
         int cnt = c->u_cnt[u];
+        int base = c->u_off[u];
 
         if (fast_q8k) {
             int p = 0;
             for (; p + 1 < cnt; p += 2) {
-                int idx0 = c->u_act_idx[u][p], idx1 = c->u_act_idx[u][p + 1];
+                int idx0 = c->u_act_idx[base + p], idx1 = c->u_act_idx[base + p + 1];
                 expert_mat_vec_cpu_dual_rows(
                     c->downs + (size_t)idx0 * c->n_embd,
                     c->downs + (size_t)idx1 * c->n_embd,
@@ -589,7 +593,7 @@ static void batch_miss_dn_worker(int tid, int nthreads, void *arg) {
                 );
             }
             for (; p < cnt; ++p) {
-                int idx0 = c->u_act_idx[u][p];
+                int idx0 = c->u_act_idx[base + p];
                 expert_mat_vec_cpu_rows(
                     c->downs + (size_t)idx0 * c->n_embd,
                     dw, dtype, c->inter, c->n_embd,
@@ -599,7 +603,7 @@ static void batch_miss_dn_worker(int tid, int nthreads, void *arg) {
             }
         } else {
             for (int p = 0; p < cnt; ++p) {
-                int idx0 = c->u_act_idx[u][p];
+                int idx0 = c->u_act_idx[base + p];
                 const float *act = c->acts + (size_t)idx0 * c->inter;
                 float *dst = c->downs + (size_t)idx0 * c->n_embd;
                 for (int r = r0; r < r1; ++r) {
@@ -628,17 +632,28 @@ void qwen4_cpu_eval_misses_batch(
 
     const int exact = q4_is_exact();
     const int q5k_fast = q4_q5k_fast();
-    block_q8_K q8_cur[16 * 16];
+    const int q8_embd_blocks = n_embd / QK_K;
+
+    static __thread block_q8_K *tl_q8_cur = NULL;
+    static __thread int tl_q8_cur_cap = 0;
+    int need_q8_cur = n_tok * q8_embd_blocks;
+    if (need_q8_cur > tl_q8_cur_cap) {
+        int new_cap = (need_q8_cur + 63) & ~63;
+        free(tl_q8_cur);
+        tl_q8_cur = (block_q8_K *)aligned_alloc(64, (size_t)new_cap * sizeof(block_q8_K));
+        tl_q8_cur_cap = new_cap;
+    }
     for (int t = 0; t < n_tok; ++t) {
         if (n_miss_per_tok[t] > 0) {
-            quantize_row_q8_K(cur_host_batch + (size_t)t * n_embd, q8_cur + (size_t)t * 16, n_embd);
+            quantize_row_q8_K(cur_host_batch + (size_t)t * n_embd, tl_q8_cur + (size_t)t * q8_embd_blocks, n_embd);
         }
     }
 
     batch_miss_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.l = l;
-    ctx.q8_cur = q8_cur;
+    ctx.q8_cur = tl_q8_cur;
+    ctx.q8_embd_blocks = q8_embd_blocks;
     ctx.exact = exact;
     ctx.q5k_fast = q5k_fast;
     ctx.cur_host_batch = cur_host_batch;
@@ -650,12 +665,36 @@ void qwen4_cpu_eval_misses_batch(
     ctx.u_exp_sz = ggml_row_size((ggml_type_t)l->ffn_up_exps.info.type, n_embd) * (size_t)inter;
     ctx.d_exp_sz = ggml_row_size((ggml_type_t)l->ffn_down_exps.info.type, inter) * (size_t)n_embd;
 
-    float u_wts[256][16];
-    int act_cursor = 0;
+    static __thread int   *tl_u_toks = NULL;
+    static __thread int   *tl_u_act_idx = NULL;
+    static __thread float *tl_u_wts = NULL;
+    static __thread float *tl_acts = NULL;
+    static __thread float *tl_downs = NULL;
+    static __thread block_q8_K *tl_q8_acts = NULL;
+    static __thread int tl_cap = 0;
+    static __thread int tl_q8_acts_blocks = 0;
+    if (total_pairs > tl_cap || ctx.q8_inter_blocks > tl_q8_acts_blocks) {
+        int new_cap = (total_pairs > tl_cap) ? ((total_pairs + 15) & ~15) : tl_cap;
+        int new_blocks = (ctx.q8_inter_blocks > tl_q8_acts_blocks) ? ctx.q8_inter_blocks : tl_q8_acts_blocks;
+        if (new_blocks < 4) new_blocks = 4;
+        free(tl_u_toks); free(tl_u_act_idx); free(tl_u_wts);
+        free(tl_acts); free(tl_downs); free(tl_q8_acts);
+        tl_u_toks    = (int *)aligned_alloc(64, (size_t)new_cap * sizeof(int));
+        tl_u_act_idx = (int *)aligned_alloc(64, (size_t)new_cap * sizeof(int));
+        tl_u_wts     = (float *)aligned_alloc(64, (size_t)new_cap * sizeof(float));
+        tl_acts      = (float *)aligned_alloc(64, (size_t)new_cap * inter * sizeof(float));
+        tl_downs     = (float *)aligned_alloc(64, (size_t)new_cap * n_embd * sizeof(float));
+        tl_q8_acts   = (block_q8_K *)aligned_alloc(64, (size_t)new_cap * new_blocks * sizeof(block_q8_K));
+        tl_cap = new_cap;
+        tl_q8_acts_blocks = new_blocks;
+    }
+    ctx.u_toks = tl_u_toks;
+    ctx.u_act_idx = tl_u_act_idx;
+    float *u_wts = tl_u_wts;
+
     for (int t = 0; t < n_tok; ++t) {
         for (int k = 0; k < n_miss_per_tok[t]; ++k) {
             int ex = miss_ids[t * 16 + k];
-            float w = miss_weights[t * 16 + k];
             int u = -1;
             for (int j = 0; j < ctx.n_uniq; ++j) {
                 if (ctx.u_ids[j] == ex) { u = j; break; }
@@ -665,26 +704,33 @@ void qwen4_cpu_eval_misses_batch(
                 ctx.u_ids[u] = ex;
                 ctx.u_cnt[u] = 0;
             }
-            int p = ctx.u_cnt[u]++;
-            ctx.u_toks[u][p] = t;
-            ctx.u_act_idx[u][p] = act_cursor++;
-            u_wts[u][p] = w;
+            ctx.u_cnt[u]++;
+        }
+    }
+    {
+        int off = 0;
+        for (int u = 0; u < ctx.n_uniq; ++u) {
+            ctx.u_off[u] = off;
+            off += ctx.u_cnt[u];
+            ctx.u_cnt[u] = 0;
+        }
+    }
+    int act_cursor = 0;
+    for (int t = 0; t < n_tok; ++t) {
+        for (int k = 0; k < n_miss_per_tok[t]; ++k) {
+            int ex = miss_ids[t * 16 + k];
+            float w = miss_weights[t * 16 + k];
+            int u = 0;
+            for (int j = 0; j < ctx.n_uniq; ++j) {
+                if (ctx.u_ids[j] == ex) { u = j; break; }
+            }
+            int pos = ctx.u_off[u] + ctx.u_cnt[u]++;
+            ctx.u_toks[pos] = t;
+            ctx.u_act_idx[pos] = act_cursor++;
+            u_wts[pos] = w;
         }
     }
     ctx.total_pairs = act_cursor;
-
-    static __thread float *tl_acts = NULL;
-    static __thread float *tl_downs = NULL;
-    static __thread block_q8_K *tl_q8_acts = NULL;
-    static __thread int tl_cap = 0;
-    if (ctx.total_pairs > tl_cap) {
-        int new_cap = (ctx.total_pairs + 15) & ~15;
-        free(tl_acts); free(tl_downs); free(tl_q8_acts);
-        tl_acts    = (float *)aligned_alloc(64, (size_t)new_cap * inter * sizeof(float));
-        tl_downs   = (float *)aligned_alloc(64, (size_t)new_cap * n_embd * sizeof(float));
-        tl_q8_acts = (block_q8_K *)aligned_alloc(64, (size_t)new_cap * 4 * sizeof(block_q8_K));
-        tl_cap = new_cap;
-    }
     ctx.acts = tl_acts;
     ctx.downs = tl_downs;
     ctx.q8_acts = tl_q8_acts;
@@ -704,10 +750,11 @@ void qwen4_cpu_eval_misses_batch(
     tuff_cpool_run(pool, batch_miss_dn_worker, &ctx);
 
     for (int u = 0; u < ctx.n_uniq; ++u) {
+        int base = ctx.u_off[u];
         for (int p = 0; p < ctx.u_cnt[u]; ++p) {
-            int t = ctx.u_toks[u][p];
-            int idx = ctx.u_act_idx[u][p];
-            float w = u_wts[u][p];
+            int t = ctx.u_toks[base + p];
+            int idx = ctx.u_act_idx[base + p];
+            float w = u_wts[base + p];
             const float *dm = tl_downs + (size_t)idx * n_embd;
             float *out = out_accum_batch + (size_t)t * n_embd;
             for (int j = 0; j < n_embd; ++j) {
