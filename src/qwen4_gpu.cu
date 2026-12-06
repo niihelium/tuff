@@ -3481,6 +3481,15 @@ int qwen4_gpu_has_mtp(const qwen4_gpu_ctx_t *c) {
     return (c && c->has_mtp) ? 1 : 0;
 }
 
+static inline int q4_mtp_vocab(int full_vocab) {
+    static int raw_v = -2;
+    if (raw_v == -2) {
+        const char *e = getenv("TUFF_QWEN4_MTP_VOCAB");
+        raw_v = (e && *e) ? atoi(e) : 96000;
+    }
+    return (raw_v <= 0 || raw_v >= full_vocab) ? full_vocab : raw_v;
+}
+
 int32_t qwen4_gpu_mtp_draft(qwen4_gpu_ctx_t *c, int32_t token, int pos, int res_idx, float *out_p1) {
     if (!c || !c->has_mtp) return -1;
     const qwen4_model_t *m = c->m;
@@ -3544,8 +3553,7 @@ int32_t qwen4_gpu_mtp_draft(qwen4_gpu_ctx_t *c, int32_t token, int pos, int res_
     k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
     launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
     launch_gemv(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
-    cudaMemsetAsync(c->d_block_out, 0, (size_t)n_embd * sizeof(float), c->stream);
-    k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_sd, c->d_sdot, c->d_block_out, n_embd);
+    k_shexp_set<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_sd, c->d_sdot, c->d_block_out, n_embd);
 
     cudaEventSynchronize(c->ev_router);
 
@@ -3592,15 +3600,18 @@ int32_t qwen4_gpu_mtp_draft(qwen4_gpu_ctx_t *c, int32_t token, int pos, int res_
     launch_hc_mix(c, &c->nextn_hc_head_norm, &c->nextn_hc_head_down, &c->nextn_hc_head_up, 0);
     c->d_res_hc = saved_res_hc;
 
-    launch_gemv(&c->output_weight, c->d_cur, c->d_xq8, c->d_logits, c->stream);
-    k_argmax_stage1<<<256, 256, 0, c->stream>>>(c->d_logits, (int)m->vocab_size, c->d_blk_val, c->d_blk_idx);
+    int mtp_vocab = q4_mtp_vocab((int)m->vocab_size);
+    q4_dev_t mtp_out = c->output_weight;
+    mtp_out.out_dim = mtp_vocab;
+    launch_gemv(&mtp_out, c->d_cur, c->d_xq8, c->d_logits, c->stream);
+    k_argmax_stage1<<<256, 256, 0, c->stream>>>(c->d_logits, mtp_vocab, c->d_blk_val, c->d_blk_idx);
     k_argmax_stage2<<<1, 256, 0, c->stream>>>(c->d_blk_val, c->d_blk_idx, 256, c->d_best_tok);
 
     int32_t draft_tok = -1;
     float p1 = 1.0f;
     cudaMemcpyAsync(&draft_tok, c->d_best_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, c->stream);
     if (out_p1) {
-        k_mtp_p1_stage1<<<256, 256, 0, c->stream>>>(c->d_logits, (int)m->vocab_size, c->d_blk_val, (float *)c->d_blk_idx);
+        k_mtp_p1_stage1<<<256, 256, 0, c->stream>>>(c->d_logits, mtp_vocab, c->d_blk_val, (float *)c->d_blk_idx);
         k_mtp_p1_stage2<<<1, 256, 0, c->stream>>>((const float *)c->d_blk_idx, 256, c->d_sdot);
         cudaMemcpyAsync(&p1, c->d_sdot, sizeof(float), cudaMemcpyDeviceToHost, c->stream);
     }
