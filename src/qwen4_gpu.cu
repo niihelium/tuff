@@ -194,6 +194,48 @@ __global__ void k_gemv_q8_0_q8_1(
     sum = warp_sum(sum);
     if (lane == 0) y[warp_id] = sum;
 }
+
+__global__ void k_gemv_q8_0_q8_1_gateup_swiglu(
+    const uint8_t * __restrict__ W_gate,
+    const uint8_t * __restrict__ W_up,
+    const q4_blk_q8_1 * __restrict__ x,
+    float * __restrict__ out,
+    int in_dim,
+    int n_rows
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= n_rows) return;
+
+    int nb = in_dim >> 5;
+    size_t row_bytes = (size_t)nb * sizeof(block_q8_0);
+    const uint8_t *row_g = W_gate + (size_t)warp_id * row_bytes;
+    const uint8_t *row_u = W_up   + (size_t)warp_id * row_bytes;
+
+    int sub = lane >> 3; // 0..3
+    int seg = lane & 7;  // 0..7
+
+    float sum_g = 0.0f;
+    float sum_u = 0.0f;
+    for (int b_idx = sub; b_idx < nb; b_idx += 4) {
+        const q4_blk_q8_1 *xb = x + b_idx;
+        int x4 = ((const int *)xb->qs)[seg];
+        float xd = xb->d;
+
+        const block_q8_0 *bg = (const block_q8_0 *)(row_g + (size_t)b_idx * sizeof(block_q8_0));
+        float dwg = d_fp16(bg->d);
+        int wg4 = q4_load_i32_2b(bg->qs + (seg << 2));
+        sum_g += dwg * xd * (float)__dp4a(wg4, x4, 0);
+
+        const block_q8_0 *bu = (const block_q8_0 *)(row_u + (size_t)b_idx * sizeof(block_q8_0));
+        float dwu = d_fp16(bu->d);
+        int wu4 = q4_load_i32_2b(bu->qs + (seg << 2));
+        sum_u += dwu * xd * (float)__dp4a(wu4, x4, 0);
+    }
+    sum_g = warp_sum(sum_g);
+    sum_u = warp_sum(sum_u);
+    if (lane == 0) out[warp_id] = d_silu(sum_g) * sum_u;
+}
 __global__ void k_gemv_f32(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int in_dim, int n_rows) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -2003,14 +2045,31 @@ static inline int q4_dp4a_enabled(void) {
     return cached && !tuff_exact();
 }
 
-static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8, float *d_y, cudaStream_t stream) {
+static inline int q4_merge_proj_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_MERGE_PROJ");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline void q4_quantize_if_dp4a(const float *d_x, q4_blk_q8_1 *d_xq8, int in_dim, cudaStream_t stream) {
+    if (q4_dp4a_enabled() && d_xq8 != NULL && (in_dim & 31) == 0 && (in_dim >> 5) <= 512) {
+        k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+    }
+}
+
+static void launch_gemv_impl(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8, float *d_y, cudaStream_t stream, int prequantized) {
     int in_dim = W->in_dim;
     int n_rows = W->out_dim;
     int grid = (n_rows + 7) >> 3;
     int use_dp4a = q4_dp4a_enabled() && d_xq8 != NULL && (in_dim & 31) == 0 && (in_dim >> 5) <= 512;
     if (W->type == GGML_TYPE_Q8_0) {
         if (use_dp4a) {
-            k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            if (!prequantized) {
+                k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            }
             k_gemv_q8_0_q8_1<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_xq8, d_y, in_dim, n_rows);
         } else {
             k_gemv_q8_0_f32<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
@@ -2023,7 +2082,9 @@ static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8,
         k_gemv_f16<<<grid, 256, 0, stream>>>((const uint16_t *)W->dev, d_x, d_y, in_dim, n_rows);
     } else if (W->type == GGML_TYPE_Q6_K) {
         if (use_dp4a && (in_dim % QK_K) == 0) {
-            k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            if (!prequantized) {
+                k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
+            }
             k_gemv_q6_K_q8_1<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_xq8, d_y, in_dim, n_rows);
         } else {
             k_gemv_q6_K<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
@@ -2033,6 +2094,14 @@ static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8,
     } else if (W->type == GGML_TYPE_Q4_K) {
         k_gemv_q4_K<<<grid, 256, 0, stream>>>((const uint8_t *)W->dev, d_x, d_y, in_dim, n_rows);
     }
+}
+
+static void launch_gemv(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8, float *d_y, cudaStream_t stream) {
+    launch_gemv_impl(W, d_x, d_xq8, d_y, stream, 0);
+}
+
+static void launch_gemv_preq(const q4_dev_t *W, const float *d_x, q4_blk_q8_1 *d_xq8, float *d_y, cudaStream_t stream) {
+    launch_gemv_impl(W, d_x, d_xq8, d_y, stream, 1);
 }
 
 template <int N_TOK>
@@ -2484,9 +2553,16 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
     launch_hc_mix(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1);
 
     if (hl->is_attn) {
-        launch_gemv(&dl->attn_q, c->d_cur, c->d_xq8, c->d_qfull, c->stream);
-        launch_gemv(&dl->attn_k, c->d_cur, c->d_xq8, c->d_kcur,  c->stream);
-        launch_gemv(&dl->attn_v, c->d_cur, c->d_xq8, c->d_vcur,  c->stream);
+        if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
+            q4_quantize_if_dp4a(c->d_cur, c->d_xq8, (int)m->n_embd, c->stream);
+            launch_gemv_preq(&dl->attn_q, c->d_cur, c->d_xq8, c->d_qfull, c->stream);
+            launch_gemv_preq(&dl->attn_k, c->d_cur, c->d_xq8, c->d_kcur,  c->stream);
+            launch_gemv_preq(&dl->attn_v, c->d_cur, c->d_xq8, c->d_vcur,  c->stream);
+        } else {
+            launch_gemv(&dl->attn_q, c->d_cur, c->d_xq8, c->d_qfull, c->stream);
+            launch_gemv(&dl->attn_k, c->d_cur, c->d_xq8, c->d_kcur,  c->stream);
+            launch_gemv(&dl->attn_v, c->d_cur, c->d_xq8, c->d_vcur,  c->stream);
+        }
 
         int hd = (int)m->key_length;
         int nh = (int)m->head_count;
@@ -2521,8 +2597,14 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
         }
         launch_gemv(&dl->attn_output, c->d_attn_pre, c->d_xq8, c->d_block_out, c->stream);
     } else {
-        launch_gemv(&dl->attn_qkv_gate,  c->d_cur, c->d_xq8, c->d_qkvz, c->stream);
-        launch_gemv(&dl->ssm_beta_alpha, c->d_cur, c->d_xq8, c->d_ba,   c->stream);
+        if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
+            q4_quantize_if_dp4a(c->d_cur, c->d_xq8, (int)m->n_embd, c->stream);
+            launch_gemv_preq(&dl->attn_qkv_gate,  c->d_cur, c->d_xq8, c->d_qkvz, c->stream);
+            launch_gemv_preq(&dl->ssm_beta_alpha, c->d_cur, c->d_xq8, c->d_ba,   c->stream);
+        } else {
+            launch_gemv(&dl->attn_qkv_gate,  c->d_cur, c->d_xq8, c->d_qkvz, c->stream);
+            launch_gemv(&dl->ssm_beta_alpha, c->d_cur, c->d_xq8, c->d_ba,   c->stream);
+        }
 
         int hd = (int)m->ssm_state_size;
         int nk = (int)m->ssm_group_count;
@@ -2551,7 +2633,12 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
     // Fused k_hc_combine + k_hc_norm followed by MoE FFN hc_mix and router
     launch_hc_mix(c, &dl->hc_ffn_norm, &dl->hc_ffn_down_inject, &dl->hc_ffn_up, 1, 1);
 
-    launch_gemv(&dl->ffn_gate_inp, c->d_cur, c->d_xq8, c->d_r_logits, c->stream);
+    if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
+        q4_quantize_if_dp4a(c->d_cur, c->d_xq8, (int)m->n_embd, c->stream);
+        launch_gemv_preq(&dl->ffn_gate_inp, c->d_cur, c->d_xq8, c->d_r_logits, c->stream);
+    } else {
+        launch_gemv(&dl->ffn_gate_inp, c->d_cur, c->d_xq8, c->d_r_logits, c->stream);
+    }
     int k_used = (int)m->expert_used_count;
     k_moe_router_topk<<<1, 256, 0, c->stream>>>(c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used);
 }
@@ -2562,11 +2649,30 @@ static void launch_layer_shexp(qwen4_gpu_ctx_t *c, uint32_t il) {
     int n_embd = (int)m->n_embd;
     int inter = (int)m->expert_ffn_len;
 
-    launch_gemv(&dl->ffn_gate_shexp, c->d_cur, c->d_xq8, c->d_sg, c->stream);
-    launch_gemv(&dl->ffn_up_shexp,   c->d_cur, c->d_xq8, c->d_su, c->stream);
-    k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
-    launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
-    launch_gemv(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
+    if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
+        // Reuse c->d_xq8 (quantized c->d_cur from launch_layer_trunk) before ffn_down_shexp overwrites it with d_sg
+        if (dl->ffn_gate_shexp.type == GGML_TYPE_Q8_0 &&
+            dl->ffn_up_shexp.type == GGML_TYPE_Q8_0 &&
+            c->d_xq8 != NULL && (n_embd & 31) == 0 && (n_embd >> 5) <= 512) {
+            int grid = (inter + 7) >> 3;
+            k_gemv_q8_0_q8_1_gateup_swiglu<<<grid, 256, 0, c->stream>>>(
+                (const uint8_t *)dl->ffn_gate_shexp.dev,
+                (const uint8_t *)dl->ffn_up_shexp.dev,
+                c->d_xq8, c->d_sg, n_embd, inter);
+        } else {
+            launch_gemv_preq(&dl->ffn_gate_shexp, c->d_cur, c->d_xq8, c->d_sg, c->stream);
+            launch_gemv_preq(&dl->ffn_up_shexp,   c->d_cur, c->d_xq8, c->d_su, c->stream);
+            k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
+        }
+        launch_gemv_preq(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
+        launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
+    } else {
+        launch_gemv(&dl->ffn_gate_shexp, c->d_cur, c->d_xq8, c->d_sg, c->stream);
+        launch_gemv(&dl->ffn_up_shexp,   c->d_cur, c->d_xq8, c->d_su, c->stream);
+        k_swiglu_vec<<<(inter + 255) / 256, 256, 0, c->stream>>>(c->d_sg, c->d_su, c->d_sg, inter);
+        launch_gemv(&dl->ffn_down_shexp, c->d_sg, c->d_xq8, c->d_sd, c->stream);
+        launch_gemv(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_xq8, c->d_sdot, c->stream);
+    }
     k_shexp_set<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(c->d_sd, c->d_sdot, c->d_block_out, n_embd);
 }
 
@@ -2618,8 +2724,14 @@ int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, floa
                 }
                 cudaMemcpyAsync(c->d_ple_emb, c->h_ple_emb, (size_t)m->ple_n_heads * m->ple_head_dim * sizeof(float), cudaMemcpyHostToDevice, c->stream);
             }
-            launch_gemv(&dl->ple_key, c->d_ple_emb, c->d_xq8, c->d_ple_key, c->stream);
-            launch_gemv(&dl->ple_value, c->d_ple_emb, c->d_xq8, c->d_ple_val, c->stream);
+            if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
+                q4_quantize_if_dp4a(c->d_ple_emb, c->d_xq8, dl->ple_key.in_dim, c->stream);
+                launch_gemv_preq(&dl->ple_key, c->d_ple_emb, c->d_xq8, c->d_ple_key, c->stream);
+                launch_gemv_preq(&dl->ple_value, c->d_ple_emb, c->d_xq8, c->d_ple_val, c->stream);
+            } else {
+                launch_gemv(&dl->ple_key, c->d_ple_emb, c->d_xq8, c->d_ple_key, c->stream);
+                launch_gemv(&dl->ple_value, c->d_ple_emb, c->d_xq8, c->d_ple_val, c->stream);
+            }
             k_ple_norm_gate<<<hc, 256, 0, c->stream>>>(
                 c->d_ple_key, c->d_res_hc, c->d_ple_val,
                 (const float *)dl->ple_norm_key.dev, (const float *)dl->ple_norm_query.dev, (const float *)dl->ple_norm_conv.dev,
