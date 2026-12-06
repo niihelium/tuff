@@ -3909,7 +3909,6 @@ static int q4_ensure_ckpts(qwen4_gpu_ctx_t *c, int need) {
 int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok, int pos0,
                             int32_t *argmax_out, float *logits_out) {
     if (!c || n_tok <= 0 || n_tok > Q4_MAX_BATCH) return -1;
-    if (n_tok > 4 && (logits_out || argmax_out)) return -1;
     if (n_tok == 1) {
         int32_t tok = qwen4_gpu_forward_token(c, tokens[0], pos0, logits_out);
         if (argmax_out) argmax_out[0] = tok;
@@ -4398,17 +4397,23 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
     int32_t h_best[Q4_MAX_BATCH] = {0};
     if (logits_out || argmax_out) {
         launch_hc_mix_batch(c, &c->output_hc_norm, &c->output_hc_down, &c->output_hc_up, 0, n_tok);
-        launch_gemv_batch(&c->output_weight, c->d_cur, c->d_logits, n_tok, n_embd, (int)m->vocab_size, c->stream);
-
-        if (logits_out) {
-            cudaMemcpyAsync(logits_out, c->d_logits, (size_t)n_tok * m->vocab_size * sizeof(float), cudaMemcpyDeviceToHost, c->stream);
+        for (int off = 0; off < n_tok; off += 4) {
+            int c_out = (n_tok - off > 4) ? 4 : (n_tok - off);
+            launch_gemv_batch(&c->output_weight, c->d_cur + (size_t)off * n_embd, c->d_logits,
+                              c_out, n_embd, (int)m->vocab_size, c->stream);
+            if (logits_out) {
+                cudaMemcpyAsync(logits_out + (size_t)off * m->vocab_size, c->d_logits,
+                                (size_t)c_out * m->vocab_size * sizeof(float), cudaMemcpyDeviceToHost, c->stream);
+            }
+            if (argmax_out) {
+                for (int t = 0; t < c_out; ++t) {
+                    k_argmax_stage1<<<256, 256, 0, c->stream>>>(
+                        c->d_logits + (size_t)t * m->vocab_size, (int)m->vocab_size, c->d_blk_val, c->d_blk_idx);
+                    k_argmax_stage2<<<1, 256, 0, c->stream>>>(c->d_blk_val, c->d_blk_idx, 256, c->d_best_tok + off + t);
+                }
+            }
         }
         if (argmax_out) {
-            for (int t = 0; t < n_tok; ++t) {
-                k_argmax_stage1<<<256, 256, 0, c->stream>>>(
-                    c->d_logits + (size_t)t * m->vocab_size, (int)m->vocab_size, c->d_blk_val, c->d_blk_idx);
-                k_argmax_stage2<<<1, 256, 0, c->stream>>>(c->d_blk_val, c->d_blk_idx, 256, c->d_best_tok + t);
-            }
             cudaMemcpyAsync(h_best, c->d_best_tok, (size_t)n_tok * sizeof(int32_t), cudaMemcpyDeviceToHost, c->stream);
         }
     }
