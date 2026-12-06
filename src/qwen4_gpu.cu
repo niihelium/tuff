@@ -2054,6 +2054,15 @@ static inline int q4_merge_proj_enabled(void) {
     return cached;
 }
 
+static inline int q4_hc_opt_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_HC_OPT");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
 static inline void q4_quantize_if_dp4a(const float *d_x, q4_blk_q8_1 *d_xq8, int in_dim, cudaStream_t stream) {
     if (q4_dp4a_enabled() && d_xq8 != NULL && (in_dim & 31) == 0 && (in_dim >> 5) <= 512) {
         k_quantize_q8_1<<<in_dim >> 5, 32, 0, stream>>>(d_x, d_xq8, in_dim);
@@ -2550,7 +2559,8 @@ static void launch_layer_trunk(qwen4_gpu_ctx_t *c, uint32_t il, int pos, int use
     const q4_layer_t *hl = &m->layers[il];
     const q4_dev_layer_t *dl = &c->layers[il];
 
-    launch_hc_mix(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1);
+    int combine_first = (q4_hc_opt_enabled() && il > 0 && !hl->is_ple) ? 1 : 0;
+    launch_hc_mix(c, &dl->hc_attn_norm, &dl->hc_attn_down_inject, &dl->hc_attn_up, 1, combine_first);
 
     if (hl->is_attn) {
         if (q4_merge_proj_enabled() && q4_dp4a_enabled()) {
@@ -3012,7 +3022,9 @@ int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *c, int32_t token, int pos, floa
             }
         }
 
-        k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
+        if (!q4_hc_opt_enabled() || il == m->block_count - 1 || m->layers[il + 1].is_ple) {
+            k_hc_combine<<<(hc_dim + 255) / 256, 256, 0, c->stream>>>(c->d_res_hc, c->d_block_out, c->d_inject, n_embd, hc);
+        }
     }
 
     // Output HC mix + output projection + argmax on GPU
