@@ -2,6 +2,7 @@
 #include "cpu_ops.h"
 #include "tuff_exact.h"
 #include "tuff_prefill_gemm.h"
+#include "tuff_prefill_moe.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -2669,6 +2670,19 @@ __global__ void k_shexp_set_batch(const float * __restrict__ sd, const float * _
     }
 }
 
+// PF6: accumulate the shared-expert output on top of an already-written MoE
+// output.  tuff_prefill_moe_layer() zeroes d_out before it writes the routed
+// experts, so the shared expert cannot be written first (as the PF2+PF3 path
+// does); it is added here instead, reusing d_sd/d_sdot with no extra VRAM.
+__global__ void k_shexp_accum_batch(const float * __restrict__ sd, const float * __restrict__ sdot, float * __restrict__ block_out, int n, int sdot_stride) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        size_t idx = (size_t)t * n + i;
+        block_out[idx] += d_sigmoid(sdot[(size_t)t * sdot_stride]) * sd[idx];
+    }
+}
+
 __global__ void k_add_vec(float * __restrict__ dst, const float * __restrict__ src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
@@ -2862,6 +2876,17 @@ static void* q4_admit_worker(void *arg) {
     return NULL;
 }
 
+// PF6: Tensor-Core streaming MoE prefill.  Default on; TUFF_QWEN4_PREFILL_MOE=0
+// restores the PF2+PF3 grouped-GPU/CPU-miss path for every batch size.
+static inline int q4_prefill_moe_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_PREFILL_MOE");
+        cached = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return cached && !tuff_exact();
+}
+
 static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int allow_ckpt) {
     size_t g_sz = 0, u_sz = 0, d_sz = 0;
     size_t lg[64] = {0}, lu[64] = {0}, ld[64] = {0};
@@ -2885,7 +2910,12 @@ static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int 
 
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return NULL;
-    int reserve_mib = (has_mtp || allow_ckpt) ? 384 : 128;
+    // PF6: tuff_prefill_moe_ctx_create() reserves two 48 MiB ping-pong banks plus
+    // activation/meta scratch (~100-112 MiB worst case).  Keep at least 224 MiB
+    // free after the LFRU cache so its cudaMalloc()s can never fail on an 8 GB
+    // GPU; the extra reserve only costs a handful of LFRU slots.
+    int reserve_mib = (has_mtp || allow_ckpt) ? 384
+                                             : (q4_prefill_moe_enabled() ? 224 : 128);
     const char *res_env = getenv("TUFF_QWEN4_RESERVE_MIB");
     if (res_env && *res_env) {
         int r = atoi(res_env);
@@ -3232,6 +3262,19 @@ struct qwen4_gpu_ctx {
     size_t       pcie_g_slot, pcie_u_slot, pcie_d_slot;
     int          pcie_ping, pcie_enabled;
 
+    // PF6: Tensor-Core streaming MoE prefill engine (lazily created on the first
+    // n_tok >= 16 batch so decode-only runs never pay for its VRAM).
+    tuff_prefill_moe_ctx_t *prefill_moe_ctx;
+    int                     prefill_moe_tried;
+    // Host-side per-expert pointer tables handed to tuff_prefill_moe_layer():
+    // d_* point at LFRU cache slots (hits) or stay NULL (misses); h_* always
+    // point at the mmap'ed expert weights.
+    const void **d_gate_tbl, **d_up_tbl, **d_down_tbl;
+    const void **h_gate_tbl, **h_up_tbl, **h_down_tbl;
+    // Packed (token, rank) routing without the 16-wide padding of h_top_idx/w.
+    int   *h_topk_ids;
+    float *h_topk_w;
+
     // CUDA Graphs + device position scalar (TUFF_QWEN4_GRAPH, default 1)
     int             *d_pos;
     int              use_graph;
@@ -3411,6 +3454,54 @@ static inline int q4_prefill_gemm_supports(int w_type, int in_dim) {
         default:
             return 0;
     }
+}
+
+// PF6: lazily create the tuff_prefill_moe context on the first n_tok >= 16
+// batch.  Sizing is derived from the model's largest expert footprint so the
+// engine's 2-bank staging + activation scratch always fit in the headroom that
+// q4_cache_create() left behind (see the 224 MiB reserve there).
+static int q4_prefill_moe_ensure(qwen4_gpu_ctx_t *c) {
+    if (!c) return 0;
+    if (c->prefill_moe_ctx) return 1;
+    if (c->prefill_moe_tried) return 0;
+    c->prefill_moe_tried = 1;
+    if (!q4_prefill_moe_enabled()) return 0;
+    if (!c->d_gate_tbl || !c->d_up_tbl || !c->d_down_tbl ||
+        !c->h_gate_tbl || !c->h_up_tbl || !c->h_down_tbl ||
+        !c->h_topk_ids || !c->h_topk_w) {
+        return 0;
+    }
+
+    const qwen4_model_t *m = c->m;
+    const int n_experts = (int)m->expert_count;
+    const int k_used    = (int)m->expert_used_count;
+    int    max_ffn      = 0;
+    size_t max_exp_bytes = 0;
+
+    for (uint32_t i = 0; i < m->block_count; ++i) {
+        const q4_layer_t *l = &m->layers[i];
+        if (!l->ffn_gate_exps.data || !l->ffn_up_exps.data || !l->ffn_down_exps.data) continue;
+        const size_t gb = ggml_row_size((ggml_type_t)l->ffn_gate_exps.info.type, m->n_embd) * (size_t)m->expert_ffn_len;
+        const size_t ub = ggml_row_size((ggml_type_t)l->ffn_up_exps.info.type,   m->n_embd) * (size_t)m->expert_ffn_len;
+        const size_t db = ggml_row_size((ggml_type_t)l->ffn_down_exps.info.type, m->expert_ffn_len) * (size_t)m->n_embd;
+        if ((int)m->expert_ffn_len > max_ffn) max_ffn = (int)m->expert_ffn_len;
+        if (gb + ub + db > max_exp_bytes) max_exp_bytes = gb + ub + db;
+    }
+    if (n_experts <= 0 || k_used <= 0 || k_used > 16 || max_ffn <= 0 || max_exp_bytes == 0) {
+        return 0;
+    }
+
+    c->prefill_moe_ctx = tuff_prefill_moe_ctx_create(
+        Q4_MAX_BATCH, k_used, n_experts, max_ffn, max_exp_bytes);
+    if (!c->prefill_moe_ctx) {
+        fprintf(stderr, "[qwen4_gpu] PF6: tuff_prefill_moe ctx creation failed (need ~%.1f MiB); "
+                        "using PF2+PF3 fallback\n", (double)max_exp_bytes / (1024.0 * 1024.0));
+        return 0;
+    }
+    fprintf(stderr, "[qwen4_gpu] PF6: Tensor-Core streaming MoE prefill enabled "
+                    "(S<=%d k=%d experts=%d ffn=%d expert=%.2f MiB)\n",
+            Q4_MAX_BATCH, k_used, n_experts, max_ffn, (double)max_exp_bytes / (1024.0 * 1024.0));
+    return 1;
 }
 
 static void launch_gemv_batch(const q4_dev_t *W, const float *d_x, float *d_y,
@@ -3636,6 +3727,15 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     cudaMallocHost(&c->h_miss_accum, Q4_MAX_BATCH * m->n_embd * sizeof(float));
     cudaMallocHost(&c->h_top_idx, Q4_MAX_BATCH * 16 * sizeof(int));
     cudaMallocHost(&c->h_top_w, Q4_MAX_BATCH * 16 * sizeof(float));
+    // PF6: per-expert pointer tables + packed routing for tuff_prefill_moe_layer().
+    c->d_gate_tbl = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->d_up_tbl   = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->d_down_tbl = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->h_gate_tbl = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->h_up_tbl   = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->h_down_tbl = (const void **)malloc((size_t)m->expert_count * sizeof(void *));
+    c->h_topk_ids = (int *)malloc((size_t)Q4_MAX_BATCH * 16 * sizeof(int));
+    c->h_topk_w   = (float *)malloc((size_t)Q4_MAX_BATCH * 16 * sizeof(float));
     c->b_hit_slots    = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_hit_tok      = (int *)malloc(Q4_MAX_BATCH * 16 * sizeof(int));
     c->b_hit_w        = (float *)malloc(Q4_MAX_BATCH * 16 * sizeof(float));
@@ -3739,6 +3839,10 @@ static void free_dev_layer(q4_dev_layer_t *d) {
 
 void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     if (!c) return;
+    if (c->prefill_moe_ctx) {
+        tuff_prefill_moe_ctx_free(c->prefill_moe_ctx);
+        c->prefill_moe_ctx = NULL;
+    }
     if (c->cache) q4_cache_free(c->cache);
     if (c->layers) {
         for (uint32_t i = 0; i < c->m->block_count; ++i) {
@@ -3804,6 +3908,9 @@ void qwen4_gpu_free(qwen4_gpu_ctx_t *c) {
     free(c->b_sorted_tok); free(c->b_sorted_orig); free(c->b_sorted_w);
     free(c->b_miss_ids); free(c->b_miss_w); free(c->b_uniq_miss);
     free(c->b_cpu_miss_ids); free(c->b_cpu_miss_w);
+    free(c->d_gate_tbl); free(c->d_up_tbl); free(c->d_down_tbl);
+    free(c->h_gate_tbl); free(c->h_up_tbl); free(c->h_down_tbl);
+    free(c->h_topk_ids); free(c->h_topk_w);
     free(c->tok_hist);
     if (c->ev_router) cudaEventDestroy(c->ev_router);
     if (c->pcie_stream) {
@@ -4533,7 +4640,12 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         return 0;
     }
 
+    // PF6: the streaming MoE prefill engine is only worth its VRAM for real
+    // prefill batches; create it lazily here (never in qwen4_gpu_init()).
+    // Checkpoint buffers are allocated first so the engine sizes itself
+    // against the VRAM that will actually remain for the layer loop.
     if (c->allow_ckpt && q4_ensure_ckpts(c, n_tok - 1) != 0) return -1;
+    if (n_tok >= 16) (void)q4_prefill_moe_ensure(c);
 
     static int b_prof = -1;
     if (b_prof < 0) b_prof = (getenv("QWEN4_PROF") && strcmp(getenv("QWEN4_PROF"), "1") == 0) ? 1 : 0;
@@ -4798,6 +4910,18 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                           fast ? dl->ffn_gate_inp.in_dim : n_embd, r_stride, c->stream);
         int k_used = (int)m->expert_used_count;
         int inter = (int)m->expert_ffn_len;
+        // PF6 gate: only the homogeneous gate/up/down quant types supported by
+        // both the Tensor-Core grouped GEMM and tuff_prefill_moe_layer() take
+        // the streaming path; everything else keeps PF2+PF3 below.
+        const int pf_gtype = (int)hl->ffn_gate_exps.info.type;
+        const int pf_utype = (int)hl->ffn_up_exps.info.type;
+        const int pf_dtype = (int)hl->ffn_down_exps.info.type;
+        const int use_pf_moe = q4_prefill_moe_enabled() && n_tok >= 16 &&
+                               c->prefill_moe_ctx != NULL && k_used > 0 && k_used <= 16 &&
+                               pf_gtype == pf_utype &&
+                               q4_prefill_gemm_supports(pf_gtype, n_embd) &&
+                               q4_prefill_gemm_supports(pf_dtype, inter) &&
+                               hl->ffn_gate_exps.data && hl->ffn_up_exps.data && hl->ffn_down_exps.data;
         if (fast) {
             k_moe_router_topk_batch<<<dim3(1, n_tok), 256, 0, c->stream>>>(
                 c->d_r_logits, c->d_top_idx, c->d_top_w, (int)m->expert_count, k_used, r_stride);
@@ -4838,14 +4962,16 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         int sdot_stride = fast ? dl->ffn_gate_inp_shexp.out_dim : 4;
         launch_gemv_batch(&dl->ffn_gate_inp_shexp, c->d_cur, c->d_sdot, n_tok,
                           fast ? dl->ffn_gate_inp_shexp.in_dim : n_embd, sdot_stride, c->stream);
-        if (fast) {
-            k_shexp_set_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
-                c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
-        } else {
-            cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
-            for (int t = 0; t < n_tok; ++t) {
-                k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4, c->d_block_out + (size_t)t * n_embd, n_embd);
+        if (!use_pf_moe) {
+            if (fast) {
+                k_shexp_set_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                    c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
+            } else {
+                cudaMemsetAsync(c->d_block_out, 0, (size_t)n_tok * n_embd * sizeof(float), c->stream);
+                for (int t = 0; t < n_tok; ++t) {
+                    k_shexp_accum<<<(n_embd + 255) / 256, 256, 0, c->stream>>>(
+                        c->d_sd + (size_t)t * n_embd, c->d_sdot + (size_t)t * 4, c->d_block_out + (size_t)t * n_embd, n_embd);
+                }
             }
         }
 
@@ -4853,6 +4979,95 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         cudaEventSynchronize(c->ev_router);
         if (b_prof) b_ev_ms += q4_now_ms() - tb_ev0;
 
+        if (use_pf_moe) {
+            // PF6: pack routing to k_used stride, translate each unique expert
+            // into a cache-slot pointer (hit) or NULL (miss), and let
+            // tuff_prefill_moe_layer() run hits on Tensor Cores while streaming
+            // misses through its 2-bank pinned ping-pong H2D engine.
+            const int    n_experts  = (int)m->expert_count;
+            const size_t gate_bytes = ggml_row_size((ggml_type_t)pf_gtype, n_embd) * (size_t)inter;
+            const size_t up_bytes   = ggml_row_size((ggml_type_t)pf_utype, n_embd) * (size_t)inter;
+            const size_t down_bytes = ggml_row_size((ggml_type_t)pf_dtype, inter)  * (size_t)n_embd;
+
+            for (int e = 0; e < n_experts; ++e) {
+                c->h_gate_tbl[e] = (const uint8_t *)hl->ffn_gate_exps.data + (size_t)e * gate_bytes;
+                c->h_up_tbl[e]   = (const uint8_t *)hl->ffn_up_exps.data   + (size_t)e * up_bytes;
+                c->h_down_tbl[e] = (const uint8_t *)hl->ffn_down_exps.data + (size_t)e * down_bytes;
+            }
+            memset((void *)c->d_gate_tbl, 0, (size_t)n_experts * sizeof(void *));
+            memset((void *)c->d_up_tbl,   0, (size_t)n_experts * sizeof(void *));
+            memset((void *)c->d_down_tbl, 0, (size_t)n_experts * sizeof(void *));
+
+            int *uniq_miss = c->b_uniq_miss;
+            int n_uniq_miss = 0;
+            for (int t = 0; t < n_tok; ++t) {
+                const int *t_top_idx = c->h_top_idx + t * 16;
+                const float *t_top_w = c->h_top_w + t * 16;
+                int slots[16];
+                if (c->cache) {
+                    q4_cache_lookup_cpu(c->cache, (int)il, t_top_idx, k_used, slots, c->stream);
+                } else {
+                    for (int k = 0; k < k_used; ++k) slots[k] = -1;
+                }
+                memcpy(c->h_topk_ids + (size_t)t * k_used, t_top_idx, (size_t)k_used * sizeof(int));
+                memcpy(c->h_topk_w   + (size_t)t * k_used, t_top_w,   (size_t)k_used * sizeof(float));
+                for (int k = 0; k < k_used; ++k) {
+                    const int e = t_top_idx[k];
+                    if (slots[k] >= 0) {
+                        c->d_gate_tbl[e] = c->cache->d_gate + (size_t)slots[k] * c->cache->gate_slot;
+                        c->d_up_tbl[e]   = c->cache->d_up   + (size_t)slots[k] * c->cache->up_slot;
+                        c->d_down_tbl[e] = c->cache->d_down + (size_t)slots[k] * c->cache->down_slot;
+                    } else {
+                        int seen = 0;
+                        for (int u = 0; u < n_uniq_miss; ++u) {
+                            if (uniq_miss[u] == e) { seen = 1; break; }
+                        }
+                        if (!seen && n_uniq_miss < Q4_MAX_BATCH * 16) uniq_miss[n_uniq_miss++] = e;
+                    }
+                }
+            }
+            // Warm the decode LFRU cache with this batch's misses.
+            if (c->cache && n_uniq_miss > 0) q4_cache_admit(c->cache, hl, (int)il, uniq_miss, n_uniq_miss);
+
+            tuff_prefill_moe_layer_desc_t desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.n_experts       = n_experts;
+            desc.k_used          = k_used;
+            desc.in_dim          = n_embd;
+            desc.ffn_dim         = inter;
+            desc.gu_type         = pf_gtype;
+            desc.down_type       = pf_dtype;
+            desc.fused_gu        = 0;
+            desc.gate_bytes      = gate_bytes;
+            desc.up_bytes        = up_bytes;
+            desc.down_bytes      = down_bytes;
+            desc.act_mode        = TUFF_MOE_ACT_SWIGLU;
+            desc.act_beta        = 0.0f;
+            desc.act_linear_beta = 0.0f;
+            desc.d_gate          = c->d_gate_tbl;
+            desc.d_up            = c->d_up_tbl;
+            desc.d_down          = c->d_down_tbl;
+            desc.h_gate          = c->h_gate_tbl;
+            desc.h_up            = c->h_up_tbl;
+            desc.h_down          = c->h_down_tbl;
+            desc.h_scale_gu      = NULL;
+            desc.h_scale_down    = NULL;
+            desc.on_miss_staged  = NULL;
+            desc.on_miss_user    = NULL;
+
+            if (tuff_prefill_moe_layer(c->prefill_moe_ctx, &desc, n_tok,
+                                       c->h_topk_ids, c->h_topk_w,
+                                       c->d_cur, c->d_block_out, c->stream) != 0) {
+                fprintf(stderr, "[qwen4_gpu] PF6: tuff_prefill_moe_layer failed at layer %u (S=%d)\n",
+                        il, n_tok);
+                return -1;
+            }
+
+            // tuff_prefill_moe_layer() zeroed d_block_out, so add the already
+            // computed shared expert on top (no extra VRAM).
+            k_shexp_accum_batch<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, c->stream>>>(
+                c->d_sd, c->d_sdot, c->d_block_out, n_embd, sdot_stride);
+        } else {
         int *hit_slots = c->b_hit_slots, *hit_tok = c->b_hit_tok;
         float *hit_w = c->b_hit_w;
         int n_hit_total = 0;
@@ -5056,6 +5271,7 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
                 }
             }
         }
+        } // !use_pf_moe (PF2+PF3 fallback)
 
         if (fast) {
             k_hc_combine_batch<<<dim3((hc_dim + 255) / 256, n_tok), 256, 0, c->stream>>>(
