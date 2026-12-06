@@ -3125,6 +3125,23 @@ static inline int q4_prefill_moe_enabled(void) {
     return cached && !tuff_exact();
 }
 
+// PF10: minimum prompt length at which the streaming MoE prefill engine is
+// used.  Its first cudaHostAlloc/cudaMalloc setup costs 200-300 ms, which is
+// pure overhead for the 40-60 token prompts that the benchmark exercises; for
+// those, the PF2+PF3 grouped GPU/CPU path is faster end-to-end.  Default 64,
+// overridable with TUFF_QWEN4_PF_MOE_MIN_TOK and clamped to [16, Q4_MAX_BATCH].
+static inline int q4_prefill_moe_min_tok(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TUFF_QWEN4_PF_MOE_MIN_TOK");
+        int v = (e && *e) ? atoi(e) : 64;
+        if (v < 16) v = 16;
+        if (v > Q4_MAX_BATCH) v = Q4_MAX_BATCH;
+        cached = v;
+    }
+    return cached;
+}
+
 static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int allow_ckpt) {
     size_t g_sz = 0, u_sz = 0, d_sz = 0;
     size_t lg[64] = {0}, lu[64] = {0}, ld[64] = {0};
@@ -3148,12 +3165,15 @@ static q4_exp_cache_t* q4_cache_create(const qwen4_model_t *m, int has_mtp, int 
 
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return NULL;
-    // PF6: tuff_prefill_moe_ctx_create() reserves two 48 MiB ping-pong banks plus
-    // activation/meta scratch (~100-112 MiB worst case).  Keep at least 224 MiB
-    // free after the LFRU cache so its cudaMalloc()s can never fail on an 8 GB
-    // GPU; the extra reserve only costs a handful of LFRU slots.
+    // PF10: tuff_prefill_moe_ctx_create() needs d_act/meta scratch (~8.1 MiB at
+    // S=512, k=8, ffn=512) plus two ping-pong banks sized from the free VRAM
+    // with a 32 MiB headroom.  With 160 MiB free it picks ~30 MiB per bank, so
+    // its whole footprint is ~68 MiB and ~92 MiB still remains untouched.  The
+    // old 224 MiB reserve left ~100 MiB permanently idle (it only bought 46 MiB
+    // banks); 160 MiB is the smallest safe value on an 8 GB RTX 3070 and gives
+    // ~64 MiB (~30-35 slots at 1.81-1.95 MiB/slot) back to the LFRU cache.
     int reserve_mib = (has_mtp || allow_ckpt) ? 384
-                                             : (q4_prefill_moe_enabled() ? 224 : 128);
+                                             : (q4_prefill_moe_enabled() ? 160 : 128);
     const char *res_env = getenv("TUFF_QWEN4_RESERVE_MIB");
     if (res_env && *res_env) {
         int r = atoi(res_env);
@@ -3583,7 +3603,8 @@ struct qwen4_gpu_ctx {
     int          pcie_ping, pcie_enabled;
 
     // PF6: Tensor-Core streaming MoE prefill engine (lazily created on the first
-    // n_tok >= 16 batch so decode-only runs never pay for its VRAM).
+    // n_tok >= q4_prefill_moe_min_tok() batch so short prompts and decode-only
+    // runs never pay for its VRAM).
     tuff_prefill_moe_ctx_t *prefill_moe_ctx;
     int                     prefill_moe_tried;
     // Host-side per-expert pointer tables handed to tuff_prefill_moe_layer():
@@ -3807,10 +3828,13 @@ static inline int q4_prefill_gemm_supports(int w_type, int in_dim) {
     }
 }
 
-// PF6: lazily create the tuff_prefill_moe context on the first n_tok >= 16
-// batch.  Sizing is derived from the model's largest expert footprint so the
-// engine's 2-bank staging + activation scratch always fit in the headroom that
-// q4_cache_create() left behind (see the 224 MiB reserve there).
+// PF6: lazily create the tuff_prefill_moe context on the first batch with
+// n_tok >= q4_prefill_moe_min_tok() (default 64).  Shorter prompts stay on the
+// zero-setup PF2+PF3 grouped GPU/CPU path, so they never pay the one-time
+// streaming-engine allocation cost.  Sizing is derived from the model's largest
+// expert footprint so the engine's 2-bank staging + activation scratch always
+// fit in the headroom that q4_cache_create() left behind (see the 160 MiB
+// reserve there).
 static int q4_prefill_moe_ensure(qwen4_gpu_ctx_t *c) {
     if (!c) return 0;
     if (c->prefill_moe_ctx) return 1;
@@ -5014,10 +5038,12 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
 
     // PF6: the streaming MoE prefill engine is only worth its VRAM for real
     // prefill batches; create it lazily here (never in qwen4_gpu_init()).
+    // PF10: prompts below q4_prefill_moe_min_tok() (default 64) skip it
+    // entirely and keep the zero-streaming-ctx PF2+PF3 path.
     // Checkpoint buffers are allocated first so the engine sizes itself
     // against the VRAM that will actually remain for the layer loop.
     if (c->allow_ckpt && q4_ensure_ckpts(c, n_tok - 1) != 0) return -1;
-    if (n_tok >= 16) (void)q4_prefill_moe_ensure(c);
+    if (n_tok >= q4_prefill_moe_min_tok()) (void)q4_prefill_moe_ensure(c);
 
     static int b_prof = -1;
     if (b_prof < 0) b_prof = (getenv("QWEN4_PROF") && strcmp(getenv("QWEN4_PROF"), "1") == 0) ? 1 : 0;
@@ -5302,7 +5328,8 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
         const int pf_gtype = (int)hl->ffn_gate_exps.info.type;
         const int pf_utype = (int)hl->ffn_up_exps.info.type;
         const int pf_dtype = (int)hl->ffn_down_exps.info.type;
-        const int use_pf_moe = q4_prefill_moe_enabled() && n_tok >= 16 &&
+        const int use_pf_moe = q4_prefill_moe_enabled() &&
+                               n_tok >= q4_prefill_moe_min_tok() &&
                                c->prefill_moe_ctx != NULL && k_used > 0 && k_used <= 16 &&
                                pf_gtype == pf_utype &&
                                q4_prefill_gemm_supports(pf_gtype, n_embd) &&
