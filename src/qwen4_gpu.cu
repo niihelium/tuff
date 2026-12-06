@@ -2590,7 +2590,7 @@ typedef struct {
     q4_dev_t ffn_gate_inp, ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 } q4_dev_layer_t;
 
-#define Q4_MAX_BATCH 64
+#define Q4_MAX_BATCH 256
 #define Q4_CKPT_MAX  3
 
 struct qwen4_gpu_ctx {
@@ -2961,7 +2961,14 @@ qwen4_gpu_ctx_t* qwen4_gpu_init(const qwen4_model_t *m, int max_seq_len) {
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sg, Q4_MAX_BATCH * m->expert_ffn_len * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_su, Q4_MAX_BATCH * m->expert_ffn_len * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_sd, Q4_MAX_BATCH * m->n_embd * sizeof(float)));
-    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdot, Q4_MAX_BATCH * sizeof(float)));
+    // The generic batched path keeps 4 shared-expert gate outputs per token; the fast path
+    // uses the model's ffn_gate_inp_shexp.out_dim stride.  Size for the larger of the two.
+    int sdot_cols = 4;
+    for (uint32_t i = 0; i < m->block_count; ++i) {
+        if (c->layers[i].ffn_gate_inp_shexp.out_dim > sdot_cols) sdot_cols = c->layers[i].ffn_gate_inp_shexp.out_dim;
+    }
+    if (c->has_mtp && c->mtp_layer.ffn_gate_inp_shexp.out_dim > sdot_cols) sdot_cols = c->mtp_layer.ffn_gate_inp_shexp.out_dim;
+    Q4_CUDA_CHECK(cudaMalloc(&c->d_sdot, (size_t)Q4_MAX_BATCH * sdot_cols * sizeof(float)));
     Q4_CUDA_CHECK(cudaMalloc(&c->d_hit_act, Q4_MAX_BATCH * 16 * m->expert_ffn_len * sizeof(float)));
 
     Q4_CUDA_CHECK(cudaMalloc(&c->d_logits, 4 * m->vocab_size * sizeof(float)));
@@ -4438,7 +4445,17 @@ int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *c, const int32_t *tokens, int n_tok
 int qwen4_gpu_max_batch(const qwen4_gpu_ctx_t *c) {
     if (!c) return 4;
     if (!c->allow_ckpt) {
-        if (q4_prefill_fast_enabled()) return Q4_MAX_BATCH;
+        if (q4_prefill_fast_enabled()) {
+            static int chunk = -1;
+            if (chunk < 0) {
+                const char *e = getenv("TUFF_QWEN4_PREFILL_CHUNK");
+                int v = (e && e[0]) ? atoi(e) : Q4_MAX_BATCH;
+                if (v < 1) v = 1;
+                if (v > Q4_MAX_BATCH) v = Q4_MAX_BATCH;
+                chunk = v;
+            }
+            return chunk;
+        }
         if (q4_prefill_gemm_enabled()) return 16;
     }
     return 4;

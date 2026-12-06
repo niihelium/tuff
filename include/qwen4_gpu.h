@@ -20,7 +20,8 @@ void             qwen4_gpu_reset(qwen4_gpu_ctx_t *ctx);
 // Returns greedy argmax token id, and writes logits to logits_out if non-NULL.
 int32_t qwen4_gpu_forward_token(qwen4_gpu_ctx_t *ctx, int32_t token, int pos, float *logits_out);
 
-// Batched multi-token forward (n <= 64) for prefill & speculative verification, plus rollback to first n_keep tokens.
+// Batched multi-token forward (n <= Q4_MAX_BATCH, currently 256) for prefill & speculative verification,
+// plus rollback to first n_keep tokens.
 int qwen4_gpu_forward_batch(qwen4_gpu_ctx_t *ctx, const int32_t *tokens, int n, int pos0,
                             int32_t *argmax_out, float *logits_out);
 int qwen4_gpu_max_batch(const qwen4_gpu_ctx_t *ctx);
@@ -40,7 +41,7 @@ void qwen4_cpu_eval_misses(
     float *out_accum
 );
 
-// Batched CPU-miss evaluator (n_tok <= 64): deduplicates shared experts across tokens in the batch.
+// Batched CPU-miss evaluator (n_tok <= 256): deduplicates shared experts across tokens in the batch.
 void qwen4_cpu_eval_misses_batch(
     const q4_layer_t *l,
     const float *cur_host_batch, // [n_tok * n_embd]

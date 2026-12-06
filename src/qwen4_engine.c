@@ -910,6 +910,17 @@ int qwen4_engine_forward_batch(qwen4_engine_t *e, const int32_t *tokens, int n, 
     return 0;
 }
 
+int32_t qwen4_engine_prefill(qwen4_engine_t *e, const int32_t *tokens, int n, int pos0) {
+    if (!e || !tokens || n <= 0) return -1;
+    if (n == 1) return qwen4_engine_forward_token(e, tokens[0], pos0, NULL);
+    // Intermediate prompt positions only need trunk state.  A batched forward with no
+    // argmax/logit sink skips the full-vocabulary LM-head projection entirely; only the
+    // final prompt token runs it (that projection supplies the next greedy token).
+    int rc = qwen4_engine_forward_batch(e, tokens, n - 1, pos0, NULL, NULL);
+    if (rc != 0) return -1;
+    return qwen4_engine_forward_token(e, tokens[n - 1], pos0 + n - 1, NULL);
+}
+
 int qwen4_engine_rollback(qwen4_engine_t *e, int n_keep) {
     if (!e || !e->gpu) return -1;
     return qwen4_gpu_rollback(e->gpu, n_keep);

@@ -135,6 +135,7 @@ void            qwen4_engine_reset(qwen4_engine_t *eng);
 int32_t         qwen4_engine_forward_token(qwen4_engine_t *eng, int32_t token, int pos, float *logits_out);
 int             qwen4_engine_forward_batch(qwen4_engine_t *eng, const int32_t *tokens, int n, int pos0,
                                            int32_t *argmax_out, float *logits_out);
+int32_t         qwen4_engine_prefill(qwen4_engine_t *eng, const int32_t *tokens, int n, int pos0);
 int             qwen4_engine_rollback(qwen4_engine_t *eng, int n_keep);
 int             qwen4_engine_spec_step(qwen4_engine_t *eng, int32_t curr_token, int pos,
                                        int32_t *emitted_out, int *drafted_inc, int *accepted_inc);
