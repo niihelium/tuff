@@ -746,6 +746,10 @@ static void vtable_lfm25_engine_set_sampler(void *engine, const sampler_params_t
     lfm25_engine_set_sampler((lfm25_engine_t*)engine, params);
 }
 
+static void vtable_lfm25_engine_reset(void *engine) {
+    lfm25_engine_reset_context((lfm25_engine_t*)engine);
+}
+
 static int32_t vtable_lfm25_engine_forward_token(void *engine, int32_t token, int pos) {
     return lfm25_engine_forward_token((lfm25_engine_t*)engine, token, pos);
 }
@@ -774,6 +778,7 @@ const engine_vtable_t lfm25_engine_vtable = {
     .engine_init            = vtable_lfm25_engine_init,
     .engine_free            = vtable_lfm25_engine_free,
     .engine_set_sampler     = vtable_lfm25_engine_set_sampler,
+    .engine_reset           = vtable_lfm25_engine_reset,
     .engine_forward_token   = vtable_lfm25_engine_forward_token,
     .engine_forward_batch   = vtable_lfm25_engine_forward_batch,
     .engine_rollback        = vtable_lfm25_engine_rollback,

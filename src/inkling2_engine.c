@@ -4013,6 +4013,10 @@ static void vt_inkling2_engine_set_sampler(void *engine, const sampler_params_t 
     inkling2_engine_set_sampler((inkling2_engine_t *)engine, params);
 }
 
+static void vt_inkling2_engine_reset(void *engine) {
+    inkling2_engine_reset_context((inkling2_engine_t *)engine);
+}
+
 static int32_t vt_inkling2_engine_forward_token(void *engine, int32_t token, int pos) {
     return inkling2_engine_forward_token((inkling2_engine_t *)engine, token, pos);
 }
@@ -4050,6 +4054,7 @@ const engine_vtable_t inkling2_engine_vtable = {
     .engine_init            = vt_inkling2_engine_init,
     .engine_free            = vt_inkling2_engine_free,
     .engine_set_sampler     = vt_inkling2_engine_set_sampler,
+    .engine_reset           = vt_inkling2_engine_reset,
     .engine_forward_token   = vt_inkling2_engine_forward_token,
     .engine_forward_batch   = vt_inkling2_engine_forward_batch,
     .engine_rollback        = vt_inkling2_engine_rollback,

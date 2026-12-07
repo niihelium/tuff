@@ -13,6 +13,7 @@
 #include "q35_toolparse.h"
 #include "q35_sample.h"
 #include "qwen35.h"
+#include "tuff_exact.h"
 
 #include <errno.h>
 #include <math.h>
@@ -381,6 +382,24 @@ static int parse_request_common(q35_server *s, const qj_val *root, q35_job *j,
     return 0;
 }
 
+// Qwen3.5/3.6/4 share the Qwen template.  LFM2.5 / Inkling ship Jinja templates this renderer cannot
+// execute, so they get the same ChatML turns without the Qwen-only <think> generation prefix.
+static char *render_chat(const q35_server *s, const q35_msgs *m, const qj_val *tools, int add_gen,
+                         int thinking, char *err, size_t errlen) {
+    char *out = q35_render_chat(m, tools, add_gen, thinking, err, errlen);
+    tuff_arch_t a = s->cfg.vt->arch;
+    if (!out || a == TUFF_ARCH_QWEN35 || a == TUFF_ARCH_QWEN35MOE || a == TUFF_ARCH_QWEN4_MOE ||
+        a == TUFF_ARCH_QWEN4EXP_MOE)
+        return out;
+    size_t n = strlen(out);
+    const char *tails[] = { "<think>\n\n</think>\n\n", "<think>\n" };
+    for (int i = 0; i < 2; i++) {
+        size_t t = strlen(tails[i]);
+        if (n >= t && strcmp(out + n - t, tails[i]) == 0) { out[n - t] = '\0'; break; }
+    }
+    return out;
+}
+
 static char *render_prompt(q35_server *s, const qj_val *root, int chat, char *err, size_t errlen) {
     const qj_val *messages = qj_get(root, "messages");
     q35_msgs msgs;
@@ -406,8 +425,8 @@ static char *render_prompt(q35_server *s, const qj_val *root, int chat, char *er
     resolve_template_opts(s, root, &thinking, &add_gen);
     if (chat) {
         const qj_val *tools = qj_get(root, "tools");
-        char *out = q35_render_chat(&msgs, tools && tools->type == QJ_ARR ? tools : NULL,
-                                    add_gen, thinking, err, errlen);
+        char *out = render_chat(s, &msgs, tools && tools->type == QJ_ARR ? tools : NULL,
+                                add_gen, thinking, err, errlen);
         q35_messages_free(&msgs);
         return out;
     }
@@ -756,6 +775,46 @@ static q35_slot *pick_slot(q35_server *s, q35_job *j, int *out_reuse) {
     return best;
 }
 
+// ---------------------------------------------------------------------------
+// Engine dispatch: dense qwen35 is multi-slot; every other vtable engine has one slot.
+// ---------------------------------------------------------------------------
+
+static int is_q35(const q35_server *s) { return s->cfg.vt->arch == TUFF_ARCH_QWEN35; }
+
+static void eng_reset(q35_server *s, int slot) {
+    if (is_q35(s)) q35_engine_reset((q35_engine *)s->cfg.engine, slot);
+    else s->cfg.vt->engine_reset(s->cfg.engine);
+}
+
+// Feed n tokens of `slot` at pos0.. without producing a token. Returns 0 on success.
+static int eng_prefill(q35_server *s, int slot, const int32_t *t, int n, int pos0) {
+    if (is_q35(s)) return q35_engine_steps((q35_engine *)s->cfg.engine, slot, t, n, pos0, NULL, NULL);
+    const engine_vtable_t *vt = s->cfg.vt;
+    if (vt->arch == TUFF_ARCH_QWEN4_MOE || vt->arch == TUFF_ARCH_QWEN4EXP_MOE)   // sizes its own chunks
+        return vt->engine_forward_batch(s->cfg.engine, t, n, pos0, NULL, NULL) != 0 ? -1 : 0;
+    if (vt->engine_prefill && n >= 16 && !tuff_exact())                          // same rule as the CLI
+        return vt->engine_prefill(s->cfg.engine, t, n, pos0) < 0 ? -1 : 0;
+    int32_t am[8];
+    for (int p = 0; p < n;) {
+        int c = n - p < 8 ? n - p : 8;
+        if (c == 1) { if (vt->engine_forward_token(s->cfg.engine, t[p], pos0 + p) < 0) return -1; }
+        else if (vt->engine_forward_batch(s->cfg.engine, t + p, c, pos0 + p, am, NULL) != 0) return -1;
+        p += c;
+    }
+    return 0;
+}
+
+// One decode launch for n (slot, pos, token) entries; fills argmax[n] and, when `logits` is
+// non-NULL, logits[n][vocab].
+static int eng_decode(q35_server *s, int n, const int *slots, const int *pos, const int32_t *tok,
+                      int32_t *argmax, float *logits) {
+    if (is_q35(s)) return q35_engine_decode_batch((q35_engine *)s->cfg.engine, slots, pos, tok, n, argmax, logits);
+    const engine_vtable_t *vt = s->cfg.vt;
+    if (logits) return vt->engine_forward_batch(s->cfg.engine, tok, 1, pos[0], argmax, logits);
+    argmax[0] = vt->engine_forward_token(s->cfg.engine, tok[0], pos[0]);
+    return argmax[0] < 0 ? -1 : 0;
+}
+
 static void emit_piece(q35_server *s, q35_job *j, q35_slot *sl) {
     (void)sl;
     int32_t tok = sl->pending;
@@ -835,7 +894,7 @@ static int job_admit(q35_server *s, q35_job *j) {
     sl->prefilled = reuse;
     sl->rng = q35_rng_seed(j->samp.seed, j->slot, s->job_counter++);
     sl->need_logits = q35_sampling_needs_logits(&j->samp);
-    if (reuse == 0) q35_engine_reset(s->cfg.engine, j->slot);
+    if (reuse == 0) eng_reset(s, j->slot);
     slot_reset_seq(sl, reuse);
     j->n_prompt_cached = reuse;
 
@@ -867,7 +926,7 @@ static q35_job *queue_pop(q35_server *s) {
 
 static void *gpu_thread_main(void *arg) {
     q35_server *s = (q35_server *)arg;
-    const int V = q35_model_vocab(s->cfg.model);
+    const int V = s->cfg.vocab;
     int launches_since_admit = 1 << 30;
     int rr = 0;
 
@@ -948,11 +1007,10 @@ static void *gpu_thread_main(void *arg) {
         if (pf) {
             q35_job *j = pf->job;
             int remain = j->n_tokens - 1 - pf->prefilled;
-            if (remain > Q35_PREFILL_CHUNK) remain = Q35_PREFILL_CHUNK;
+            if (is_q35(s) && remain > Q35_PREFILL_CHUNK) remain = Q35_PREFILL_CHUNK;   // single-slot engines gain nothing from interleaving
             if (remain > 0) {
                 const int32_t *src = j->tokens + pf->prefilled;
-                if (q35_engine_steps(s->cfg.engine, j->slot, src, remain,
-                                     pf->prefilled, NULL, NULL) != 0) {
+                if (eng_prefill(s, j->slot, src, remain, pf->prefilled) != 0) {
                     finish_job(s, pf, FIN_STOP);
                     continue;
                 }
@@ -970,8 +1028,7 @@ static void *gpu_thread_main(void *arg) {
         if (n > 0) {
             int32_t argmax[32];
             float *lg = any_logits ? s->logits : NULL;
-            int rc = q35_engine_decode_batch(s->cfg.engine, s->d_slots, s->d_pos, s->d_tok,
-                                             n, argmax, lg);
+            int rc = eng_decode(s, n, s->d_slots, s->d_pos, s->d_tok, argmax, lg);
             if (rc != 0) {
                 for (int i = 0; i < n; i++) {
                     q35_slot *sl = &s->slots[s->d_slots[i]];
@@ -1061,7 +1118,7 @@ q35_server *q35_server_create(const q35_server_cfg *cfg) {
     s->d_slots = (int *)malloc(sizeof(int) * (size_t)cfg->n_slots);
     s->d_pos = (int *)malloc(sizeof(int) * (size_t)cfg->n_slots);
     s->d_tok = (int32_t *)malloc(sizeof(int32_t) * (size_t)cfg->n_slots);
-    const int V = q35_model_vocab(cfg->model);
+    const int V = cfg->vocab;
     s->logits = (float *)malloc(sizeof(float) * (size_t)V * (size_t)cfg->n_slots);
     s->raw_copy = (float *)malloc(sizeof(float) * (size_t)V);
     for (int i = 0; i < cfg->n_slots; i++) {
@@ -1293,8 +1350,8 @@ void q35_http_apply_template(q35_server *s, int fd, const char *body, size_t len
     int thinking = 0, add_gen = 1;
     resolve_template_opts(s, root, &thinking, &add_gen);
     const qj_val *tools = qj_get(root, "tools");
-    char *prompt = q35_render_chat(&msgs, tools && tools->type == QJ_ARR ? tools : NULL,
-                                   add_gen, thinking, err, sizeof(err));
+    char *prompt = render_chat(s, &msgs, tools && tools->type == QJ_ARR ? tools : NULL,
+                               add_gen, thinking, err, sizeof(err));
     q35_messages_free(&msgs);
     if (!prompt) { respond_error(fd, 400, err); qj_free(root); return; }
     q35_buf b;
@@ -1315,6 +1372,27 @@ void q35_http_props(q35_server *s, int fd) {
                     s->cfg.slot_ctx, s->cfg.n_slots);
     jesc(&b, s->cfg.model_name ? s->cfg.model_name : "");
     q35_buf_append_str(&b, "}");
+    respond_json_q(fd, 200, "OK", &b);
+    q35_buf_free(&b);
+}
+
+void q35_http_models(q35_server *s, int fd) {
+    const gguf_kv_t *a = tuff_gguf_get_kv(s->cfg.gguf, "general.architecture");
+    const char *arch = (a && a->type == GGUF_TYPE_STRING) ? a->val.str : "";
+    char key[300];
+    snprintf(key, sizeof(key), "%s.context_length", arch);
+    uint32_t n_ctx_train = tuff_gguf_get_kv_u32(s->cfg.gguf, key, (uint32_t)s->cfg.slot_ctx);
+    snprintf(key, sizeof(key), "%s.embedding_length", arch);
+    uint32_t n_embd = tuff_gguf_get_kv_u32(s->cfg.gguf, key, 0);
+    q35_buf b;
+    q35_buf_init(&b);
+    q35_buf_append_str(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
+    jesc(&b, s->cfg.model_name ? s->cfg.model_name : "");
+    q35_buf_appendf(&b, ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"tuff\","
+                        "\"meta\":{\"vocab_type\":2,\"n_vocab\":%d,\"n_ctx_train\":%u,\"n_embd\":%u,"
+                        "\"max_context_length\":%d,\"context_window\":%d,\"max_tokens\":%d}}]}",
+                    (long long)time(NULL), s->cfg.vocab, n_ctx_train, n_embd,
+                    s->cfg.slot_ctx, s->cfg.slot_ctx, s->cfg.slot_ctx);
     respond_json_q(fd, 200, "OK", &b);
     q35_buf_free(&b);
 }

@@ -20,18 +20,13 @@ typedef struct {
 } sampler_params_t;
 
 typedef struct {
-    int32_t id;
-    float   logit;
-} token_candidate_t;
-
-typedef struct {
     sampler_params_t params;
-    uint64_t         rng_state[2];       // XorShift128+ state
+    uint64_t         rng_state;          // splitmix64 state (q35_sample.c)
     int32_t         *recent_tokens;      // Ring buffer of past tokens
     int32_t          recent_cap;
     int32_t          recent_head;
     int32_t          recent_count;
-    token_candidate_t *candidates;       // Working memory for Top-K / Top-P
+    float           *work;               // logits copy: the chain applies penalties in place
     int32_t          vocab_size;
 } sampler_t;
 
@@ -42,8 +37,9 @@ void sampler_free(sampler_t *s);
 void sampler_reset(sampler_t *s);
 void sampler_accept_token(sampler_t *s, int32_t token_id);
 
-// Samples a token from raw logits.
-// If s->params.temp <= 0.0f, performs pure greedy argmax.
+// Samples a token from raw logits through the one sampler implementation, the llama.cpp chain in
+// src/qwen35/q35_sample.c (repeat penalty -> top-k -> top-p -> min-p -> temperature -> dist).
+// If s->params.temp <= 0.0f, performs pure greedy argmax (penalties ignored).
 int32_t sampler_sample(sampler_t *s, const float *logits, int32_t vocab_size);
 
 #ifdef __cplusplus
