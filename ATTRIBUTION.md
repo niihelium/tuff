@@ -10,7 +10,7 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
   - GGML quantization layout definitions (`block_q8_0`, `block_q4_K`, `block_q6_K`) from `ggml/src/ggml-common.h`.
   - Single-token autoregressive Gated Delta-Net forward pass math (`build_delta_net_autoregressive`) from `src/models/delta-net-base.cpp` and `src/models/qwen35moe.cpp`.
   - Quantized mat-vec CUDA kernel math (`mmvq.cu`, `vecdotq.cuh`) from `ggml/src/ggml-cuda/`.
-  - **MMVQ routed-expert decode path** (`src/gpu.cu`, parity.md P3), ported from llama.cpp
+  - **MMVQ routed-expert decode path** (`src/gpu/*.cu`, parity.md P3), ported from llama.cpp
     @ `84e908c`:
     - `vec_dot_q4_K_q8_1` + `vec_dot_q4_K_q8_1_impl_vmmq` (`ggml/src/ggml-cuda/vecdotq.cuh:910, 508`)
       and `vec_dot_q6_K_q8_1` + `vec_dot_q6_K_q8_1_impl_mmvq` (`vecdotq.cuh:1002, 627`),
@@ -48,19 +48,19 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
     signature is dropped (tuff only ever calls `nrc == 1`), and the dot products are
     wrapped in OpenMP row loops (`mat_vec_q4_K_q8K`, `mat_vec_q6_K_q8K`). The arithmetic,
     shuffle tables and accumulation order are unchanged from upstream.
-  - **Fused device top-k MoE routing (H1)** (`src/gpu.cu`):
+  - **Fused device top-k MoE routing (H1)** (`src/gpu/*.cu`):
     - Ported from `ggml/src/ggml-cuda/topk-moe.cu`: `topk_moe_cuda` with warp-level `softmax_warp_inplace_f` and iterative argmax top-8 selection and weight normalization (`topk_moe_resident_kernel`).
-  - **MMVQ output head (H3)** (`src/gpu.cu`):
+  - **MMVQ output head (H3)** (`src/gpu/*.cu`):
     - Ported `vec_dot_q6_K_q8_1` / `mul_mat_vec_q` dense warp-row dot kernel from `ggml/src/ggml-cuda/mmvq.cu` and `vecdotq.cuh` for the 248320-row Q6_K output projection (`mmvq_q6_K_dense_warprow_kernel`).
-  - **MMVQ dense Q8_0 projections (H9)** (`src/gpu.cu`):
+  - **MMVQ dense Q8_0 projections (H9)** (`src/gpu/*.cu`):
     - Ported `vec_dot_q8_0_q8_1` (`ggml/src/ggml-cuda/vecdotq.cuh:170`) with `QI8_0` /
       `VDR_Q8_0_Q8_1_MMVQ`, reading the 2-byte-aligned `block_q8_0::qs` through the same
       unaligned block reader used for Q6_K → `vec_dot_q8_0_q8_1_c`, on the `mul_mat_vec_q`
       warp-row launch shape (`mmvq_q8_0_dense_warprow_kernel`), for the dense Q8_0 projections
       (`attn_qkv`, `attn_gate`, `ssm_out`, `attn_q/k/v`, `attn_output`, shared expert).
-  - **Fused Gated Delta-Net (H5)** (`src/gpu.cu`):
+  - **Fused Gated Delta-Net (H5)** (`src/gpu/*.cu`):
     - Ported and fused single-token autoregressive Gated Delta-Net forward pass math from `ggml/src/ggml-cuda/gated_delta_net.cu` and `delta-net-base.cpp` (`fused_gated_delta_net_ar_kernel`, `gpu_delta_fused_gdn_dev`), fusing L2 norm, gating, recurrent state update, per-head RMSNorm, and SiLU gating into a single launch.
-  - **CUDA Graph capture and executable update (H2)** (`src/gpu.cu`, `src/engine.c`):
+  - **CUDA Graph capture and executable update (H2)** (`src/gpu/*.cu`, `src/engine.c`):
     - Ported CUDA graph capture and executable update mechanism from `ggml/src/ggml-cuda/ggml-cuda.cu:2540–2647, 4180–4210` using `cudaStreamCaptureModeRelaxed`, `--default-stream per-thread`, and `cudaGraphExecUpdate` fallback logic (`cuda_graph_update_exec`, `gpu_capture_delta_graphs`, `gpu_launch_delta_layer_graph`).
 
 ## 1b. Qwen3.5-0.8B decode megakernel (sm_120 reference implementation)

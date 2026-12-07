@@ -7,6 +7,7 @@ extern "C" {
 #include "inkling2_dspark.h"
 #include "inkling2_gpu.h"
 #include "cuda_check.h"
+#include "mmvq.cuh"
 
 #include <cuda_fp16.h>
 #include <math.h>
@@ -22,14 +23,8 @@ extern "C" {
 #define DSPARK_FRNN_RING   64
 
 #define DSPARK_QK8_1       32
-#define DSPARK_QI8_0       8
-#define DSPARK_VDR_Q8_0    2
 
-typedef struct {
-    __half2 ds;
-    int8_t  qs[DSPARK_QK8_1];
-} dspark_block_q8_1;
-GGML_STATIC_ASSERT(sizeof(dspark_block_q8_1) == 36, "wrong q8_1 block size/padding");
+typedef block_q8_1_c dspark_block_q8_1;   // shared layout/kernels: gpu/mmvq.cuh
 
 typedef struct {
     int          is_swa;
@@ -305,29 +300,6 @@ static __device__ __forceinline__ float ds_bf16_f32(uint16_t bits) {
     return __uint_as_float((uint32_t)bits << 16);
 }
 
-static __device__ __forceinline__ int ds_get_int_b2(const void *x, int i32) {
-    const uint16_t *x16 = (const uint16_t *)x;
-    return (int)((uint32_t)x16[2 * i32 + 0] | ((uint32_t)x16[2 * i32 + 1] << 16));
-}
-
-static __device__ __forceinline__ int ds_get_int_b4(const void *x, int i32) {
-    return ((const int *)x)[i32];
-}
-
-static __device__ __forceinline__ float ds_vec_dot_q8_0_q8_1(
-        const block_q8_0 * __restrict__ bq8_0,
-        const dspark_block_q8_1 * __restrict__ bq8_1,
-        int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < DSPARK_VDR_Q8_0; ++i) {
-        const int v = ds_get_int_b2(bq8_0->qs, iqs + i);
-        const int u = ds_get_int_b4(bq8_1->qs, iqs + i);
-        sumi = __dp4a(v, u, sumi);
-    }
-    return ds_h2f(bq8_0->d) * __low2float(bq8_1->ds) * (float)sumi;
-}
-
 __global__ void dspark_embed_q8_0_kernel(
         const block_q8_0 * __restrict__ tok_embd,
         int token,
@@ -418,68 +390,10 @@ __global__ void dspark_headnorm_rope_neox_kernel(
     v[i] = a;
 }
 
-// Quantize n FP32 activations into Q8_1 blocks (n multiple of 32).
-__global__ void dspark_quantize_q8_1_kernel(
-        const float * __restrict__ x,
-        dspark_block_q8_1 * __restrict__ y,
-        int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const float xi = (i < n) ? x[i] : 0.0f;
-    float amax = fabsf(xi);
-    float sum  = xi;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, mask, 32));
-        sum  += __shfl_xor_sync(0xffffffff, sum, mask, 32);
-    }
-    const float d = amax / 127.0f;
-    const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(xi / d);
-    if (i >= n) return;
-    y[i / DSPARK_QK8_1].qs[i % DSPARK_QK8_1] = q;
-    if ((i & 31) == 0) {
-        y[i / DSPARK_QK8_1].ds = make_half2(__float2half(d), __float2half(sum));
-    }
-}
-
-template <int rows_per_block, int ncols>
-__launch_bounds__(rows_per_block * 32, 1)
-__global__ void dspark_mmvq_q8_0_ncols_kernel(
-        const block_q8_0 * __restrict__ w,
-        const dspark_block_q8_1 * __restrict__ y,
-        float * __restrict__ dst,
-        int out_dim,
-        int nblk) {
-    constexpr int vdr = DSPARK_VDR_Q8_0;
-    constexpr int tpsb = DSPARK_QI8_0 / vdr;
-    constexpr int blocks_per_iter = vdr * 32 / DSPARK_QI8_0;
-
-    const int row = blockIdx.x * rows_per_block + threadIdx.y;
-    if (row >= out_dim) return;
-
-    const block_q8_0 * __restrict__ rw = w + (size_t)row * nblk;
-    const int kqs = vdr * (threadIdx.x % tpsb);
-    float tmp[ncols];
-#pragma unroll
-    for (int c = 0; c < ncols; ++c) tmp[c] = 0.0f;
-
-    for (int kbx = threadIdx.x / tpsb; kbx < nblk; kbx += blocks_per_iter) {
-        const block_q8_0 *bw = rw + kbx;
-#pragma unroll
-        for (int c = 0; c < ncols; ++c) {
-            tmp[c] += ds_vec_dot_q8_0_q8_1(bw, y + (size_t)c * nblk + kbx, kqs);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < ncols; ++c) {
-        const float s = ds_warp_sum(tmp[c]);
-        if (threadIdx.x == 0) dst[(size_t)c * out_dim + row] = s;
-    }
-}
-
 static void ds_launch_quantize_q8_1(const float *x, dspark_block_q8_1 *xq8, int n, cudaStream_t s) {
     const int threads = 256;
     const int blocks  = (n + threads - 1) / threads;
-    dspark_quantize_q8_1_kernel<<<blocks, threads, 0, s>>>(x, xq8, n);
+    quantize_q8_1_kernel<<<blocks, threads, 0, s>>>(x, xq8, n);
     CUDA_CHECK_LAST();
 }
 
@@ -497,14 +411,14 @@ static void ds_launch_mmvq_q8_0(
     dim3 grid((unsigned)((out_dim + RPB - 1) / RPB), 1, 1);
     const block_q8_0 *wq = (const block_q8_0 *)w;
     switch (ncols) {
-        case 1: dspark_mmvq_q8_0_ncols_kernel<RPB, 1><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 2: dspark_mmvq_q8_0_ncols_kernel<RPB, 2><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 3: dspark_mmvq_q8_0_ncols_kernel<RPB, 3><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 4: dspark_mmvq_q8_0_ncols_kernel<RPB, 4><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 5: dspark_mmvq_q8_0_ncols_kernel<RPB, 5><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 6: dspark_mmvq_q8_0_ncols_kernel<RPB, 6><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 7: dspark_mmvq_q8_0_ncols_kernel<RPB, 7><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
-        case 8: dspark_mmvq_q8_0_ncols_kernel<RPB, 8><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 1: mmvq_q8_0_dense_ncols_kernel<RPB, 1><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 2: mmvq_q8_0_dense_ncols_kernel<RPB, 2><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 3: mmvq_q8_0_dense_ncols_kernel<RPB, 3><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 4: mmvq_q8_0_dense_ncols_kernel<RPB, 4><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 5: mmvq_q8_0_dense_ncols_kernel<RPB, 5><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 6: mmvq_q8_0_dense_ncols_kernel<RPB, 6><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 7: mmvq_q8_0_dense_ncols_kernel<RPB, 7><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
+        case 8: mmvq_q8_0_dense_ncols_kernel<RPB, 8><<<grid, block, 0, s>>>(wq, xq8, dst, out_dim, nblk); break;
         default: break;
     }
     CUDA_CHECK_LAST();
