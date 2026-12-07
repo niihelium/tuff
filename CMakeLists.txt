@@ -79,14 +79,17 @@ set(SOURCES
     src/lfm25_engine.c
     src/lfm25_expert_cache.c
     src/lfm25_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/inkling2_model.c
     src/inkling2_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/inkling2_expert_cache.c
     src/inkling2_gpu.cu
     src/inkling2_engine.c
     src/inkling2_dspark.cu
     src/inkling2_spec_policy.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
     src/tuff_vmm.c
@@ -122,6 +125,7 @@ set_source_files_properties(src/cpu_ops.c PROPERTIES COMPILE_OPTIONS "-O3")
 # The CPU expert kernels must reproduce the GPU's float operation sequence bit for bit: no compiler-made contractions.
 set_source_files_properties(src/lfm25_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 set_source_files_properties(src/qwen4_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(src/tuff_cpu_dot.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 set_source_files_properties(src/inkling2_cpu_expert.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 set_source_files_properties(src/tuff_moe_router.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 
@@ -143,6 +147,7 @@ add_executable(tuff-server
     src/drafter.c
     src/sampler.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
     src/tuff_vmm.c
@@ -276,6 +281,7 @@ add_executable(microbench-gpu
     src/drafter.c
     src/sampler.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
     src/tuff_moe_router.c
@@ -362,6 +368,7 @@ add_executable(lfm25-cpu-expert-test
     src/lfm25_gpu.cu
     src/lfm25_expert_cache.c   # lfm25_gpu_shutdown releases the pinned expert store
     src/lfm25_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/tuff_cpu_pool.c
     src/tuff_moe_router.c
     src/tuff_moe_dispatch.c
@@ -404,6 +411,7 @@ add_executable(qwen-cpu-expert-test
     src/cupti_profiler.cu
     src/moe_policy.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/tuff_cpu_pool.c
     src/tuff_moe_router.c
     src/tuff_moe_dispatch.c
@@ -434,6 +442,7 @@ add_executable(qwen-batch-test
     src/drafter.c
     src/sampler.c
     src/qwen_cpu_expert.c
+    src/tuff_cpu_dot.c
     src/moe_policy.c
     src/tuff_cpu_pool.c
     src/tuff_moe_router.c

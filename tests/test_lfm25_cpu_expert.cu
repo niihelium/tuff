@@ -44,7 +44,7 @@ static int rowdot_check(std::mt19937 &r) {
                     for (int i = 0; i < 32; ++i) q.qs[i] = (int8_t)(r() % (rep % 4 == 0 ? 256 : 255) - (rep % 4 == 0 ? 128 : 127));
                 }
                 float a = lfm25_cpu_row_dot_scalar(type == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, w.data(), y.data(), nblk);
-                float b = lfm25_cpu_row_dot_avx2(type == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, w.data(), y.data(), nblk);
+                float b = tuff_row_dot_q4k_q8_1(type == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, w.data(), y.data(), nblk);
                 total++;
                 if (memcmp(&a, &b, 4) != 0) {
                     if (bad < 5) printf("rowdot mismatch type=%s nblk=%d rep=%d scalar=%a avx2=%a\n", type ? "Q6_K" : "Q4_K", nblk, rep, a, b);

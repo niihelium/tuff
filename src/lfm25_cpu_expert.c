@@ -11,6 +11,7 @@
 // This file must be compiled with -ffp-contract=off (set in CMake) so the C compiler adds no contractions of its own.
 #include "lfm25_cpu_expert.h"
 #include "lfm25_engine.h"
+#include "tuff_cpu_dot.h"
 #include "tuff_cpu_pool.h"
 #include "ggml_types.h"
 #include "cuda_check.h"
@@ -22,7 +23,6 @@
 
 typedef lfm25_q8blk_t q8blk;
 
-static inline float h2f_c(uint16_t h) { return _cvtsh_ss(h); }
 static inline int32_t ld32(const void *p) { int32_t v; memcpy(&v, p, 4); return v; }
 
 // ---- scalar reference (literal transcription of the CUDA source) ----------------------------------------------------
@@ -131,120 +131,6 @@ float lfm25_cpu_row_dot_scalar(int type, const void *row, const q8blk *y, int nb
     return reduce32_s(acc);
 }
 
-// ---- AVX2 -------------------------------------------------------------------------------------------------------------
-// Final warp reduction from s[q] = x[q] + x[q+16] (q = 0..15): masks 8,4,2,1 for lane 0.
-static inline float reduce_tail16(const float *s) {
-    __m128 r0 = _mm_loadu_ps(s), r1 = _mm_loadu_ps(s + 4), r2 = _mm_loadu_ps(s + 8), r3 = _mm_loadu_ps(s + 12);
-    __m128 t0 = _mm_add_ps(r0, r2), t1 = _mm_add_ps(r1, r3);      // mask 8
-    __m128 u = _mm_add_ps(t0, t1);                                // mask 4
-    __m128 v = _mm_add_ps(u, _mm_shuffle_ps(u, u, _MM_SHUFFLE(1, 0, 3, 2)));   // mask 2: v0=u0+u2, v1=u1+u3
-    return _mm_cvtss_f32(v) + _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1));          // mask 1
-}
-
-static float row_dot_q4k_avx2(const block_q4_K *rw, const q8blk *y, int nblk) {
-    __m128 acc[2][4];
-    for (int h = 0; h < 2; ++h) for (int g = 0; g < 4; ++g) acc[h][g] = _mm_setzero_ps();
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    const __m256i ones8 = _mm256_set1_epi8(1);
-    const __m256i ones16 = _mm256_set1_epi16(1);
-    const __m128 negz = _mm_set1_ps(-0.0f);
-    for (int kbx = 0; kbx < nblk; ++kbx) {
-        const block_q4_K *b = rw + kbx;
-        const q8blk *yb = y + kbx * 8;
-        const int h = kbx & 1;
-        uint16_t scales[6];
-        memcpy(scales, b->scales, 12);
-        const __m128 dv = _mm_set1_ps(h2f_c(b->d)), dminv = _mm_set1_ps(h2f_c(b->dmin));
-        for (int g = 0; g < 4; ++g) {
-            uint16_t aux[2];
-            if (g < 2) {
-                aux[0] = scales[g + 0] & 0x3f3f;
-                aux[1] = scales[g + 2] & 0x3f3f;
-            } else {
-                aux[0] = ((scales[g + 2] >> 0) & 0x0f0f) | ((scales[g - 2] & 0xc0c0) >> 2);
-                aux[1] = ((scales[g + 2] >> 4) & 0x0f0f) | ((scales[g - 0] & 0xc0c0) >> 2);
-            }
-            const uint8_t *sc = (const uint8_t *)aux;
-            const uint8_t *m = sc + 2;
-            const __m256i qs = _mm256_loadu_si256((const __m256i *)(b->qs + 32 * g));
-            const __m256i lo = _mm256_and_si256(qs, m0f);
-            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qs, 4), m0f);
-            const __m256i y0 = _mm256_loadu_si256((const __m256i *)yb[2 * g].qs);
-            const __m256i y1 = _mm256_loadu_si256((const __m256i *)yb[2 * g + 1].qs);
-            const __m256i p10 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, y0), ones16);
-            const __m256i p11 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, y1), ones16);
-            const __m256i p20 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y0), ones16);
-            const __m256i p21 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y1), ones16);
-            const __m128i dot1_0 = _mm_add_epi32(_mm256_castsi256_si128(p10), _mm256_extracti128_si256(p10, 1));
-            const __m128i dot1_1 = _mm_add_epi32(_mm256_castsi256_si128(p11), _mm256_extracti128_si256(p11, 1));
-            const __m128i dot2_0 = _mm_add_epi32(_mm256_castsi256_si128(p20), _mm256_extracti128_si256(p20, 1));
-            const __m128i dot2_1 = _mm_add_epi32(_mm256_castsi256_si128(p21), _mm256_extracti128_si256(p21, 1));
-            const __m128 d8_0 = _mm_set1_ps(h2f_c(yb[2 * g].d)), d8_1 = _mm_set1_ps(h2f_c(yb[2 * g + 1].d));
-            __m128 sumf_d = _mm_fmadd_ps(d8_0, _mm_cvtepi32_ps(_mm_mullo_epi32(dot1_0, _mm_set1_epi32(sc[0]))), _mm_setzero_ps());
-            sumf_d = _mm_fmadd_ps(d8_1, _mm_cvtepi32_ps(_mm_mullo_epi32(dot1_1, _mm_set1_epi32(sc[1]))), sumf_d);
-            __m128 sumf_m = _mm_fmadd_ps(d8_0, _mm_cvtepi32_ps(_mm_mullo_epi32(dot2_0, _mm_set1_epi32(m[0]))), _mm_setzero_ps());
-            sumf_m = _mm_fmadd_ps(d8_1, _mm_cvtepi32_ps(_mm_mullo_epi32(dot2_1, _mm_set1_epi32(m[1]))), sumf_m);
-            const __m128 negprod = _mm_xor_ps(_mm_mul_ps(sumf_m, dminv), negz);
-            const __m128 res = _mm_fmadd_ps(sumf_d, dv, negprod);
-            acc[h][g] = _mm_add_ps(acc[h][g], res);
-        }
-    }
-    float s[16];
-    for (int g = 0; g < 4; ++g) _mm_storeu_ps(s + 4 * g, _mm_add_ps(acc[0][g], acc[1][g]));   // mask 16
-    return reduce_tail16(s);
-}
-
-static float row_dot_q6k_avx2(const block_q6_K *rw, const q8blk *y, int nblk) {
-    __m256 acc[4];   // lanes 0-7, 8-15, 16-23, 24-31
-    for (int i = 0; i < 4; ++i) acc[i] = _mm256_setzero_ps();
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    const __m256i m03 = _mm256_set1_epi8(0x03);
-    const __m256i ones8 = _mm256_set1_epi8(1);
-    const __m256i ones16 = _mm256_set1_epi16(1);
-    for (int kbx = 0; kbx < nblk; ++kbx) {
-        const block_q6_K *b = rw + kbx;
-        const q8blk *yb = y + kbx * 8;
-        const __m256 dv = _mm256_set1_ps(h2f_c(b->d));
-        for (int h = 0; h < 2; ++h) {
-            const __m256i A = _mm256_loadu_si256((const __m256i *)(b->ql + 64 * h));
-            const __m256i B = _mm256_loadu_si256((const __m256i *)(b->ql + 64 * h + 32));
-            const __m256i H = _mm256_loadu_si256((const __m256i *)(b->qh + 32 * h));
-            __m256 sumf[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };   // [A (m 0..7), B (m 8..15)]
-            for (int i = 0; i < 2; ++i) {
-                const __m256i nA = i ? _mm256_and_si256(_mm256_srli_epi16(A, 4), m0f) : _mm256_and_si256(A, m0f);
-                const __m256i nB = i ? _mm256_and_si256(_mm256_srli_epi16(B, 4), m0f) : _mm256_and_si256(B, m0f);
-                const __m256i hA = _mm256_slli_epi16(_mm256_and_si256(i ? _mm256_srli_epi16(H, 4) : H, m03), 4);
-                const __m256i hB = _mm256_slli_epi16(_mm256_and_si256(i ? _mm256_srli_epi16(H, 6) : _mm256_srli_epi16(H, 2), m03), 4);
-                const __m256i vuA = _mm256_or_si256(nA, hA), vuB = _mm256_or_si256(nB, hB);   // 0..63 (value + 32)
-                for (int part = 0; part < 2; ++part) {
-                    const q8blk *yq = yb + 4 * h + 2 * i + part;
-                    const __m256i yv = _mm256_loadu_si256((const __m256i *)yq->qs);
-                    const __m256i vu = part ? vuB : vuA;
-                    const __m256i s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(vu, yv), ones16);
-                    const __m256i s2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, yv), ones16);
-                    const __m256i dot = _mm256_sub_epi32(s1, _mm256_slli_epi32(s2, 5));      // sum(vu*y) - 32*sum(y)
-                    const int8_t *sp = b->scales + 8 * h + 4 * i + 2 * part;
-                    const __m128i sc_lo = _mm_set1_epi32(sp[0]), sc_hi = _mm_set1_epi32(sp[1]);
-                    const __m256i sc = _mm256_inserti128_si256(_mm256_castsi128_si256(sc_lo), sc_hi, 1);
-                    const __m256 x = _mm256_cvtepi32_ps(_mm256_mullo_epi32(dot, sc));
-                    sumf[part] = _mm256_fmadd_ps(_mm256_set1_ps(h2f_c(yq->d)), x, sumf[part]);
-                }
-            }
-            for (int part = 0; part < 2; ++part)
-                acc[2 * h + part] = _mm256_fmadd_ps(dv, sumf[part], acc[2 * h + part]);
-        }
-    }
-    float s[16];
-    _mm256_storeu_ps(s, _mm256_add_ps(acc[0], acc[2]));        // mask 16
-    _mm256_storeu_ps(s + 8, _mm256_add_ps(acc[1], acc[3]));
-    return reduce_tail16(s);
-}
-
-float lfm25_cpu_row_dot_avx2(int type, const void *row, const q8blk *y, int nblk) {
-    return type == GGML_TYPE_Q4_K ? row_dot_q4k_avx2((const block_q4_K *)row, y, nblk)
-                                  : row_dot_q6k_avx2((const block_q6_K *)row, y, nblk);
-}
-
 // ---- persistent thread pool ---------------------------------------------------------------------------------------------
 #define CHUNK_ROWS 8
 
@@ -275,7 +161,7 @@ static void run_task(const lfm25_cctx_t *d, int t) {
     for (int r = r0; r < r1; ++r) {
         const void *row = jb->w + (size_t)r * jb->row_bytes;
         jb->dst[r] = d->scalar ? lfm25_cpu_row_dot_scalar(jb->type, row, jb->y, jb->nblk)
-                               : lfm25_cpu_row_dot_avx2(jb->type, row, jb->y, jb->nblk);
+                               : tuff_row_dot_q4k_q8_1(jb->type, row, jb->y, jb->nblk);
     }
 }
 

@@ -10,18 +10,17 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <cuda_runtime.h>
+#include "tuff_cpu_dot.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Host mirror of block_q8_1_c (36 bytes): d (fp16), sum (fp16), 32 int8 quants.
-typedef struct { uint16_t d; uint16_t s; int8_t qs[32]; } lfm25_q8blk_t;
+typedef tuff_q8_1_t lfm25_q8blk_t;
 
 // One row's dot product, exactly as the GPU lane math computes it (type: GGML_TYPE_Q4_K or GGML_TYPE_Q6_K).
 // `row` points at nblk blocks of that type, `y` at nblk*8 Q8_1 blocks.
 float lfm25_cpu_row_dot_scalar(int type, const void *row, const lfm25_q8blk_t *y, int nblk);
-float lfm25_cpu_row_dot_avx2(int type, const void *row, const lfm25_q8blk_t *y, int nblk);
 
 typedef struct lfm25_cpu_expert lfm25_cpu_expert_t;
 
