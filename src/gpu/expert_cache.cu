@@ -1,4 +1,5 @@
 #include "state.h"
+#include "tuff_expert_cache.h"
 
 #define EXPERT_CACHE_DEFAULT_SLOTS 2500
 
@@ -15,6 +16,7 @@ typedef struct {
 } expert_slot_meta_t;
 
 static int g_n_slots = 0;
+static tuff_slotpool_t g_sp;                // g_pool = g_sp.base[0] (n_slots + 4 scratch slots)
 static int g_total_experts = 0;             // block_count * expert_count (direct-map key space)
 static expert_slot_meta_t *g_slots = NULL;  // host metadata
 static int *g_expert_map = NULL;            // key(layer*256+expert) -> slot, or -1
@@ -211,7 +213,8 @@ void gpu_expert_cache_init_ex(model_t *m, int *p_max_seq, int fill_ram) {
 
     const size_t pool_bytes = (size_t)g_n_slots * g_slot_bytes;
     const size_t alloc_pool_bytes = (size_t)(g_n_slots + 4) * g_slot_bytes;
-    CUDA_CHECK(cudaMalloc((void**)&g_pool, alloc_pool_bytes));
+    tuff_slotpool_alloc(&g_sp, 1, &g_slot_bytes, (size_t)g_n_slots, 4, 0);
+    g_pool = g_sp.base[0];
     CUDA_CHECK(cudaMemset(g_pool, 0, alloc_pool_bytes));
 
     g_total_experts = (int)(m->block_count * m->expert_count);
@@ -437,7 +440,7 @@ static void gpu_expert_hist_dump(void) {
 void gpu_expert_cache_free(void) {
     bgfill_stop();
     gpu_expert_hist_dump();
-    if (g_pool)       { CUDA_CHECK(cudaFree(g_pool)); g_pool = NULL; }
+    if (g_pool)       { tuff_slotpool_free(&g_sp); g_pool = NULL; }
     if (g_upload_stream) { CUDA_CHECK(cudaStreamDestroy(g_upload_stream)); g_upload_stream = 0; }
     if (g_exgx)      { CUDA_CHECK(cudaFree(g_exgx));   g_exgx = NULL; }
     if (g_exgy)      { CUDA_CHECK(cudaFree(g_exgy));   g_exgy = NULL; }
@@ -635,6 +638,13 @@ void gpu_expert_cache_fill_down(int slot, const model_t *m, uint32_t layer, int 
     CUDA_CHECK(cudaMemcpyAsync(base + g_tensor_off[2], down, down_bytes, cudaMemcpyHostToDevice, g_upload_stream));
 }
 
+typedef struct { uint32_t layer; const layer_cache_t *lc; } tail_ctx_t;
+static int tail_score_cb(void *ctx, int k, float *score) {   // candidate k = k-th slot from the LRU tail
+    const tail_ctx_t *t = (const tail_ctx_t*)ctx;
+    *score = moe_policy_score(g_moe_policy, (int)t->layer, g_slots[t->lc->order[t->lc->n_order - 1 - k]].expert);
+    return 1;
+}
+
 // LES victim over the layer's own LRU tail (up to 64 candidates, least recent first; the first
 // minimum wins, and a zero score ends the search).
 static int select_tail_victim_slot_score(uint32_t layer, float *out_score) {
@@ -644,19 +654,11 @@ static int select_tail_victim_slot_score(uint32_t layer, float *out_score) {
     if (!g_moe_policy || getenv("TUFF_NO_LES")) {
         return lc->order[lc->n_order - 1];
     }
-    int best = lc->order[lc->n_order - 1];
-    float min_score = 1e30f;
-    for (int i = lc->n_order - 1, n = 0; i >= 0 && n < 64; --i, ++n) {
-        const int s = lc->order[i];
-        float sc = moe_policy_score(g_moe_policy, (int)layer, g_slots[s].expert);
-        if (sc < min_score) {
-            min_score = sc;
-            best = s;
-            if (min_score <= 0.0f) break;
-        }
-    }
+    tail_ctx_t t = { layer, lc };
+    float min_score = 0.0f;
+    const int k = tuff_pick_lowest(lc->n_order < 64 ? lc->n_order : 64, tail_score_cb, &t, &min_score);
     if (out_score) *out_score = min_score;
-    return best;
+    return lc->order[lc->n_order - 1 - (k >= 0 ? k : 0)];
 }
 
 // Pure query: check if an expert is currently resident without modifying LRU or counters
@@ -732,14 +734,8 @@ typedef struct {
 } bgfill_req_t;
 
 static bgfill_req_t g_bg[BGFILL_QUEUE];
-static unsigned long g_bg_prod = 0;    // decode thread only (published with release)
-static unsigned long g_bg_sub  = 0;    // fill thread only  (published with release)
+static tuff_fillq_t g_bgq;             // prod: decode thread (release); done: fill thread = requests handed to the stream
 static unsigned long g_bg_done = 0;    // decode thread only: every seq < g_bg_done has completed
-static pthread_t g_bg_thread;
-static pthread_mutex_t g_bg_mtx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_bg_cv  = PTHREAD_COND_INITIALIZER;
-static int g_bg_running = 0;
-static int g_bg_stop = 0;
 static unsigned long long g_bg_issued = 0;
 
 static uint8_t *g_pinned_stage = NULL;
@@ -783,23 +779,13 @@ static void bgfill_do(const bgfill_req_t *r) {
     CUDA_CHECK(cudaEventRecord(r->ev, g_upload_stream));
 }
 
-static void *bgfill_thread_fn(void *arg) {
-    (void)arg;
-    for (;;) {
-        pthread_mutex_lock(&g_bg_mtx);
-        while (!g_bg_stop && g_bg_sub == __atomic_load_n(&g_bg_prod, __ATOMIC_ACQUIRE))
-            pthread_cond_wait(&g_bg_cv, &g_bg_mtx);
-        const int stop = g_bg_stop && g_bg_sub == __atomic_load_n(&g_bg_prod, __ATOMIC_ACQUIRE);
-        pthread_mutex_unlock(&g_bg_mtx);
-        if (stop) break;
-        bgfill_do(&g_bg[g_bg_sub % BGFILL_QUEUE]);
-        __atomic_store_n(&g_bg_sub, g_bg_sub + 1, __ATOMIC_RELEASE);
-    }
-    return NULL;
+static void bgfill_cb(void *ctx, uint64_t seq) {
+    (void)ctx;
+    bgfill_do(&g_bg[seq % BGFILL_QUEUE]);
 }
 
 static void bgfill_start(void) {
-    if (g_bg_running) return;
+    if (g_bgq.running) return;
     if (!g_pinned_stage && g_slot_bytes > 0) {
         CUDA_CHECK(cudaMallocHost((void**)&g_pinned_stage, (size_t)BGFILL_QUEUE * g_slot_bytes));
     }
@@ -807,40 +793,33 @@ static void bgfill_start(void) {
         CUDA_CHECK(cudaEventCreateWithFlags(&g_bg[i].ev, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&g_bg[i].ev_dep, cudaEventDisableTiming));
     }
-    g_bg_prod = g_bg_sub = g_bg_done = 0;
+    g_bg_done = 0;
     g_n_unpushed = 0;
-    g_bg_stop = 0;
-    if (pthread_create(&g_bg_thread, NULL, bgfill_thread_fn, NULL) != 0) {
+    if (tuff_fillq_start(&g_bgq, bgfill_cb, NULL) != 0) {
         fprintf(stderr, "[FATAL ERROR] gpu: failed to create the background expert-fill thread\n");
         exit(EXIT_FAILURE);
     }
-    g_bg_running = 1;
 }
 
 static void bgfill_stop(void) {
-    if (!g_bg_running) return;
-    pthread_mutex_lock(&g_bg_mtx);
-    g_bg_stop = 1;
-    pthread_cond_broadcast(&g_bg_cv);
-    pthread_mutex_unlock(&g_bg_mtx);
-    pthread_join(g_bg_thread, NULL);
+    if (!g_bgq.running) return;
+    tuff_fillq_stop(&g_bgq);
     // Drain: everything the fill thread submitted has been recorded on g_upload_stream.
     if (g_upload_stream) CUDA_CHECK(cudaStreamSynchronize(g_upload_stream));
     for (int i = 0; i < BGFILL_QUEUE; ++i) {
         if (g_bg[i].ev) { CUDA_CHECK(cudaEventDestroy(g_bg[i].ev)); g_bg[i].ev = 0; }
         if (g_bg[i].ev_dep) { CUDA_CHECK(cudaEventDestroy(g_bg[i].ev_dep)); g_bg[i].ev_dep = 0; }
     }
-    g_bg_running = 0;
 }
 
 static unsigned long long g_sw_n = 0, g_sw_gap = 0, g_sw_behind = 0;
 static double g_bg_wait_s = 0.0;
 static unsigned long long g_bg_wait_n = 0;
 static void bg_wait_submitted(unsigned long seq) {
-    if (__atomic_load_n(&g_bg_sub, __ATOMIC_ACQUIRE) > seq) return;
+    if (tuff_fillq_done(&g_bgq) > seq) return;
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    while (__atomic_load_n(&g_bg_sub, __ATOMIC_ACQUIRE) <= seq) sched_yield();
+    while (tuff_fillq_done(&g_bgq) <= seq) sched_yield();
     clock_gettime(CLOCK_MONOTONIC, &b);
     g_bg_wait_s += (double)(b.tv_sec - a.tv_sec) + 1e-9 * (double)(b.tv_nsec - a.tv_nsec);
     g_bg_wait_n++;
@@ -849,7 +828,7 @@ void gpu_expert_cache_wait_stats(double *s, unsigned long long *n) { *s = g_bg_w
 
 // Advance g_bg_done over completed requests (non-blocking).
 static void bg_advance_done(void) {
-    const unsigned long sub = __atomic_load_n(&g_bg_sub, __ATOMIC_ACQUIRE);
+    const unsigned long sub = tuff_fillq_done(&g_bgq);
     while (g_bg_done < sub) {
         cudaError_t st = cudaEventQuery(g_bg[g_bg_done % BGFILL_QUEUE].ev);
         if (st == cudaSuccess) { g_bg_done++; continue; }
@@ -860,7 +839,7 @@ static void bg_advance_done(void) {
 
 // Hand one reserved slot to the fill thread.
 static void bg_push(const model_t *m, int slot, int expert) {
-    const unsigned long seq = g_bg_prod;
+    const unsigned long seq = tuff_fillq_prod(&g_bgq);
     if (seq >= BGFILL_QUEUE && g_bg_done <= seq - BGFILL_QUEUE) {
         bg_advance_done();
         if (g_bg_done <= seq - BGFILL_QUEUE) {
@@ -875,10 +854,7 @@ static void bg_push(const model_t *m, int slot, int expert) {
     r->m = m; r->layer = g_slots[slot].layer; r->expert = expert; r->slot = slot;
     CUDA_CHECK(cudaEventRecord(r->ev_dep, 0));
     g_slot_ready[slot] = (uint64_t)seq + 1;
-    pthread_mutex_lock(&g_bg_mtx);
-    __atomic_store_n(&g_bg_prod, seq + 1, __ATOMIC_RELEASE);
-    pthread_cond_signal(&g_bg_cv);
-    pthread_mutex_unlock(&g_bg_mtx);
+    tuff_fillq_push(&g_bgq);
     g_bg_issued++;
 }
 
@@ -912,7 +888,7 @@ unsigned long long gpu_expert_cache_les_rejects(void) { return g_les_rejects; }
 // is held in g_unpushed until gpu_expert_cache_fill_commit(group) accepts the column.
 // Returns 1 if a slot was reserved.
 int gpu_expert_cache_fill_reserve(const model_t *m, uint32_t layer, int expert, int group) {
-    if (!g_cache_ready || !g_bg_running || (int)layer >= g_n_lc) return 0;
+    if (!g_cache_ready || !g_bgq.running || (int)layer >= g_n_lc) return 0;
     layer_begin(layer);
     layer_cache_t *lc = &g_lc[layer];
     if (lc->n_pend >= LAYER_PEND_MAX || g_n_unpushed >= UNPUSHED_MAX) return 0;
@@ -1026,7 +1002,7 @@ void gpu_expert_cache_wait_slots(const int *slots, int n) {
     const unsigned long seq = (unsigned long)(need - 1);
     bg_wait_submitted(seq);
     g_sw_n++;
-    g_sw_gap += (unsigned long long)(g_bg_prod - g_bg_done);
+    g_sw_gap += (unsigned long long)(tuff_fillq_prod(&g_bgq) - g_bg_done);
     g_sw_behind += (unsigned long long)(need - g_bg_done);
     CUDA_CHECK(cudaStreamWaitEvent(0, g_bg[seq % BGFILL_QUEUE].ev, 0));
 }
@@ -1112,7 +1088,7 @@ static int bgfill_is_in_flight(uint32_t layer, int expert) {
 // Schedules high-probability non-resident experts over PCIe on g_upload_stream
 // during the inter-token / dense execution window.
 int gpu_expert_cache_les_prefetch(const model_t *m) {
-    if (!g_cache_ready || !g_bg_running || !g_moe_policy) return 0;
+    if (!g_cache_ready || !g_bgq.running || !g_moe_policy) return 0;
     // Opt-in: corpus A/B measured the inter-token prefetch at -2.3% (52.92 vs 54.12 tok/s), the
     // extra PCIe fills contend with the decode path's own traffic (same finding as iteration 37).
     // Not part of the speculative-verify trajectory: with spec on it makes the output depend on
@@ -1165,7 +1141,7 @@ int gpu_expert_cache_les_prefetch(const model_t *m) {
 
 // Completion bookkeeping only (claims are lazy, per layer; readiness is GPU-side).
 void gpu_expert_cache_bgfill_poll(void) {
-    if (!g_bg_running) return;
+    if (!g_bgq.running) return;
     bg_advance_done();
 }
 

@@ -1,14 +1,10 @@
 #include "lfm25_expert_cache.h"
+#include "tuff_expert_cache.h"
 #include "cuda_check.h"
 #include <cuda_runtime.h>
-#include <pthread.h>
-#include <sys/mman.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 // Expert cache design (Task 4.3)
 //  * Slots live in three device pools (gate/up/down) sharing one slot index.
@@ -38,20 +34,11 @@ typedef struct {
     int used;
 } ev_ent_t;
 
-typedef struct {
-    char *ptr;
-    cudaEvent_t done;
-    int used;
-} stage_t;
-
 // ---- process-wide pinned expert store ---------------------------------------------------------------------------
 typedef struct {
     const lfm25_model_t *model;
-    char *base;
-    size_t bytes;
-    size_t *off;        // [n_layers * 3] byte offset of each (layer, gate/up/down) tensor in base
-    double load_sec;
-    int nthreads;
+    tuff_pinned_store_t ps;
+    size_t *off;        // [n_layers * 3] byte offset of each (layer, gate/up/down) tensor in ps.base
     int atexit_set;
 } store_t;
 static store_t g_store;
@@ -61,6 +48,7 @@ struct lfm25_expert_cache {
     int n_layers, n_experts;
     int n_slots;
     size_t gate_slot, up_slot, down_slot;
+    tuff_slotpool_t pool;   // 3 regions: gate / up / down
     char *d_gate, *d_up, *d_down;
 
     int      *map;        // [n_layers * n_experts] -> slot or -1
@@ -81,9 +69,7 @@ struct lfm25_expert_cache {
     int ring_head;
 
     int host_mode;        // 0 pageable, 1 pinned store, 2 staging ring
-    stage_t stage[STAGE_BUFS];
-    size_t stage_bytes;
-    int stage_head;
+    tuff_stage_ring_t stage;
 
     // stats
     uint64_t hits, misses;
@@ -109,55 +95,13 @@ int lfm25_expert_cache_wanted(const lfm25_model_t *m) {
     return m->expert_count > 32 || (f && f[0] == '1');
 }
 
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
-
-static size_t mem_available_bytes(void) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return 0;
-    char line[256];
-    size_t kb = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-    }
-    fclose(f);
-    return kb * 1024;
-}
-
 static const lfm25_tensor_t* exps_tensor(const lfm25_layer_t *L, int t) {
     return t == 0 ? &L->ffn_gate_exps : t == 1 ? &L->ffn_up_exps : &L->ffn_down_exps;
 }
 
-// ---- pinned store build -----------------------------------------------------------------------------------------
-typedef struct { char *dst; const char *src; size_t len; } copy_seg_t;
-typedef struct { copy_seg_t *seg; size_t nseg; size_t chunk; atomic_size_t next; size_t ntask; } copy_job_t;
-
-static void* copy_worker(void *arg) {
-    copy_job_t *j = (copy_job_t*)arg;
-    for (;;) {
-        size_t t = atomic_fetch_add(&j->next, 1);
-        if (t >= j->ntask) break;
-        // task t = (segment index, chunk index) flattened by walking segments (nseg is small: <= 3 * layers)
-        size_t rem = t;
-        for (size_t s = 0; s < j->nseg; ++s) {
-            size_t nc = (j->seg[s].len + j->chunk - 1) / j->chunk;
-            if (rem < nc) {
-                size_t o = rem * j->chunk, n = j->seg[s].len - o;
-                if (n > j->chunk) n = j->chunk;
-                memcpy(j->seg[s].dst + o, j->seg[s].src + o, n);
-                break;
-            }
-            rem -= nc;
-        }
-    }
-    return NULL;
-}
-
+// ---- pinned store -----------------------------------------------------------------------------------------------
 static void store_release(void) {
-    if (g_store.base) { cudaHostUnregister(g_store.base); munmap(g_store.base, g_store.bytes); }
+    tuff_pinned_store_release(&g_store.ps);
     free(g_store.off);
     memset(&g_store, 0, sizeof(g_store));
 }
@@ -167,80 +111,32 @@ void lfm25_expert_store_release(void) { store_release(); }
 
 // Returns 1 if the store for `m` is available (built now or earlier in this process).
 static int store_acquire(const lfm25_model_t *m, int force) {
-    if (g_store.base && g_store.model == m) return 1;
-    if (g_store.base) store_release();
+    if (g_store.ps.base && g_store.model == m) return 1;
+    if (g_store.ps.base) store_release();
 
-    size_t total = 0;
-    for (uint32_t l = 0; l < m->block_count; ++l) {
-        if (m->layers[l].ffn_type != LFM25_FFN_MOE) continue;
-        for (int t = 0; t < 3; ++t) total += (exps_tensor(&m->layers[l], t)->info.size_bytes + 4095) & ~(size_t)4095;
-    }
-    size_t avail = mem_available_bytes();
-    const size_t margin = (size_t)8 << 30;
-    if (!force && avail < total + margin) {
-        fprintf(stderr, "[LFM25 CACHE] pinned store skipped: MemAvailable %.1f GiB < experts %.1f GiB + 8 GiB margin\n",
-                (double)avail / 1073741824.0, (double)total / 1073741824.0);
-        return 0;
-    }
-    double t0 = now_sec();
-    // Anonymous private mapping + parallel first-touch (the copy threads take the page faults in parallel), then
-    // cudaHostRegister to pin it. This is ~4x faster than a single cudaHostAlloc of the same size (8 s vs 2 s for
-    // 12.9 GiB; cudaHostAlloc pins page by page on one thread) and gives the same pinned DMA speed.
-    char *base = (char*)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) {
-        fprintf(stderr, "[LFM25 CACHE] pinned store: mmap(%.1f GiB) failed; using staging ring\n", (double)total / 1073741824.0);
-        return 0;
-    }
-    double t1 = now_sec();
-
-    size_t nseg = 0;
-    copy_seg_t *seg = (copy_seg_t*)malloc(sizeof(copy_seg_t) * (size_t)m->block_count * 3);
+    tuff_store_seg_t *seg = (tuff_store_seg_t*)calloc((size_t)m->block_count * 3, sizeof(*seg));
     size_t *off = (size_t*)calloc((size_t)m->block_count * 3, sizeof(size_t));
-    if (!seg || !off) { free(seg); free(off); munmap(base, total); return 0; }
-    size_t pos = 0;
+    if (!seg || !off) { free(seg); free(off); return 0; }
+    size_t nseg = 0;
     for (uint32_t l = 0; l < m->block_count; ++l) {
         if (m->layers[l].ffn_type != LFM25_FFN_MOE) continue;
         for (int t = 0; t < 3; ++t) {
             const lfm25_tensor_t *x = exps_tensor(&m->layers[l], t);
-            off[l * 3 + t] = pos;
-            seg[nseg].dst = base + pos; seg[nseg].src = (const char*)x->data; seg[nseg].len = x->info.size_bytes;
-            nseg++;
-            pos += (x->info.size_bytes + 4095) & ~(size_t)4095;
+            seg[nseg].src = x->data; seg[nseg].len = x->info.size_bytes; nseg++;
         }
     }
-    copy_job_t job;
-    job.seg = seg; job.nseg = nseg; job.chunk = (size_t)4 << 20;
-    atomic_init(&job.next, 0);
-    job.ntask = 0;
-    for (size_t s = 0; s < nseg; ++s) job.ntask += (seg[s].len + job.chunk - 1) / job.chunk;
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int nth = ncpu < 1 ? 1 : ncpu > 16 ? 16 : (int)ncpu;
-    pthread_t th[16];
-    int started = 0;
-    for (int i = 1; i < nth; ++i) {
-        if (pthread_create(&th[started], NULL, copy_worker, &job) == 0) started++;
-    }
-    copy_worker(&job);
-    for (int i = 0; i < started; ++i) pthread_join(th[i], NULL);
+    int ok = tuff_pinned_store_build(&g_store.ps, seg, nseg, "LFM25", (size_t)8 << 30, force, 0);
+    if (ok) {
+        nseg = 0;
+        for (uint32_t l = 0; l < m->block_count; ++l) {
+            if (m->layers[l].ffn_type != LFM25_FFN_MOE) continue;
+            for (int t = 0; t < 3; ++t) off[l * 3 + t] = seg[nseg++].off;
+        }
+        g_store.model = m; g_store.off = off;
+        if (!g_store.atexit_set) { atexit(store_release); g_store.atexit_set = 1; }
+    } else free(off);
     free(seg);
-    double t2 = now_sec();
-    cudaError_t re = cudaHostRegister(base, total, cudaHostRegisterDefault);
-    if (re != cudaSuccess) {
-        fprintf(stderr, "[LFM25 CACHE] pinned store: cudaHostRegister(%.1f GiB) failed (%s); using staging ring\n",
-                (double)total / 1073741824.0, cudaGetErrorString(re));
-        (void)cudaGetLastError();
-        munmap(base, total); free(off);
-        return 0;
-    }
-
-    g_store.model = m; g_store.base = base; g_store.bytes = total; g_store.off = off;
-    g_store.nthreads = started + 1;
-    g_store.load_sec = now_sec() - t0;
-    if (!g_store.atexit_set) { atexit(store_release); g_store.atexit_set = 1; }
-    fprintf(stderr, "[LFM25 CACHE] pinned expert store: %.2f GiB in %.2f s (mmap %.2f s + parallel copy %.2f s [%d threads, %.2f GB/s] + cudaHostRegister %.2f s)\n",
-            (double)total / 1073741824.0, g_store.load_sec, t1 - t0, t2 - t1, g_store.nthreads,
-            (double)total / (t2 - t1) / 1e9, now_sec() - t2);
-    return 1;
+    return ok;
 }
 
 // ---- event ring ------------------------------------------------------------------------------------------------
@@ -273,15 +169,12 @@ static void batch_end(lfm25_expert_cache_t *c, int e) {
 // ---- slot copy -------------------------------------------------------------------------------------------------
 static void issue_copy(lfm25_expert_cache_t *c, char *dst, const char *src_mmap, size_t pinned_off, size_t bytes) {
     if (c->host_mode == 1) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, g_store.base + pinned_off, bytes, cudaMemcpyHostToDevice, c->copy_stream));
+        CUDA_CHECK(cudaMemcpyAsync(dst, g_store.ps.base + pinned_off, bytes, cudaMemcpyHostToDevice, c->copy_stream));
     } else if (c->host_mode == 2) {
-        stage_t *s = &c->stage[c->stage_head];
-        c->stage_head = (c->stage_head + 1) % STAGE_BUFS;
-        if (s->used) CUDA_CHECK(cudaEventSynchronize(s->done));   // previous DMA out of this buffer finished
+        tuff_stage_buf_t *s = tuff_stage_ring_next(&c->stage);
         memcpy(s->ptr, src_mmap, bytes);
         CUDA_CHECK(cudaMemcpyAsync(dst, s->ptr, bytes, cudaMemcpyHostToDevice, c->copy_stream));
-        CUDA_CHECK(cudaEventRecord(s->done, c->copy_stream));
-        s->used = 1;
+        tuff_stage_buf_done(s, c->copy_stream);
     } else {
         CUDA_CHECK(cudaMemcpyAsync(dst, src_mmap, bytes, cudaMemcpyHostToDevice, c->copy_stream));
     }
@@ -415,9 +308,9 @@ lfm25_expert_cache_t* lfm25_expert_cache_create(lfm25_model_t *m) {
     if (c->decay_period == 0) c->decay_period = 8 * ns;
     c->recent_pct = (int)env_mb("LFM25_CACHE_RECENT_PCT", 50);
 
-    CUDA_CHECK(cudaMalloc((void**)&c->d_gate, ns * c->gate_slot));
-    CUDA_CHECK(cudaMalloc((void**)&c->d_up, ns * c->up_slot));
-    CUDA_CHECK(cudaMalloc((void**)&c->d_down, ns * c->down_slot));
+    const size_t strides[3] = { c->gate_slot, c->up_slot, c->down_slot };
+    tuff_slotpool_alloc(&c->pool, 3, strides, ns, 0, 0);
+    c->d_gate = c->pool.base[0]; c->d_up = c->pool.base[1]; c->d_down = c->pool.base[2];
 
     c->map = (int*)malloc(map_size * sizeof(int));
     for (size_t i = 0; i < map_size; ++i) c->map[i] = -1;
@@ -445,20 +338,8 @@ lfm25_expert_cache_t* lfm25_expert_cache_create(lfm25_model_t *m) {
         // staging ring: STAGE_BUFS pinned buffers, each big enough for the largest single slab
         size_t mx = c->gate_slot > c->up_slot ? c->gate_slot : c->up_slot;
         if (c->down_slot > mx) mx = c->down_slot;
-        c->stage_bytes = (mx + 4095) & ~(size_t)4095;
-        int ok = 1;
-        for (int i = 0; i < STAGE_BUFS && ok; ++i) {
-            if (cudaHostAlloc((void**)&c->stage[i].ptr, c->stage_bytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void)cudaGetLastError(); c->stage[i].ptr = NULL; ok = 0; break;
-            }
-            CUDA_CHECK(cudaEventCreateWithFlags(&c->stage[i].done, cudaEventDisableTiming));
-        }
-        if (ok) c->host_mode = 2;
-        else {
-            for (int i = 0; i < STAGE_BUFS; ++i) {
-                if (c->stage[i].ptr) { cudaEventDestroy(c->stage[i].done); cudaFreeHost(c->stage[i].ptr); c->stage[i].ptr = NULL; }
-            }
-        }
+        const int n_stage = STAGE_BUFS;
+        if (tuff_stage_ring_init(&c->stage, &n_stage, 1, mx)) c->host_mode = 2;
     }
     static const char *mode_name[3] = { "PAGEABLE (direct from mmap)", "PINNED STORE (anonymous mapping + cudaHostRegister)", "PINNED STAGING RING (memcpy + DMA overlap)" };
     fprintf(stderr, "[LFM25 CACHE] %d slots (%.0f MiB: gate %zu + up %zu + down %zu B per slot), %zu of %zu expert slabs fit; "
@@ -550,7 +431,7 @@ const void* lfm25_expert_cache_host_slab(const lfm25_expert_cache_t *c, int laye
     const lfm25_layer_t *L = &c->model->layers[layer];
     const lfm25_tensor_t *x = exps_tensor(L, tensor);
     size_t sz = x->info.size_bytes / (size_t)c->n_experts;
-    if (c->host_mode == 1) return g_store.base + g_store.off[layer * 3 + tensor] + (size_t)expert * sz;
+    if (c->host_mode == 1) return g_store.ps.base + g_store.off[layer * 3 + tensor] + (size_t)expert * sz;
     return (const char*)x->data + (size_t)expert * sz;
 }
 
@@ -610,7 +491,7 @@ void lfm25_expert_cache_free(lfm25_expert_cache_t *c) {
     uint64_t tot = c->hits + c->misses;
     fprintf(stderr, "[LFM25 CACHE] stats: %llu lookups, %llu hits, %llu misses, hit rate %.2f%% (%d slots, %s, %s)\n",
             (unsigned long long)tot, (unsigned long long)c->hits, (unsigned long long)c->misses,
-            tot ? 100.0 * (double)c->hits / (double)tot : 0.0, c->n_slots, mode_short[c->host_mode],
+            tuff_hit_pct(c->hits, tot), c->n_slots, mode_short[c->host_mode],
             c->policy ? "LFRU" : "LRU");
     if (c->cpu_evals)
         fprintf(stderr, "[LFM25 CACHE] cpu-evaluated misses: %llu expert slabs; admitted %llu to the cache, %llu not admitted (budget)\n",
@@ -632,11 +513,9 @@ void lfm25_expert_cache_free(lfm25_expert_cache_t *c) {
         if (c->timing) cudaEventDestroy(c->ring[i].start);
         cudaEventDestroy(c->ring[i].end);
     }
-    for (int i = 0; i < STAGE_BUFS; ++i) {
-        if (c->stage[i].ptr) { cudaEventDestroy(c->stage[i].done); cudaFreeHost(c->stage[i].ptr); }
-    }
+    tuff_stage_ring_free(&c->stage);
     cudaStreamDestroy(c->copy_stream);
-    cudaFree(c->d_gate); cudaFree(c->d_up); cudaFree(c->d_down);
+    tuff_slotpool_free(&c->pool);
     free(c->map); free(c->slot_key); free(c->slot_use); free(c->slot_prot); free(c->slot_cnt); free(c->slot_ev); free(c->slot_pf);
     free(c);
 }

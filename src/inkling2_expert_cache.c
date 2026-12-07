@@ -2,19 +2,15 @@
 #include "inkling2_expert_cache.h"
 #include "moe_policy.h"
 #include "cuda_check.h"
-#include "tuff_vmm.h"
+#include "tuff_expert_cache.h"
 
 #include <cuda_runtime.h>
 #include <math.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
-#include <unistd.h>
 
 #define INKLING2_GGML_TYPE_NVFP4 40
 #define STAGE_RING_DEFAULT       32
@@ -28,12 +24,6 @@
 #define CACHE_BRAKE_WIN          64
 #define CACHE_BRAKE_DEFAULT      0
 #define CACHE_BRAKE_WARMUP_STEPS 8
-
-typedef struct {
-    char       *ptr;
-    cudaEvent_t done;
-    int         used;
-} stage_buf_t;
 
 typedef struct {
     int         pool_id;
@@ -54,11 +44,9 @@ typedef struct {
     size_t        down_bytes;
     size_t        gu_stride;
     size_t        down_stride;
-    char         *d_gu;
-    char         *d_down;
-    int           is_vmm;
-    tuff_vrange_t v_gu;
-    tuff_vrange_t v_down;
+    tuff_slotpool_t sp;        // gu / down regions (VMM: base VAs never move, so CUDA graphs stay valid)
+    char         *d_gu;        // == sp.base[0]
+    char         *d_down;      // == sp.base[1]
 
     int        *slot_key;      // [n_slots] -> layer * n_experts + expert, or -1
     uint64_t   *slot_prot;     // [n_slots] -> tick protecting slot from eviction
@@ -117,7 +105,6 @@ struct inkling2_expert_cache {
     uint64_t brake_trips;
 
     // Dedicated copy_stream & bgfill worker pthread + non-blocking ring queue.
-    int          cuda_device;
     cudaStream_t copy_stream;
     cudaStream_t last_consumer;
     int          has_consumer;
@@ -125,36 +112,19 @@ struct inkling2_expert_cache {
     int          snap_ev_init;
 
     bgfill_req_t     bg_q[BGFILL_QUEUE];
-    _Atomic uint64_t bg_prod_seq;
-    _Atomic uint64_t bg_done_seq;
-    pthread_t        bg_thread;
-    pthread_mutex_t  bg_mtx;
-    pthread_cond_t   bg_cv;
-    int              bg_sync_init;
-    int              bg_running;
-    int              bg_stop;
+    tuff_fillq_t     bgq;       // prod/done sequence counters + worker thread
 
     // Host source:
     //   0 = pageable (direct from mmap)
     //   1 = pinned store (anonymous mmap + parallel copy + cudaHostRegister, INKLING2_PIN_EXPERTS=1)
     //   2 = pinned staging ring (cudaMallocHost ring + async H2D overlap)
     int          host_mode;
-    stage_buf_t *stage;
-    int          n_stage;
-    size_t       stage_bytes;
-    int          stage_head;
+    tuff_stage_ring_t stage;
 
-    char        *pin_base;
-    size_t       pin_bytes;
+    tuff_pinned_store_t pin;
     size_t       pin_gu_off[INKLING2_MAX_LAYERS];
     size_t       pin_down_off[INKLING2_MAX_LAYERS];
 };
-
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
 
 static int parse_env_u64(const char *name, uint64_t *out) {
     const char *e = getenv(name);
@@ -184,196 +154,30 @@ static int parse_env_int(const char *name, int def_val) {
     return (int)v;
 }
 
-static size_t mem_available_bytes(void) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return 0;
-    char line[256];
-    size_t kb = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-    }
-    fclose(f);
-    return kb * 1024;
-}
-
 // ---- Optional pinned host store (INKLING2_PIN_EXPERTS=1) --------------------------------------------------------
-
-typedef struct {
-    char       *dst;
-    const char *src;
-    size_t      len;
-} copy_seg_t;
-
-typedef struct {
-    copy_seg_t   *seg;
-    size_t        nseg;
-    size_t        chunk;
-    atomic_size_t next;
-    size_t        ntask;
-} copy_job_t;
-
-static void* copy_worker(void *arg) {
-    copy_job_t *j = (copy_job_t*)arg;
-    for (;;) {
-        size_t t = atomic_fetch_add(&j->next, 1);
-        if (t >= j->ntask) break;
-        size_t rem = t;
-        for (size_t s = 0; s < j->nseg; ++s) {
-            size_t nc = (j->seg[s].len + j->chunk - 1) / j->chunk;
-            if (rem < nc) {
-                size_t o = rem * j->chunk;
-                size_t n = j->seg[s].len - o;
-                if (n > j->chunk) n = j->chunk;
-                memcpy(j->seg[s].dst + o, j->seg[s].src + o, n);
-                break;
-            }
-            rem -= nc;
-        }
-    }
-    return NULL;
-}
 
 static int build_pinned_store(inkling2_expert_cache_t *c) {
     const inkling2_model_t *m = c->model;
-    size_t total = 0;
+    tuff_store_seg_t *seg = (tuff_store_seg_t*)calloc((size_t)c->n_layers * 2, sizeof(*seg));
+    if (!seg) return 0;
     for (int l = 0; l < c->n_layers; ++l) {
         const inkling2_layer_t *L = &m->layers[l];
-        if (!L->ffn_gate_up_exps.data || !L->ffn_down_exps.data) return 0;
-        size_t gu_sz = c->layer_gu_bytes[l] * (size_t)c->n_experts;
-        size_t dn_sz = c->layer_down_bytes[l] * (size_t)c->n_experts;
-        total += (gu_sz + 4095) & ~(size_t)4095;
-        total += (dn_sz + 4095) & ~(size_t)4095;
+        if (!L->ffn_gate_up_exps.data || !L->ffn_down_exps.data) { free(seg); return 0; }
+        seg[2 * l].src     = L->ffn_gate_up_exps.data;
+        seg[2 * l].len     = c->layer_gu_bytes[l] * (size_t)c->n_experts;
+        seg[2 * l + 1].src = L->ffn_down_exps.data;
+        seg[2 * l + 1].len = c->layer_down_bytes[l] * (size_t)c->n_experts;
     }
-    if (total == 0) return 0;
-
-    size_t avail = mem_available_bytes();
-    const size_t margin = (size_t)4 << 30;
-    if (avail > 0 && avail < total + margin) {
-        fprintf(stderr, "[INKLING2 CACHE] pinned store skipped: MemAvailable %.1f GiB < experts %.1f GiB + 4 GiB margin\n",
-                (double)avail / 1073741824.0, (double)total / 1073741824.0);
-        return 0;
-    }
-
-    double t0 = now_sec();
-    char *base = (char*)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) {
-        fprintf(stderr, "[INKLING2 CACHE] pinned store mmap(%.1f GiB) failed; falling back to staging ring\n",
-                (double)total / 1073741824.0);
-        return 0;
-    }
-
-#ifdef MADV_HUGEPAGE
-    if (parse_env_int("INKLING2_NO_THP", 0) != 1) {
-        const uintptr_t thp_align = (uintptr_t)2u << 20;
-        uintptr_t start   = (uintptr_t)base;
-        uintptr_t end     = start + (uintptr_t)total;
-        uintptr_t a_start = (start + thp_align - 1u) & ~(thp_align - 1u);
-        uintptr_t a_end   = end & ~(thp_align - 1u);
-        if (a_end > a_start) {
-            (void)madvise((void*)a_start, (size_t)(a_end - a_start), MADV_HUGEPAGE);
+    int ok = tuff_pinned_store_build(&c->pin, seg, (size_t)c->n_layers * 2, "INKLING2", (size_t)4 << 30, 0,
+                                     parse_env_int("INKLING2_NO_THP", 0) != 1);
+    if (ok) {
+        for (int l = 0; l < c->n_layers; ++l) {
+            c->pin_gu_off[l]   = seg[2 * l].off;
+            c->pin_down_off[l] = seg[2 * l + 1].off;
         }
     }
-#endif
-
-    copy_seg_t *seg = (copy_seg_t*)malloc(sizeof(copy_seg_t) * (size_t)c->n_layers * 2);
-    if (!seg) { munmap(base, total); return 0; }
-
-    size_t nseg = 0;
-    size_t pos = 0;
-    for (int l = 0; l < c->n_layers; ++l) {
-        const inkling2_layer_t *L = &m->layers[l];
-        size_t gu_sz = c->layer_gu_bytes[l] * (size_t)c->n_experts;
-        size_t dn_sz = c->layer_down_bytes[l] * (size_t)c->n_experts;
-
-        c->pin_gu_off[l] = pos;
-        seg[nseg].dst = base + pos;
-        seg[nseg].src = (const char*)L->ffn_gate_up_exps.data;
-        seg[nseg].len = gu_sz;
-        nseg++;
-        pos += (gu_sz + 4095) & ~(size_t)4095;
-
-        c->pin_down_off[l] = pos;
-        seg[nseg].dst = base + pos;
-        seg[nseg].src = (const char*)L->ffn_down_exps.data;
-        seg[nseg].len = dn_sz;
-        nseg++;
-        pos += (dn_sz + 4095) & ~(size_t)4095;
-    }
-
-    copy_job_t job;
-    job.seg = seg;
-    job.nseg = nseg;
-    job.chunk = (size_t)4 << 20;
-    atomic_init(&job.next, 0);
-    job.ntask = 0;
-    for (size_t s = 0; s < nseg; ++s) {
-        job.ntask += (seg[s].len + job.chunk - 1) / job.chunk;
-    }
-
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int nth = ncpu < 1 ? 1 : (ncpu > 16 ? 16 : (int)ncpu);
-    pthread_t th[16];
-    int started = 0;
-    for (int i = 1; i < nth; ++i) {
-        if (pthread_create(&th[started], NULL, copy_worker, &job) == 0) started++;
-    }
-    copy_worker(&job);
-    for (int i = 0; i < started; ++i) pthread_join(th[i], NULL);
     free(seg);
-
-    cudaError_t re = cudaHostRegister(base, total, cudaHostRegisterDefault);
-    if (re != cudaSuccess) {
-        fprintf(stderr, "[INKLING2 CACHE] pinned store cudaHostRegister(%.1f GiB) failed (%s); using staging ring\n",
-                (double)total / 1073741824.0, cudaGetErrorString(re));
-        (void)cudaGetLastError();
-        munmap(base, total);
-        return 0;
-    }
-
-    c->pin_base = base;
-    c->pin_bytes = total;
-    fprintf(stderr, "[INKLING2 CACHE] pinned store: %.2f GiB in %.2f s (%d threads)\n",
-            (double)total / 1073741824.0, now_sec() - t0, started + 1);
-    return 1;
-}
-
-static int init_staging_ring(inkling2_expert_cache_t *c, size_t max_pair_bytes) {
-    if (max_pair_bytes == 0) return 0;
-    size_t buf_bytes = (max_pair_bytes + 4095) & ~(size_t)4095;
-
-    int try_counts[3] = { STAGE_RING_DEFAULT, 16, 8 };
-    for (int t = 0; t < 3; ++t) {
-        int n = try_counts[t];
-        stage_buf_t *arr = (stage_buf_t*)calloc((size_t)n, sizeof(stage_buf_t));
-        if (!arr) continue;
-
-        int ok = 1;
-        for (int i = 0; i < n; ++i) {
-            cudaError_t err = cudaMallocHost((void**)&arr[i].ptr, buf_bytes);
-            if (err != cudaSuccess) {
-                (void)cudaGetLastError();
-                arr[i].ptr = NULL;
-                ok = 0;
-                break;
-            }
-            CUDA_CHECK(cudaEventCreateWithFlags(&arr[i].done, cudaEventDisableTiming));
-        }
-        if (ok) {
-            c->stage = arr;
-            c->n_stage = n;
-            c->stage_bytes = buf_bytes;
-            c->stage_head = 0;
-            return 1;
-        }
-        for (int i = 0; i < n; ++i) {
-            if (arr[i].ptr) {
-                cudaEventDestroy(arr[i].done);
-                cudaFreeHost(arr[i].ptr);
-            }
-        }
-        free(arr);
-    }
-    return 0;
+    return ok;
 }
 
 // ---- Pool allocation & victim selection -------------------------------------------------------------------------
@@ -390,26 +194,10 @@ static void init_pool(cache_pool_t *p, int pool_id) {
     p->gu_stride   = ALIGN256(p->gu_bytes);
     p->down_stride = ALIGN256(p->down_bytes);
 
-    size_t gu_tot = (size_t)p->n_slots_max * p->gu_stride;
-    size_t dn_tot = (size_t)p->n_slots_max * p->down_stride;
-    p->is_vmm = 0;
-    if (tuff_vmm_available()) {
-        if (tuff_vrange_reserve(&p->v_gu, gu_tot) == 0 &&
-            tuff_vrange_reserve(&p->v_down, dn_tot) == 0 &&
-            tuff_vrange_map_range(&p->v_gu, 0, gu_tot) == 0 &&
-            tuff_vrange_map_range(&p->v_down, 0, dn_tot) == 0) {
-            p->d_gu   = (char *)tuff_vrange_ptr(&p->v_gu, 0);
-            p->d_down = (char *)tuff_vrange_ptr(&p->v_down, 0);
-            p->is_vmm = 1;
-        } else {
-            tuff_vrange_free(&p->v_gu);
-            tuff_vrange_free(&p->v_down);
-        }
-    }
-    if (!p->is_vmm) {
-        CUDA_CHECK(cudaMalloc((void**)&p->d_gu,   gu_tot));
-        CUDA_CHECK(cudaMalloc((void**)&p->d_down, dn_tot));
-    }
+    const size_t stride[2] = { p->gu_stride, p->down_stride };
+    tuff_slotpool_alloc(&p->sp, 2, stride, (size_t)p->n_slots_max, 0, 1);
+    p->d_gu   = p->sp.base[0];
+    p->d_down = p->sp.base[1];
 
     p->slot_key      = (int*)malloc((size_t)p->n_slots_max * sizeof(int));
     p->slot_prot     = (uint64_t*)calloc((size_t)p->n_slots_max, sizeof(uint64_t));
@@ -435,13 +223,7 @@ static void free_pool(cache_pool_t *p) {
             cudaEventDestroy(p->slot_ready_ev[s]);
         }
     }
-    if (p->is_vmm) {
-        tuff_vrange_free(&p->v_gu);
-        tuff_vrange_free(&p->v_down);
-    } else {
-        if (p->d_gu)   cudaFree(p->d_gu);
-        if (p->d_down) cudaFree(p->d_down);
-    }
+    tuff_slotpool_free(&p->sp);
     free(p->slot_key);
     free(p->slot_prot);
     free(p->slot_ready_ev);
@@ -480,13 +262,13 @@ static inline float weighted_expert_score(const inkling2_expert_cache_t *c, int 
 
 static int slot_in_bg_queue(const inkling2_expert_cache_t *c, const cache_pool_t *p, int s) {
     if (!p->slot_pending[s]) return 0;
-    return atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < p->slot_fill_seq[s];
+    return tuff_fillq_done(&c->bgq) < p->slot_fill_seq[s];
 }
 
 static int slot_is_protected_or_pending(const inkling2_expert_cache_t *c, cache_pool_t *p, int s) {
     if (p->slot_prot[s] == c->tick) return 1;
     if (!p->slot_pending[s]) return 0;
-    if (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < p->slot_fill_seq[s]) return 1;
+    if (tuff_fillq_done(&c->bgq) < p->slot_fill_seq[s]) return 1;
     cudaError_t q = cudaEventQuery(p->slot_ready_ev[s]);
     if (q == cudaSuccess) {
         p->slot_pending[s] = 0;
@@ -513,8 +295,8 @@ static int enqueue_bgfill(
     int                      expert,
     int                     *consumer_synced)
 {
-    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_relaxed);
-    uint64_t done = atomic_load_explicit(&c->bg_done_seq, memory_order_acquire);
+    uint64_t prod = tuff_fillq_prod(&c->bgq);
+    uint64_t done = tuff_fillq_done(&c->bgq);
     if (prod - done >= BGFILL_QUEUE) return 0;
 
     int key = phys_layer * c->n_experts + expert;
@@ -543,10 +325,7 @@ static int enqueue_bgfill(
     req->expert          = expert;
     req->has_consumer_ev = has_ev;
 
-    pthread_mutex_lock(&c->bg_mtx);
-    atomic_store_explicit(&c->bg_prod_seq, prod + 1, memory_order_release);
-    pthread_cond_signal(&c->bg_cv);
-    pthread_mutex_unlock(&c->bg_mtx);
+    tuff_fillq_push(&c->bgq);
 
     pool->admitted++;
     return 1;
@@ -564,25 +343,22 @@ static int pick_free_slot(const inkling2_expert_cache_t *c, cache_pool_t *p) {
     return -1;
 }
 
+typedef struct { const inkling2_expert_cache_t *c; const cache_pool_t *p; } victim_ctx_t;
+
+static int victim_score_cb(void *ctx, int s, float *out) {
+    const victim_ctx_t *v = (const victim_ctx_t*)ctx;
+    if (v->p->slot_prot[s] == v->c->tick || slot_in_bg_queue(v->c, v->p, s)) return 0;
+    int key = v->p->slot_key[s];
+    if (key < 0) return 0;
+    *out = weighted_expert_score(v->c, key / v->c->n_experts, key % v->c->n_experts);
+    return 1;
+}
+
 static int select_victim_weighted(const inkling2_expert_cache_t *c, const cache_pool_t *p, float *out_score) {
-    int best_slot = -1;
-    float lowest_score = 1e30f;
-
-    for (int s = 0; s < p->n_slots; ++s) {
-        if (p->slot_prot[s] == c->tick || slot_in_bg_queue(c, p, s)) continue;
-        int key = p->slot_key[s];
-        if (key < 0) continue;
-
-        int vic_layer = key / c->n_experts;
-        int vic_exp   = key % c->n_experts;
-        float score   = weighted_expert_score(c, vic_layer, vic_exp);
-        if (score < lowest_score) {
-            lowest_score = score;
-            best_slot = s;
-            if (lowest_score <= 0.0f) break;
-        }
-    }
-    if (out_score) *out_score = (best_slot >= 0) ? lowest_score : 0.0f;
+    victim_ctx_t v = { c, p };
+    float lowest = 0.0f;
+    int best_slot = tuff_pick_lowest(p->n_slots, victim_score_cb, &v, &lowest);
+    if (out_score) *out_score = (best_slot >= 0) ? lowest : 0.0f;
     return best_slot;
 }
 
@@ -598,11 +374,7 @@ static void bgfill_do(inkling2_expert_cache_t *c, const bgfill_req_t *req) {
     char *dst_dn = pool->d_down + (size_t)req->slot * pool->down_stride;
 
     if (c->host_mode == 2) {
-        stage_buf_t *st = &c->stage[c->stage_head];
-        c->stage_head = (c->stage_head + 1) % c->n_stage;
-        if (st->used) {
-            CUDA_CHECK(cudaEventSynchronize(st->done));
-        }
+        tuff_stage_buf_t *st = tuff_stage_ring_next(&c->stage);
         memcpy(st->ptr, src_gu, gu_bytes);
         memcpy(st->ptr + gu_bytes, src_dn, dn_bytes);
         if (req->has_consumer_ev) {
@@ -610,8 +382,7 @@ static void bgfill_do(inkling2_expert_cache_t *c, const bgfill_req_t *req) {
         }
         CUDA_CHECK(cudaMemcpyAsync(dst_gu, st->ptr, gu_bytes, cudaMemcpyHostToDevice, c->copy_stream));
         CUDA_CHECK(cudaMemcpyAsync(dst_dn, st->ptr + gu_bytes, dn_bytes, cudaMemcpyHostToDevice, c->copy_stream));
-        CUDA_CHECK(cudaEventRecord(st->done, c->copy_stream));
-        st->used = 1;
+        tuff_stage_buf_done(st, c->copy_stream);
     } else {
         if (req->has_consumer_ev) {
             CUDA_CHECK(cudaStreamWaitEvent(c->copy_stream, req->consumer_ev, 0));
@@ -624,26 +395,9 @@ static void bgfill_do(inkling2_expert_cache_t *c, const bgfill_req_t *req) {
     atomic_fetch_add_explicit(&pool->up_bytes, (uint64_t)(gu_bytes + dn_bytes), memory_order_relaxed);
 }
 
-static void* bgfill_thread_fn(void *arg) {
-    inkling2_expert_cache_t *c = (inkling2_expert_cache_t*)arg;
-    CUDA_CHECK(cudaSetDevice(c->cuda_device));
-
-    uint64_t seq = 0;
-    for (;;) {
-        pthread_mutex_lock(&c->bg_mtx);
-        while (!c->bg_stop && seq >= atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire)) {
-            pthread_cond_wait(&c->bg_cv, &c->bg_mtx);
-        }
-        uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire);
-        int stop = (c->bg_stop && seq >= prod);
-        pthread_mutex_unlock(&c->bg_mtx);
-        if (stop) break;
-
-        bgfill_do(c, &c->bg_q[seq % BGFILL_QUEUE]);
-        seq++;
-        atomic_store_explicit(&c->bg_done_seq, seq, memory_order_release);
-    }
-    return NULL;
+static void bgfill_cb(void *ctx, uint64_t seq) {
+    inkling2_expert_cache_t *c = (inkling2_expert_cache_t*)ctx;
+    bgfill_do(c, &c->bg_q[seq % BGFILL_QUEUE]);
 }
 
 // ---- Public API -------------------------------------------------------------------------------------------------
@@ -682,8 +436,6 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     c->cache_brake     = parse_env_int("INKLING2_CACHE_BRAKE", CACHE_BRAKE_DEFAULT);
     if (c->cache_brake < 0)   c->cache_brake = 0;
     if (c->cache_brake > 100) c->cache_brake = 100;
-
-    CUDA_CHECK(cudaGetDevice(&c->cuda_device));
 
     const size_t dim = (size_t)model->embedding_length;
     const size_t ffn = (size_t)model->expert_ffn_length;
@@ -808,14 +560,6 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     for (int i = 0; i < BGFILL_QUEUE; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&c->bg_q[i].consumer_ev, cudaEventDisableTiming));
     }
-    atomic_init(&c->bg_prod_seq, 0);
-    atomic_init(&c->bg_done_seq, 0);
-    if (pthread_mutex_init(&c->bg_mtx, NULL) != 0 || pthread_cond_init(&c->bg_cv, NULL) != 0) {
-        fprintf(stderr, "[INKLING2 CACHE] ERROR: failed to init bgfill sync primitives\n");
-        inkling2_expert_cache_free(c);
-        return NULL;
-    }
-    c->bg_sync_init = 1;
 
     size_t max_pair = 0;
     for (int p = 0; p < 2; ++p) {
@@ -828,18 +572,17 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
     const char *pin_env = getenv("INKLING2_PIN_EXPERTS");
     if (pin_env && pin_env[0] == '1' && build_pinned_store(c)) {
         c->host_mode = 1;
-    } else if (init_staging_ring(c, max_pair)) {
+    } else if (tuff_stage_ring_init(&c->stage, (const int[3]){ STAGE_RING_DEFAULT, 16, 8 }, 3, max_pair)) {
         c->host_mode = 2;
     } else {
         c->host_mode = 0;
     }
 
-    if (pthread_create(&c->bg_thread, NULL, bgfill_thread_fn, c) != 0) {
+    if (tuff_fillq_start(&c->bgq, bgfill_cb, c) != 0) {
         fprintf(stderr, "[INKLING2 CACHE] ERROR: failed to create bgfill worker thread\n");
         inkling2_expert_cache_free(c);
         return NULL;
     }
-    c->bg_running = 1;
 
     static const char *mode_name[3] = {
         "pageable (direct from mmap)",
@@ -865,30 +608,13 @@ inkling2_expert_cache_t* inkling2_expert_cache_create(const inkling2_model_t *mo
 void inkling2_expert_cache_free(inkling2_expert_cache_t *c) {
     if (!c) return;
 
-    if (c->bg_running) {
-        pthread_mutex_lock(&c->bg_mtx);
-        c->bg_stop = 1;
-        pthread_cond_broadcast(&c->bg_cv);
-        pthread_mutex_unlock(&c->bg_mtx);
-        pthread_join(c->bg_thread, NULL);
-        c->bg_running = 0;
-    }
+    tuff_fillq_stop(&c->bgq);
 
     cudaDeviceSynchronize();
     inkling2_expert_cache_print_stats(c);
 
-    for (int i = 0; i < c->n_stage; ++i) {
-        if (c->stage[i].ptr) {
-            cudaEventDestroy(c->stage[i].done);
-            cudaFreeHost(c->stage[i].ptr);
-        }
-    }
-    free(c->stage);
-
-    if (c->pin_base) {
-        cudaHostUnregister(c->pin_base);
-        munmap(c->pin_base, c->pin_bytes);
-    }
+    tuff_stage_ring_free(&c->stage);
+    tuff_pinned_store_release(&c->pin);
 
     for (int i = 0; i < BGFILL_QUEUE; ++i) {
         if (c->bg_q[i].consumer_ev) cudaEventDestroy(c->bg_q[i].consumer_ev);
@@ -905,10 +631,6 @@ void inkling2_expert_cache_free(inkling2_expert_cache_t *c) {
     }
     free(c->last_tick);
     moe_policy_free(c->pol);
-    if (c->bg_sync_init) {
-        pthread_cond_destroy(&c->bg_cv);
-        pthread_mutex_destroy(&c->bg_mtx);
-    }
     free(c);
 }
 
@@ -983,9 +705,7 @@ unsigned inkling2_expert_cache_lookup_cpu(
 
             if (pool->slot_pending[slot]) {
                 uint64_t need = pool->slot_fill_seq[slot];
-                while (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < need) {
-                    sched_yield();
-                }
+                tuff_fillq_wait(&c->bgq, need);
                 cudaError_t q = cudaEventQuery(pool->slot_ready_ev[slot]);
                 if (q == cudaSuccess) {
                     pool->slot_pending[slot] = 0;
@@ -1056,8 +776,8 @@ void inkling2_expert_cache_admit(
             continue;
         }
 
-        uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_relaxed);
-        uint64_t done = atomic_load_explicit(&c->bg_done_seq, memory_order_acquire);
+        uint64_t prod = tuff_fillq_prod(&c->bgq);
+        uint64_t done = tuff_fillq_done(&c->bgq);
         if (prod - done >= BGFILL_QUEUE) {
             pool->adm_skipped += (uint64_t)(n_miss - i);
             break;
@@ -1196,8 +916,8 @@ void inkling2_expert_cache_prefill_replan(
     cache_pool_t *pool = &c->pools[pool_id];
     if (pool->n_slots <= 0) return;
 
-    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_relaxed);
-    uint64_t done = atomic_load_explicit(&c->bg_done_seq, memory_order_acquire);
+    uint64_t prod = tuff_fillq_prod(&c->bgq);
+    uint64_t done = tuff_fillq_done(&c->bgq);
     int q_room = (prod - done < BGFILL_QUEUE) ? (int)(BGFILL_QUEUE - (prod - done)) : 0;
     if (q_room <= 0) return;
     int limit = (max_swaps < q_room) ? max_swaps : q_room;
@@ -1309,9 +1029,9 @@ void inkling2_expert_cache_host_ptrs(
     size_t gu_bytes = c->layer_gu_bytes[phys_layer];
     size_t dn_bytes = c->layer_down_bytes[phys_layer];
 
-    if (c->host_mode == 1 && c->pin_base) {
-        if (h_gu_out)   *h_gu_out   = c->pin_base + c->pin_gu_off[phys_layer]   + (size_t)expert * gu_bytes;
-        if (h_down_out) *h_down_out = c->pin_base + c->pin_down_off[phys_layer] + (size_t)expert * dn_bytes;
+    if (c->host_mode == 1 && c->pin.base) {
+        if (h_gu_out)   *h_gu_out   = c->pin.base + c->pin_gu_off[phys_layer]   + (size_t)expert * gu_bytes;
+        if (h_down_out) *h_down_out = c->pin.base + c->pin_down_off[phys_layer] + (size_t)expert * dn_bytes;
         return;
     }
 
@@ -1351,9 +1071,9 @@ void inkling2_expert_cache_print_stats(const inkling2_expert_cache_t *c) {
     uint64_t tskip = p0->adm_skipped + p1->adm_skipped;
     uint64_t tup   = up0 + up1;
 
-    double r0 = tot0 ? 100.0 * (double)p0->hits / (double)tot0 : 0.0;
-    double r1 = tot1 ? 100.0 * (double)p1->hits / (double)tot1 : 0.0;
-    double rt = ttot ? 100.0 * (double)thits / (double)ttot : 0.0;
+    double r0 = tuff_hit_pct(p0->hits, tot0);
+    double r1 = tuff_hit_pct(p1->hits, tot1);
+    double rt = tuff_hit_pct(thits, ttot);
 
     fprintf(stderr,
             "[INKLING2 CACHE] Pool0(NVFP4 %d slots): %llu lookups, %llu hits, %llu misses, hit_rate %.2f%% "
@@ -1408,10 +1128,8 @@ void inkling2_expert_cache_sync_snapshot(
     if (!c || !d_slot_of) return;
 
     // Wait for bgfill worker to finish enqueueing all async H2D uploads from previous token.
-    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire);
-    while (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < prod) {
-        sched_yield();
-    }
+    uint64_t prod = tuff_fillq_prod(&c->bgq);
+    tuff_fillq_wait(&c->bgq, prod);
 
     // Order `consumer` stream after `copy_stream` so every slot >= 0 is 100% resident before the graph runs.
     if (prod > 0) {
@@ -1518,10 +1236,7 @@ static double cache_now_ms(void) {
 }
 
 static void drain_bgfill_and_copy(inkling2_expert_cache_t *c) {
-    uint64_t prod = atomic_load_explicit(&c->bg_prod_seq, memory_order_acquire);
-    while (atomic_load_explicit(&c->bg_done_seq, memory_order_acquire) < prod) {
-        sched_yield();
-    }
+    tuff_fillq_wait(&c->bgq, tuff_fillq_prod(&c->bgq));
     if (c->copy_stream) {
         (void)cudaStreamSynchronize(c->copy_stream);
     }
@@ -1536,12 +1251,6 @@ static void drain_bgfill_and_copy(inkling2_expert_cache_t *c) {
     c->has_consumer = 0;
 }
 
-static size_t pool_keep_bytes(size_t n_slots, size_t stride, size_t gran) {
-    if (n_slots == 0 || stride == 0 || gran == 0) return 0;
-    size_t b = n_slots * stride;
-    return ((b + gran - 1) / gran) * gran;
-}
-
 size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t bytes) {
     if (!c || bytes == 0) return 0;
     const double t0 = cache_now_ms();
@@ -1550,25 +1259,10 @@ size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t by
     size_t freed = 0;
     for (int p = 0; p < 2 && freed < bytes; ++p) {
         cache_pool_t *pool = &c->pools[p];
-        if (!pool->is_vmm || pool->n_slots <= 0) continue;
+        if (!pool->sp.is_vmm || pool->n_slots <= 0) continue;
 
-        const size_t gran = pool->v_gu.gran ? pool->v_gu.gran : tuff_vmm_granularity();
-        const size_t need = bytes - freed;
-        const size_t cur_mapped = pool->v_gu.mapped_bytes + pool->v_down.mapped_bytes;
-
-        int n_new = pool->n_slots;
-        size_t gu_keep = pool->v_gu.mapped_bytes;
-        size_t dn_keep = pool->v_down.mapped_bytes;
-        size_t pool_freed = 0;
-        while (n_new > 0 && pool_freed < need) {
-            n_new--;
-            gu_keep = pool_keep_bytes((size_t)n_new, pool->gu_stride, gran);
-            dn_keep = pool_keep_bytes((size_t)n_new, pool->down_stride, gran);
-            size_t new_mapped = (gu_keep < pool->v_gu.mapped_bytes ? gu_keep : pool->v_gu.mapped_bytes)
-                              + (dn_keep < pool->v_down.mapped_bytes ? dn_keep : pool->v_down.mapped_bytes);
-            pool_freed = (cur_mapped > new_mapped) ? (cur_mapped - new_mapped) : 0;
-        }
-        if (pool_freed == 0 || n_new == pool->n_slots) continue;
+        const int n_new = tuff_slotpool_shrink_plan(&pool->sp, pool->n_slots, bytes - freed);
+        if (n_new == pool->n_slots) continue;
 
         const int old_slots = pool->n_slots;
         for (int s = n_new; s < old_slots; ++s) {
@@ -1584,14 +1278,7 @@ size_t inkling2_expert_cache_release_bytes(inkling2_expert_cache_t *c, size_t by
         pool->n_slots = n_new;
         if (n_new == 0 || pool->free_cursor >= n_new) pool->free_cursor = 0;
 
-        if (pool->v_gu.reserved > gu_keep) {
-            tuff_vrange_unmap_range(&pool->v_gu, gu_keep, pool->v_gu.reserved - gu_keep);
-        }
-        if (pool->v_down.reserved > dn_keep) {
-            tuff_vrange_unmap_range(&pool->v_down, dn_keep, pool->v_down.reserved - dn_keep);
-        }
-        const size_t after_mapped = pool->v_gu.mapped_bytes + pool->v_down.mapped_bytes;
-        const size_t actual = (cur_mapped > after_mapped) ? (cur_mapped - after_mapped) : 0;
+        const size_t actual = tuff_slotpool_shrink_apply(&pool->sp, n_new);
         freed += actual;
 
         fprintf(stderr, "[INKLING2 CACHE] shrink pool%d: %d -> %d slots (freed %.1f MiB, %.1f ms)\n",
@@ -1610,32 +1297,18 @@ void inkling2_expert_cache_regrow(inkling2_expert_cache_t *c) {
 
     for (int p = 0; p < 2; ++p) {
         cache_pool_t *pool = &c->pools[p];
-        if (!pool->is_vmm || pool->n_slots >= pool->n_slots_max) continue;
+        if (!pool->sp.is_vmm || pool->n_slots >= pool->n_slots_max) continue;
 
-        const size_t gran = pool->v_gu.gran ? pool->v_gu.gran : tuff_vmm_granularity();
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) continue;
         size_t avail = (free_b > keep_free) ? (free_b - keep_free) : 0;
 
-        while (pool->n_slots < pool->n_slots_max) {
-            int next_n = pool->n_slots + 1;
-            size_t gu_need = pool_keep_bytes((size_t)next_n, pool->gu_stride, gran);
-            size_t dn_need = pool_keep_bytes((size_t)next_n, pool->down_stride, gran);
-            size_t add_gu  = (gu_need > pool->v_gu.mapped_bytes)   ? (gu_need - pool->v_gu.mapped_bytes)   : 0;
-            size_t add_dn  = (dn_need > pool->v_down.mapped_bytes) ? (dn_need - pool->v_down.mapped_bytes) : 0;
-            if (add_gu + add_dn > avail) break;
-
-            if (tuff_vrange_map_range(&pool->v_gu, 0, (size_t)next_n * pool->gu_stride) != 0 ||
-                tuff_vrange_map_range(&pool->v_down, 0, (size_t)next_n * pool->down_stride) != 0) {
-                /* Roll back partial granule if only one succeeded cleanly? Next check stops anyway. */
-                break;
-            }
-            avail -= (add_gu + add_dn);
-            int s = pool->n_slots;
+        const int old_n = pool->n_slots;
+        pool->n_slots = tuff_slotpool_grow(&pool->sp, old_n, pool->n_slots_max, &avail);
+        for (int s = old_n; s < pool->n_slots; ++s) {
             pool->slot_key[s]     = -1;
             pool->slot_pending[s] = 0;
             pool->slot_prot[s]    = 0;
-            pool->n_slots         = next_n;
         }
     }
 
