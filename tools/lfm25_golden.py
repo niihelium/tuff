@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Golden self-regression helper for the LFM2.5 port (driven by tests/verify_lfm25_golden.sh).
+"""Golden self-regression helper for the LFM2.5 port (driven by tests/golden.sh).
 
 Pure stdlib (no numpy). Run as:  python -I tools/lfm25_golden.py <cmd> ...
 
@@ -133,7 +133,7 @@ def cmd_env_check(a):
         for b in bad:
             print(f"    {b}")
         print("    The golden is environment-specific. It must be regenerated after a FULL oracle-gate pass:\n"
-              f"      tests/verify_lfm25_golden.sh {g['mode']} --update --reason \"...\"")
+              f"      tests/golden.sh <arch> --kind tf --update --reason \"...\"")
         return 1
     return 0
 

@@ -12,8 +12,8 @@ BIN="${TUFF_BIN:-./build/tuff}"
 TARGET="${1:-all}"
 case "$TARGET" in dense|moe8|all) ;; *) echo "Usage: $0 [dense|moe8|all]" >&2; exit 2 ;; esac
 [ -x "$BIN" ] || { echo "Error: $BIN not found; build tuff first." >&2; exit 2; }
-M_DENSE="/run/media/nii/pohjola/models/unsloth/LFM2.5-1.2B-Thinking-GGUF/LFM2.5-1.2B-Thinking-Q4_K_M.gguf"
-M_MOE8="/run/media/nii/pohjola/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf"
+. tests/models.sh
+M_DENSE="$MODEL_LFM25_DENSE"; M_MOE8="$MODEL_LFM25_MOE8"
 PROMPT="Explain in a few sentences why the sky appears blue during the day but turns red at sunset, and mention the role of scattering. Then give two short examples."
 
 SCRUB=(); SCRUBBED=()
@@ -27,7 +27,7 @@ fail=0; err=0; ncase=0
 
 run_model() {  # <label> <model>
     local label="$1" model="$2" b f n why=""
-    [ -f "$model" ] || { echo "Error: model $model not found" >&2; err=1; return; }
+    MODEL_X="$model" need_model MODEL_X || return 0   # missing model: SKIP, not a pass
     for b in 1 8; do
         f="$tmp/$label.b$b"
         TUFF_TIMING=1 T "$BIN" --model "$model" -c 1024 -n 16 --temp 0 --prompt "$PROMPT" --prefill-batch $b --dump-tokens > "$f.tok" 2> "$f.tokerr"; echo $? > "$f.tokrc"
@@ -51,4 +51,5 @@ run_model() {  # <label> <model>
 [ "$TARGET" = all ] || [ "$TARGET" = moe8 ] && run_model moe8 "$M_MOE8"
 if [ "$err" -ne 0 ]; then echo "PREFILL ERROR (setup)"; exit 2; fi
 if [ "$fail" -eq 0 ] && [ "$ncase" -gt 0 ]; then echo "PREFILL PASS ($ncase models)"; exit 0; fi
+[ "$fail" -eq 0 ] && { echo "PREFILL SKIP (no model present)"; exit 0; }
 echo "PREFILL FAIL"; exit 1

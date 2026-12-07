@@ -5,7 +5,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-DEFAULT_MODEL="/run/media/nii/pohjola/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf"
+. "$SCRIPT_DIR/tests/models.sh"
+DEFAULT_MODEL="$MODEL_QWEN36"
 MODEL_PATH="${MODEL_PATH:-$DEFAULT_MODEL}"
 PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"

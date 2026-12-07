@@ -62,7 +62,7 @@ Runs isolated CUDA kernels (RMS-Norm, MMVQ, MoE Batched GEMV, Attention, GDN) in
 5 diverse domains, 2 randomized passes, $df=4$, Student's $t$ 95% Confidence Interval:
 
 ```bash
-python3 scripts/run_corpus_benchmark.py --configs "Baseline:FLAG=0" "Hypothesis:FLAG=1" --mode randomized --passes 2 -n 512 --warmup 128 --runs 1
+python3 scripts/bench.py --arm "Baseline:FLAG=0" --arm "Hypothesis:FLAG=1" --mode randomized --passes 2 -n 512 --warmup 128 --runs 1   # or --flag FLAG; per-arm BIN=/MODEL= for binary A/B
 ```
 
 ---

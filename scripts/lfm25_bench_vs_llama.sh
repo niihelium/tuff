@@ -11,19 +11,17 @@
 #   gen24 "<llama args>"     llama-completion 24B real-prompt generation (-n 256 --temp 0) over the 4 prompts
 #   prefill_llama            llama-bench -p 512 -n 0 per model (24B with $LL24_ARGS)
 #   prefill_tuff <model>     tuff wall(512-token prompt) - wall(1-token prompt), -n 1 --warmup 0 --runs 1
-# Env: OUT, TUFF_BIN, LLAMA_BIN (dir), LL24_ARGS (llama.cpp args for the best 24B config, used by gen24/prefill_llama).
+# Kept (not folded into scripts/bench.py): it benchmarks llama.cpp itself (llama-bench / llama-completion), sweeps llama.cpp flags and measures
+# prefill wall time; the tuff-only decode comparisons live in scripts/bench.py. Model paths: tests/models.sh. Env: OUT, TUFF_BIN, LLAMA_BIN (dir), LL24_ARGS (llama.cpp args for the best 24B config, used by gen24/prefill_llama).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT="${OUT:-/tmp/claude-1000/bench_final}"; mkdir -p "$OUT"
 BIN="${TUFF_BIN:-./build/tuff}"
-LB="${LLAMA_BIN:-/home/nii/workspace/llama.cpp/build/bin}"
-declare -A MODEL=(
-  [1.2B]=/run/media/nii/pohjola/models/unsloth/LFM2.5-1.2B-Thinking-GGUF/LFM2.5-1.2B-Thinking-Q4_K_M.gguf
-  [2.6B]=/run/media/nii/pohjola/models/LiquidAI/LFM2.5-2.6B/LFM2.5-2.6B-Q4_K_M.gguf
-  [8B]=/run/media/nii/pohjola/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf
-  [24B]=/run/media/nii/pohjola/models/LiquidAI/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-Q4_K_M.gguf
-)
-# prompts of lfm25_bench_moe.sh (hello = "Hello") and the 5 others of lfm25_bench_spec.sh (24B uses all 9)
+. tests/models.sh
+LB="$LLAMA_BIN"
+declare -A MODEL=([1.2B]="$MODEL_LFM25_DENSE" [2.6B]="$MODEL_LFM25_DENSE26" [8B]="$MODEL_LFM25_MOE8" [24B]="$MODEL_LFM25_MOE")
+have() { MODEL_X="${MODEL[$1]}" need_model MODEL_X; }   # missing model file: SKIP the stage, not a failure
+# prompts of the former lfm25_bench_moe.sh (hello = "Hello") and the 5 others of lfm25_bench_spec.sh (24B uses all 9)
 MOE_NAMES=(hello code history translate)
 MOE_PROMPTS=("Hello"
   "Write a Python function that parses a CSV file and computes per-column statistics, with error handling."
@@ -58,6 +56,7 @@ stage_env() {
 tps_of() { sed -n 's/.*Pipeline Generation Speed: \([0-9.]*\) +\/- \([0-9.]*\) .*/\1 \2/p' "$1" | head -1; }
 
 stage_tuff() {
+    have "$1" || return 0
     local m="$1" names prompts; names=("${MOE_NAMES[@]}"); prompts=("${MOE_PROMPTS[@]}")
     if [ "$m" = 24B ]; then names+=("${SPEC_NAMES[@]}"); prompts+=("${SPEC_PROMPTS[@]}"); fi
     for n in 128 512; do for i in "${!names[@]}"; do for mode in base spec; do
@@ -102,6 +101,7 @@ lbench() { # stage model cfgname logname -- llama-bench args...
 
 stage_llama() {
     local m="$1"
+    have "$m" || return 0
     lbench llama "$m" "ngl99" "llama_${m}_dense" -- -m "${MODEL[$m]}" -ngl 99 -p 0 -n 128,512 -r 3 -fa 0,1
 }
 
@@ -130,13 +130,14 @@ stage_gen24() {
 }
 
 stage_prefill_llama() {
-    for m in 1.2B 2.6B 8B; do lbench prefill_llama "$m" "ngl99 fa=auto" "prefill_llama_$m" -- -m "${MODEL[$m]}" -ngl 99 -p 512 -n 0 -r 3; done
+    for m in 1.2B 2.6B 8B; do have "$m" || continue; lbench prefill_llama "$m" "ngl99 fa=auto" "prefill_llama_$m" -- -m "${MODEL[$m]}" -ngl 99 -p 512 -n 0 -r 3; done
     # shellcheck disable=SC2086
     lbench prefill_llama 24B "$LL24_ARGS" prefill_llama_24B -- -m "${MODEL[24B]}" $LL24_ARGS -p 512 -n 0 -r 3
 }
 
 stage_prefill_tuff() {
     local m="$1" long=""
+    have "$m" || return 0
     while [ ${#long} -lt 2300 ]; do long+="The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "; done
     for r in 1 2 3; do for kind in short long; do
         need_idle; local p="Hello"; [ $kind = long ] && p="$long"

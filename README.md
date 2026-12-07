@@ -64,7 +64,7 @@ activation handoff, GDN recurrence and split-K gated attention. Both shapes (0.8
 ./build/tuff --model Qwen3.5-0.8B-Q8_0.gguf --prompt-file prompt.txt -c 16384 -n 128 --warmup 32 --runs 3
 ./build/qwen35-batch-bench --model <gguf> --bench 8 --steps 128 --ctx 600
 ./build/tuff --model Qwen3.5-0.8B-Q8_0.gguf --prompt "Hello" -n 32 --dump-tokens
-bash tests/qwen35/oracle.sh <gguf> 32      # G2: greedy == llama.cpp
+tests/oracle.sh qwen36                     # G2: greedy == llama.cpp (also qwen35-0.8b, qwen35-2b)
 bash tests/qwen35/g1.sh <gguf> 256 out/    # G1: logits vs the fp32 GGUF reference
 ```
 
@@ -153,7 +153,7 @@ Measurement rules:
 - `scripts/check_power_state.sh` must exit 0 (AC, uncapped power, VRAM 6001 MHz under load).
   A tok/s number is conditional on machine state: on battery this binary measures 8.09 where it
   measures 23.03 on AC, and the profile *shape* inverts.
-- Compare **paired and order-balanced** (`scripts/ab_interleaved.sh`), never against a recorded
+- Compare **paired and order-balanced** (`scripts/bench.py`, which also refuses a bad power state), never against a recorded
   number — decode drifts ~0.6–0.8%/min on a throttling laptop, so which tree runs second loads
   the result. Treat any single-change claim above ~5% as provisional until it survives an
   order-balanced re-measurement.
@@ -172,6 +172,16 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build -j8
 ./scripts/check_power_state.sh && ./build/tuff --model <model.gguf> --prompt "Hello" -n 128 --warmup 32 --runs 3
 ```
+
+Verification and benchmarking (one entry point each; model paths live only in `tests/models.sh`, a missing model is reported as SKIP):
+
+```bash
+tests/golden.sh all                         # byte-identity vs recorded goldens, every arch (--kind tf|tok; --update --reason "..." to re-record)
+tests/oracle.sh all                         # llama.cpp oracle per arch (lfm25: three-stage gate, qwen35 family: G2, qwen4/inkling2: token IDs)
+scripts/bench.py --arm "old:BIN=/a/tuff" --arm "new:BIN=/b/tuff" --model qwen36 --passes 3   # A/B: geomean ratio, 95% CI, FASTER/SLOWER/NOISE
+```
+
+Set `GPU_LOCK=<file>` to serialise GPU processes through `flock` when several jobs share the GPU.
 
 Env knobs (defaults): `TUFF_FILL_BUDGET=1`, `TUFF_MOE_WORKERS=7`, `TUFF_EXPERT_SLOTS=2500`,
 `TUFF_EXACT=0`. Spec: `--spec-draft=ngram --spec-ngram 3` (the only profitable mode).

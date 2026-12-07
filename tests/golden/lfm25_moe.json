@@ -405,23 +405,54 @@
   "0ba22197f53f900f2595a308e00b26f0d8ee9db08695d1bba5398425c4fd3436"
  ],
  "environment": {
-  "gpu_and_driver": "NVIDIA GeForce RTX 3070 Laptop GPU, 595.99.02",
+  "gpu_and_driver": "NVIDIA GeForce RTX 3070 Laptop GPU, 595.112.07",
   "nvcc": "Cuda compilation tools, release 12.4, V12.4.131",
   "cuda_architectures": "86",
   "per_thread_stream": "ON"
  },
  "provenance": {
-  "git_commit": "ce394befb2fc79f5668759aa2814f3056c638936",
+  "git_commit": "14ff5c8e46de2d95cf2b6189eda72092519e112e",
   "git_tracked_files_dirty": true,
   "git_status_porcelain": [
-   " M tests/golden/lfm25_dense.json",
-   " M tests/golden/lfm25_moe8.json"
+   " M .gitignore",
+   " M PERFORMANCE_GUIDE.md",
+   " M README.md",
+   " M run.sh",
+   " M scripts/compute_perplexity.py",
+   " M scripts/generate_flamegraph.py",
+   " M scripts/lfm25_bench_vs_llama.sh",
+   " M scripts/smoke_test.py",
+   " M scripts/verify_tolerance.sh",
+   " M tests/gen_lfm25_ref.sh",
+   " M tests/lfm25_gate_thresholds.txt",
+   " M tests/lfm25_negative_controls.sh",
+   " M tests/verify_lfm25_all.sh",
+   " M tests/verify_lfm25_prefill.sh",
+   " M tests/verify_lfm25_spec.sh",
+   " M tools/lfm25_fp64_ref.py",
+   " M tools/lfm25_gate.py",
+   " M tools/lfm25_golden.py",
+   "?? build",
+   "?? scripts/bench.py",
+   "?? tests/golden.sh",
+   "?? tests/golden/tok/",
+   "?? tests/models.sh",
+   "?? tests/oracle.sh"
   ],
-  "date_utc": "2026-10-15T22:00:05Z",
-  "reason": "Provenance refresh at clean commit ce394be (tooling committed); numerics unchanged since 18ebb70",
+  "date_utc": "2026-12-07T14:08:10Z",
+  "reason": "driver 595.99.02 -> 595.112.07; oracle PASS on refactor-w0",
   "configs_verified_identical": [
    "graph=1",
-   "graph=0"
+   "graph=0",
+   "prefetch",
+   "tf-batch4",
+   "spec-ngram",
+   "cpu-miss",
+   "upload-miss",
+   "upload-miss-prefetch",
+   "cpu-miss-noadmit",
+   "tf-batch4-cpu-miss",
+   "spec-ngram-cpu-miss"
   ]
  }
 }

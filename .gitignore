@@ -6,3 +6,4 @@ build-*/
 test_chat.md
 build-sanitize/
 __pycache__/
+/runs/

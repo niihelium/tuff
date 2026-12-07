@@ -5,7 +5,7 @@ Mirrors llama.cpp src/models/lfm2.cpp (operator RMSNorm -> ShortConv1D or GQA at
 QK-RMSNorm + NeoX RoPE -> residual -> FFN RMSNorm -> SwiGLU -> residual; final RMSNorm keyed as
 token_embd_norm; LM head tied to token_embd). Weights are dequantized with gguf-py and every
 activation is kept in float64, so the only error left is the weight quantization itself. Both
-tuff and llama.cpp are measured against this in tests/verify_lfm25_oracle.sh (stage 3).
+tuff and llama.cpp are measured against this in tests/oracle.sh (stage 3).
 
 The pass is teacher-forced: step i consumes token i of --tokens, so logit vector i lines up with
 reference token i exactly like `tuff --teacher-force ... --dump-logits` and
