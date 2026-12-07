@@ -136,3 +136,57 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1_c(
 #define MMVQ_ROWS_PER_BLOCK 4
 #endif
 
+// static: this header is included by several TUs (no -rdc).
+static __global__ void quantize_q8_1_kernel(const float * __restrict__ x, block_q8_1_c * __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    // No early return: every lane must reach the shuffles below, so out-of-range lanes
+    // contribute a neutral 0 and simply skip the store.
+    const float xi = i < n ? x[i] : 0.0f;
+    float amax = fabsf(xi);
+    float sum  = xi;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, mask, 32));
+        sum += __shfl_xor_sync(0xffffffff, sum, mask, 32);
+    }
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t)roundf(xi / d);
+    if (i >= n) return;
+    y[i / QK8_1].qs[i % QK8_1] = q;
+    if (i % QK8_1 == 0) y[i / QK8_1].ds = make_half2(__float2half(d), __float2half(sum));
+}
+
+// H7 stage 1: the same Q8_0 mat-vec over NCOLS activation vectors, reading each weight byte once.
+template <int rows_per_block, int ncols>
+__launch_bounds__(rows_per_block * 32, 1)
+__global__ void mmvq_q8_0_dense_ncols_kernel(
+        const block_q8_0 * __restrict__ w,
+        const block_q8_1_c * __restrict__ y,   // ncols activation rows, nblk blocks each
+        float * __restrict__ dst,              // ncols output rows, out_dim each
+        int out_dim, int nblk) {
+    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int tpsb = QI8_0 / vdr;
+    constexpr int blocks_per_iter = vdr * 32 / QI8_0;
+
+    const int row = blockIdx.x * rows_per_block + threadIdx.y;
+    if (row >= out_dim) return;
+
+    const block_q8_0 * __restrict__ rw = w + (size_t)row * nblk;
+    const int kqs = vdr * (threadIdx.x % tpsb);
+    float tmp[ncols];
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) tmp[c] = 0.0f;
+
+    for (int kbx = threadIdx.x / tpsb; kbx < nblk; kbx += blocks_per_iter) {
+        const block_q8_0 *bw = rw + kbx;      // one weight block, reused by every column
+#pragma unroll
+        for (int c = 0; c < ncols; ++c) {
+            tmp[c] += vec_dot_q8_0_q8_1_c(bw, y + (size_t)c * nblk + kbx, kqs);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) {
+        const float s = warp_reduce_sum_f(tmp[c]);
+        if (threadIdx.x == 0) dst[(size_t)c * out_dim + row] = s;
+    }
+}

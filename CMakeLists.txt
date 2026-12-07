@@ -33,9 +33,7 @@ endif()
 include_directories(include ${LLAMA_CPP_DIR}/include ${LLAMA_CPP_DIR}/ggml/include)
 link_directories(${LLAMA_CPP_DIR}/build/bin)
 
-option(TUFF_MODULAR_GPU "Use modular src/gpu/*.cu sources" ON)
-if(TUFF_MODULAR_GPU)
-    set(GPU_SOURCES
+set(GPU_SOURCES
         src/gpu/state.cu
         src/gpu/context.cu
         src/gpu/expert_cache.cu
@@ -53,10 +51,7 @@ if(TUFF_MODULAR_GPU)
         src/gpu/mtp.cu
         src/gpu/prefill.cu
     )
-    include_directories(src/gpu)
-else()
-    set(GPU_SOURCES src/gpu.cu)
-endif()
+include_directories(src/gpu)
 
 find_package(OpenMP REQUIRED)
 
