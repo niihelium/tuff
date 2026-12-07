@@ -34,6 +34,7 @@ static void q35_vt_shutdown(void *m) { (void)m; }
 static void* q35_vt_engine_init(void *m, int ctx) { return q35_engine_init((q35_model*)m, ctx, 1); }
 static void q35_vt_engine_free(void *e) { q35_engine_free((q35_engine*)e); }
 static void q35_vt_set_sampler(void *e, const sampler_params_t *p) { (void)e; (void)p; }
+static void q35_vt_reset(void *e) { q35_engine_reset((q35_engine*)e, 0); }
 static int32_t q35_vt_forward(void *e, int32_t token, int pos) {
     static float *logits = NULL;
     int32_t am = -1;
@@ -66,6 +67,7 @@ static const engine_vtable_t q35_engine_vtable = {
     .engine_init            = q35_vt_engine_init,
     .engine_free            = q35_vt_engine_free,
     .engine_set_sampler     = q35_vt_set_sampler,
+    .engine_reset           = q35_vt_reset,
     .engine_forward_token   = q35_vt_forward,
     .engine_forward_batch   = q35_vt_forward_batch,
     .engine_rollback        = NULL,
@@ -147,6 +149,10 @@ static void vtable_qwen_engine_set_sampler(void *engine, const sampler_params_t 
     engine_set_sampler((engine_t*)engine, params);
 }
 
+static void vtable_qwen_engine_reset(void *engine) {
+    engine_reset_context((engine_t*)engine);
+}
+
 static int32_t vtable_qwen_engine_forward_token(void *engine, int32_t token, int pos) {
     return engine_forward_token((engine_t*)engine, token, pos);
 }
@@ -179,6 +185,7 @@ static const engine_vtable_t qwen_engine_vtable = {
     .engine_init            = vtable_qwen_engine_init,
     .engine_free            = vtable_qwen_engine_free,
     .engine_set_sampler     = vtable_qwen_engine_set_sampler,
+    .engine_reset           = vtable_qwen_engine_reset,
     .engine_forward_token   = vtable_qwen_engine_forward_token,
     .engine_forward_batch   = vtable_qwen_engine_forward_batch,
     .engine_rollback        = vtable_qwen_engine_rollback,
@@ -228,6 +235,7 @@ static void qwen4_vt_shutdown(void *m) { (void)m; }
 static void* qwen4_vt_engine_init(void *m, int ctx) { return qwen4_engine_init((const qwen4_model_t*)m, ctx); }
 static void qwen4_vt_engine_free(void *e) { qwen4_engine_free((qwen4_engine_t*)e); }
 static void qwen4_vt_set_sampler(void *e, const sampler_params_t *p) { (void)e; (void)p; }
+static void qwen4_vt_reset(void *e) { qwen4_engine_reset((qwen4_engine_t*)e); }
 
 typedef struct {
     qwen4_engine_t *eng; // unused, we just use static logits buffer sized to max vocab
@@ -278,6 +286,7 @@ static const engine_vtable_t qwen4_engine_vtable = {
     .engine_init            = qwen4_vt_engine_init,
     .engine_free            = qwen4_vt_engine_free,
     .engine_set_sampler     = qwen4_vt_set_sampler,
+    .engine_reset           = qwen4_vt_reset,
     .engine_forward_token   = qwen4_vt_forward,
     .engine_forward_batch   = qwen4_vt_forward_batch,
     .engine_rollback        = qwen4_vt_rollback,

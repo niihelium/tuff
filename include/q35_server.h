@@ -1,12 +1,14 @@
 #ifndef Q35_SERVER_H
 #define Q35_SERVER_H
 
-// Backend B: Qwen3.5 dense HTTP side (request parsing, continuous-batching scheduler,
-// streaming, template/tools, sampler and logprobs).  server.c only owns the socket and
-// routes these paths here.
+// The one request path for every engine behind the vtable (request parsing, continuous-batching
+// scheduler, streaming, Qwen template/tools, sampler and logprobs).  server.c only owns the
+// socket and routes here.  Dense Qwen3.5 drives its multi-slot engine directly; every other
+// engine runs with one slot through the vtable.
 
 #include <stddef.h>
 #include "qwen35.h"
+#include "tuff_vtable.h"
 #include "tokenizer.h"
 #include "q35_json.h"
 
@@ -17,9 +19,12 @@ extern "C" {
 typedef struct q35_server q35_server;
 
 typedef struct {
-    q35_model     *model;
+    const engine_vtable_t *vt;          // vt->arch == TUFF_ARCH_QWEN35: engine is a q35_engine (n_slots >= 1)
+    void          *model;
+    void          *engine;
     tokenizer_t   *tok;
-    q35_engine    *engine;
+    gguf_context_t *gguf;
+    int            vocab;               // logits row stride
     const char    *model_name;
     const char    *system_prompt;       // NULL: no default system message
     const char    *chat_template_kwargs;// server --chat-template-kwargs, JSON text
@@ -40,6 +45,7 @@ void q35_http_tokenize(q35_server *s, int fd, const char *body, size_t len);
 void q35_http_detokenize(q35_server *s, int fd, const char *body, size_t len);
 void q35_http_apply_template(q35_server *s, int fd, const char *body, size_t len);
 void q35_http_props(q35_server *s, int fd);
+void q35_http_models(q35_server *s, int fd);
 
 #ifdef __cplusplus
 }

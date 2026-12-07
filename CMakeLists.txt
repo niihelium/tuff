@@ -64,6 +64,7 @@ set(SOURCES
     src/cupti_profiler.cu
     src/drafter.c
     src/sampler.c
+    src/qwen35/q35_sample.c
     src/engine.c
     src/qwen4_engine.c
     src/qwen4_gpu.cu
@@ -154,6 +155,19 @@ add_executable(tuff-server
     src/qwen4_engine.c
     src/qwen4_gpu.cu
     src/qwen4_cpu_expert.c
+    src/tuff_vtable.c
+    src/lfm25_model.c
+    src/lfm25_gpu.cu
+    src/lfm25_engine.c
+    src/lfm25_expert_cache.c
+    src/lfm25_cpu_expert.c
+    src/inkling2_model.c
+    src/inkling2_cpu_expert.c
+    src/inkling2_expert_cache.c
+    src/inkling2_gpu.cu
+    src/inkling2_engine.c
+    src/inkling2_dspark.cu
+    src/inkling2_spec_policy.c
     src/qwen35/qwen35_engine.c
     src/qwen35/qwen35_mk.cu
     src/qwen35/q35_json.c
@@ -275,6 +289,7 @@ add_executable(microbench-gpu
     src/cupti_profiler.cu
     src/drafter.c
     src/sampler.c
+    src/qwen35/q35_sample.c
     src/qwen_cpu_expert.c
     src/tuff_cpu_dot.c
     src/moe_policy.c
@@ -436,6 +451,7 @@ add_executable(qwen-batch-test
     src/cupti_profiler.cu
     src/drafter.c
     src/sampler.c
+    src/qwen35/q35_sample.c
     src/qwen_cpu_expert.c
     src/tuff_cpu_dot.c
     src/moe_policy.c

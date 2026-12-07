@@ -47,6 +47,8 @@ typedef struct engine_vtable {
     void*           (*engine_init)(void *model, int max_context_len);
     void            (*engine_free)(void *engine);
     void            (*engine_set_sampler)(void *engine, const sampler_params_t *params);
+    // Forget the current sequence (KV / recurrent state) so the next token is fed at position 0.
+    void            (*engine_reset)(void *engine);
 
     // Single-token greedy / sampled decode step (the inner loop call)
     int32_t         (*engine_forward_token)(void *engine, int32_t token, int pos);

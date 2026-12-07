@@ -35,12 +35,14 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86 && cmake --build build --targe
 MODEL_PATH=/path/to/model.gguf PORT=8080 ./run.sh        # builds if needed, then serves
 ```
 
-Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (ChatML,
-`"stream": true` for SSE), plus backend B's `POST /tokenize`, `POST /detokenize`, `POST /apply-template` and
-`GET /props`. Plain C11 + POSIX sockets.
+Endpoints: `GET /health`, `GET /v1/models`, `GET /props`, `POST /v1/completions`, `POST /v1/chat/completions`
+(`"stream": true` for SSE), `POST /tokenize`, `POST /detokenize`, `POST /apply-template`. Plain C11 + POSIX sockets.
 
-Backend B (Qwen3.5 dense) runs one GPU scheduler thread with `-np/--parallel N` slots and
-`-c/--ctx-size` split evenly per slot, like llama-server:
+One request path (`src/qwen35/q35_server.c`) serves every engine behind the vtable (qwen35 dense, qwen35moe,
+qwen4, LFM2.5, Inkling 2): Qwen chat template, tool-call + reasoning parsing, prefix cache, SSE and the
+llama.cpp sampling chain (`src/qwen35/q35_sample.c`, also behind the CLI's `sampler.c`). One GPU scheduler
+thread runs `-np/--parallel N` slots with `-c/--ctx-size` split evenly per slot, like llama-server. Only dense
+Qwen3.5 has a multi-slot engine; other engines run one slot (`-np > 1` is a startup error):
 
 ```bash
 ./build-srv/tuff-server --model Qwen3.5-0.8B-Q8_0.gguf --port 8097 -np 4 -c 65536 \
@@ -49,7 +51,9 @@ Backend B (Qwen3.5 dense) runs one GPU scheduler thread with `-np/--parallel N` 
 
 `--kv-unified` and `--jinja` are accepted as no-ops. Sampling implements penalties, top-k/top-p/min-p,
 temperature and seed; `logprobs`/`top_logprobs` are supported; grammar / JSON schema return 400 and
-DRY/XTC/typical/mirostat fields return `X-Tuf-Ignored`. See `QWEN35_MK_REPORT.md` for the gates and the
+DRY/XTC/typical/mirostat fields return `X-Tuf-Ignored`. Chat always renders the Qwen template: LFM2.5 and
+Inkling 2 ship different Jinja templates that the renderer cannot execute, so their chat prompts are
+ChatML-shaped (`/v1/completions` is verbatim). See `QWEN35_MK_REPORT.md` for the gates and the
 kernel-side limits that keep the server below llama.cpp at concurrency > 1.
 
 ## Qwen3.5 dense megakernel (Phase 1)
