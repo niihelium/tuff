@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the LFM2.5 oracle gate (driven by tests/verify_lfm25_oracle.sh).
+"""Checks for the LFM2.5 oracle gate (driven by tests/oracle.sh).
 
   exact      stage 1: the first N greedy tokens must be identical to the reference, cut short at
              the first step whose reference margin < --min-margin (adaptive; 0 -> skipped).

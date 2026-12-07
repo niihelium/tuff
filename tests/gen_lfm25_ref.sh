@@ -18,18 +18,19 @@ N="${N:-128}"
 PROMPT="${PROMPT:-Hello}"
 LLAMA_DIR="${LLAMA_DIR:-/home/nii/workspace/llama.cpp}"
 EXTRA_ARGS=()
+. tests/models.sh
 
 if [ "$MODE" = "dense" ]; then
-    MODEL_PATH="${MODEL_PATH:-/run/media/nii/pohjola/models/unsloth/LFM2.5-1.2B-Thinking-GGUF/LFM2.5-1.2B-Thinking-Q4_K_M.gguf}"
+    MODEL_PATH="${MODEL_PATH:-$MODEL_LFM25_DENSE}"
 elif [ "$MODE" = "dense26" ]; then
-    MODEL_PATH="${MODEL_PATH:-/run/media/nii/pohjola/models/LiquidAI/LFM2.5-2.6B/LFM2.5-2.6B-Q4_K_M.gguf}"
+    MODEL_PATH="${MODEL_PATH:-$MODEL_LFM25_DENSE26}"
 elif [ "$MODE" = "moe8" ]; then
     # LFM2.5-8B-A1B: 4.8 GiB, fully GPU-resident in llama.cpp too, so the same recipe applies.
-    MODEL_PATH="${MODEL_PATH:-/run/media/nii/pohjola/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf}"
+    MODEL_PATH="${MODEL_PATH:-$MODEL_LFM25_MOE8}"
 elif [ "$MODE" = "moe" ]; then
     # LFM2.5-24B-A2B: 13.5 GiB does not fit 8 GB, so llama.cpp keeps the expert tensors on its CPU
     # backend (--cpu-experts); trunk, router and attention stay on the GPU.
-    MODEL_PATH="${MODEL_PATH:-/run/media/nii/pohjola/models/LiquidAI/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-Q4_K_M.gguf}"
+    MODEL_PATH="${MODEL_PATH:-$MODEL_LFM25_MOE}"
     EXTRA_ARGS=(--cpu-experts)
 else
     echo "Supported modes: dense (1.2B), dense26 (2.6B), moe8 (8B-A1B), moe (24B-A2B, experts on llama.cpp's CPU)." >&2

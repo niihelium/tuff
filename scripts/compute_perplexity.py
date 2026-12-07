@@ -48,7 +48,7 @@ def main():
         text_file = sys.argv[1]
         
     n_tokens = int(os.environ.get("N_TOKENS", "64"))
-    model_path = os.environ.get("MODEL_PATH", "/run/media/nii/pohjola/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf")
+    model_path = os.environ.get("MODEL_PATH") or subprocess.run(["bash", "-c", '. "%s/../tests/models.sh"; printf %%s "$MODEL_QWEN36"' % os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True).stdout
     tuff_bin = "./build/tuff"
     
     print("=" * 65)

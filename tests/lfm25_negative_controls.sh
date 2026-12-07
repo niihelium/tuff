@@ -46,9 +46,9 @@ if [ "${#SCRUBBED[@]}" -gt 0 ]; then
     echo "WARNING: scrubbed caller environment for checks (unset): ${SCRUBBED[*]}" >&2
 fi
 
-M8="/run/media/nii/pohjola/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf"
-M24="/run/media/nii/pohjola/models/LiquidAI/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-Q4_K_M.gguf"
-REF_BIN="$SRC/build/lfm25-llama-ref"
+. "$SRC/tests/models.sh"
+M8="$MODEL_LFM25_MOE8"; M24="$MODEL_LFM25_MOE"
+REF_BIN="${REF_BIN:-${HELPER_BIN:-$SRC/build}/lfm25-llama-ref}"
 [ -x "$REF_BIN" ] || { echo "Error: $REF_BIN not found (cmake --build build --target lfm25-llama-ref)" >&2; exit 1; }
 [ -f "$TABLE" ] || { echo "Error: control table $TABLE missing" >&2; exit 1; }
 
@@ -136,15 +136,17 @@ run_check() {
     case "$chk" in
         golden:*)
             CHK_LABEL="golden-${chk#golden:}"
-            TUFF_BIN="$DIR/build/tuff" "$DIR/tests/verify_lfm25_golden.sh" "${chk#golden:}" > "$out" 2>&1; rc=$?
+            TUFF_BIN="$DIR/build/tuff" "$DIR/tests/golden.sh" "lfm25-${chk#golden:}" --kind tf > "$out" 2>&1; rc=$?
             if [ $rc -eq 0 ] && grep -q "^GOLDEN PASS" "$out"; then CHK_RES=PASS
+            elif grep -q "GOLDEN SKIP" "$out"; then CHK_RES="ERROR:model file missing (golden skipped)"
             elif grep -q "NOT comparable\|golden missing\|tuff run incomplete\|GOLDEN ERROR" "$out"; then CHK_RES="ERROR:golden check could not run cleanly (exit $rc)"
             elif [ $rc -eq 1 ] && grep -q "^GOLDEN FAIL" "$out"; then CHK_RES=FAIL
             else CHK_RES="ERROR:golden exit $rc without a verdict"; fi ;;
         oracle:*)
             CHK_LABEL="oracle-${chk#oracle:}"
-            TUFF_BIN="$DIR/build/tuff" REF_BIN="$REF_BIN" "$DIR/tests/verify_lfm25_oracle.sh" "${chk#oracle:}" > "$out" 2>&1; rc=$?
+            TUFF_BIN="$DIR/build/tuff" REF_BIN="$REF_BIN" "$DIR/tests/oracle.sh" "lfm25-${chk#oracle:}" > "$out" 2>&1; rc=$?
             if [ $rc -eq 0 ] && grep -q "ORACLE PASS" "$out"; then CHK_RES=PASS
+            elif grep -q "ORACLE SKIP" "$out"; then CHK_RES="ERROR:model file missing (oracle skipped)"
             elif [ $rc -eq 1 ] && grep -q "ORACLE FAIL" "$out"; then CHK_RES=FAIL
             else CHK_RES="ERROR:oracle exit $rc without a verdict"; fi ;;
         spec)

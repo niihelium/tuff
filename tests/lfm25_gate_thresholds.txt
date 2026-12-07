@@ -1,6 +1,6 @@
 # LFM2.5 oracle-gate thresholds - LOCKED.
 #
-# Read by tests/verify_lfm25_oracle.sh (and N / CTX by tests/verify_lfm25_golden.sh).
+# Read by tests/oracle.sh (and N / CTX by tests/golden.sh).
 # Changing a value here changes what "the gate passes" means: do it only in its own commit, with the
 # justification written in the commit message and BEFORE looking at a result it would turn from fail to pass.
 # Setting the matching environment variable to a different value makes a run EXPLORATORY

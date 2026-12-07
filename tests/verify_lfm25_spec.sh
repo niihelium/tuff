@@ -16,9 +16,8 @@ TARGET="${1:-all}"
 case "$TARGET" in dense|moe8|moe|all) ;; *) echo "Usage: $0 [dense|moe8|moe|all]" >&2; exit 2 ;; esac
 [ -x "$BIN" ] || { echo "Error: $BIN not found; build tuff first." >&2; exit 1; }
 
-M_DENSE="/run/media/nii/pohjola/models/unsloth/LFM2.5-1.2B-Thinking-GGUF/LFM2.5-1.2B-Thinking-Q4_K_M.gguf"
-M_MOE8="/run/media/nii/pohjola/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf"
-M_MOE="/run/media/nii/pohjola/models/LiquidAI/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-Q4_K_M.gguf"
+. tests/models.sh
+M_DENSE="$MODEL_LFM25_DENSE"; M_MOE8="$MODEL_LFM25_MOE8"; M_MOE="$MODEL_LFM25_MOE"
 NAMES=(fibonacci io-async json-schema quicksort sqrt2-proof repeat)
 PROMPTS=(
   "Write a Python function to compute the Fibonacci sequence using dynamic programming with memoization."
@@ -70,7 +69,7 @@ exec_model() {
 }
 run_model() {  # <label> <model>
     local label="$1" model="$2" i n p res why d_ad a_ad d_k7 a_k7 rejected=0 b
-    [ -f "$model" ] || { echo "Error: model $model not found" >&2; err=1; return; }
+    MODEL_X="$model" need_model MODEL_X || return 0   # missing model: SKIP, not a pass
     exec_model "$label" "$model"
     for i in "${!NAMES[@]}"; do
         n="${NAMES[$i]}"; p="${PROMPTS[$i]}"; b="$tmp/$label.$n"
@@ -101,4 +100,5 @@ run_model() {  # <label> <model>
 [ "$TARGET" = all ] || [ "$TARGET" = moe ] && run_model moe "$M_MOE"
 if [ "$err" -ne 0 ]; then echo "SPEC ERROR (setup)"; exit 2; fi
 if [ "$fail" -eq 0 ] && [ "$ncase" -gt 0 ]; then echo "SPEC PASS ($ncase cases)"; exit 0; fi
+[ "$fail" -eq 0 ] && { echo "SPEC SKIP (no model present)"; exit 0; }
 echo "SPEC FAIL"; exit 1

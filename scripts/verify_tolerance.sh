@@ -6,7 +6,7 @@
 # dumping the final logit vector of every generated token, then compares the two dumps with
 # scripts/verify_tolerance.py (max abs/rel difference + top-1 agreement).
 #
-# This is the SECONDARY gate. The primary gate remains scripts/verify_vs_llama.sh: a 32/32
+# This is the SECONDARY gate. The primary gate remains tests/oracle.sh (token-ID kind): a 32/32
 # token-identical greedy continuation against llama.cpp, which is the ground truth. This
 # script deliberately does not touch it.
 #
@@ -14,7 +14,7 @@
 # result is 0.0 difference and 100% top-1 agreement. That zero is the proof the harness is
 # wired up; anything else means the harness (or a kernel) is broken.
 #
-# Env overrides (same conventions as scripts/verify_vs_llama.sh):
+# Env overrides (same conventions as tests/oracle.sh (token-ID kind)):
 #   MODEL_PATH  gguf to load
 #   TUFF_BIN tuff binary (default ./build/tuff)
 #   PROMPT      prompt text
@@ -25,7 +25,8 @@
 #   MAX_REL     relative-difference threshold (default 1e-3)
 set -euo pipefail
 
-MODEL_PATH="${MODEL_PATH:-/run/media/nii/pohjola/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf}"
+. "$(dirname "${BASH_SOURCE[0]}")/../tests/models.sh"
+MODEL_PATH="${MODEL_PATH:-$MODEL_QWEN36}"
 TUFF_BIN="${TUFF_BIN:-./build/tuff}"
 PROMPT="${PROMPT:-Hello}"
 N_TOKENS="${N_TOKENS:-32}"

@@ -6,7 +6,7 @@ import sys
 import re
 
 ENGINE_PATH = os.path.join(os.path.dirname(__file__), "..", "build", "tuff")
-MODEL_PATH = "/run/media/nii/pohjola/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf"
+MODEL_PATH = os.environ.get("MODEL_PATH") or subprocess.run(["bash", "-c", '. "%s/../tests/models.sh"; printf %%s "$MODEL_QWEN36"' % os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True).stdout
 
 # PLAN.md protocol (short form for a smoke test): 2 warmup + 8 timed tokens, 3 runs.
 N_PREDICT = int(os.environ.get("TUFF_N", "8"))
