@@ -175,29 +175,6 @@ float moe_policy_score(const moe_policy_t *pol, int layer, int expert) {
     return p_ctx;
 }
 
-int moe_policy_select_victim(const moe_policy_t *pol, moe_policy_candidate_fn fn, void *ctx, int n_candidates) {
-    if (!pol || !fn || n_candidates <= 0) return -1;
-
-    int best_cand = -1;
-    float lowest_score = 1e30f;
-
-    for (int i = 0; i < n_candidates; ++i) {
-        int l = -1, e = -1;
-        if (!fn(ctx, i, &l, &e)) continue;
-
-        float s = moe_policy_score(pol, l, e);
-        if (s < lowest_score) {
-            lowest_score = s;
-            best_cand = i;
-            if (lowest_score <= 0.0f) {
-                // Cannot get lower than zero score
-                break;
-            }
-        }
-    }
-    return best_cand;
-}
-
 int moe_policy_prefetch_plan(const moe_policy_t *pol, int budget, float min_score,
                              moe_policy_resident_fn is_res_fn, void *ctx,
                              int *out_layers, int *out_experts) {
