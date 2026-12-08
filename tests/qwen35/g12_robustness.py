@@ -5,7 +5,7 @@ import httpx
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-CORPUS = json.loads((Path(__file__).resolve().parents[2] / "prompts_corpus.json").read_text())
+CORPUS = json.loads((Path(__file__).resolve().parents[2] / "tests" / "prompts_corpus.json").read_text())
 
 def chat_body(prompt, max_tokens, stream=True):
     return {"model": "local", "messages": [{"role": "user", "content": prompt}],

@@ -67,7 +67,7 @@ N = int(N); near_tie = float(near_tie)
 lock = os.environ.get("GPU_LOCK", "")
 cache_dir = os.environ["ORACLE_CACHE"]; commit = os.environ["LLAMA_COMMIT"]
 st = os.stat(model)
-corpus = json.load(open(os.path.join(root, "prompts_corpus.json")))
+corpus = json.load(open(os.path.join(root, "tests", "prompts_corpus.json")))
 prompts = [("hello", "Hello")] + [(c["id"], c["prompt"]) for c in corpus]
 
 def chat(text):

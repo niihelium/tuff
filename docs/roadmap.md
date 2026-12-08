@@ -1,19 +1,14 @@
-# Tuff — Plan
+# Roadmap
 
-Forward-looking brief. The **current state, kernels, model distribution, quantizations, cache
-logic and methodology live in `README.md`**; this file is the ledger of *what to test next* and
-the record of hypotheses still open. Measured history lives in `ITERATION_LOG.md` (one entry per
-landed iteration).
+What to build and test next, and the ledger of hypotheses: each one pre-registered with its mechanism,
+prediction, gate and kill criterion before it is tried. Measured history lives in the
+[experiment log](experiment-log.md); the current state of each model is in the [README](../README.md#models).
 
-## Where we are
+## Planned models
 
-**60.83 tok/s base / +38% over llama.cpp 43.86** same-session; spec `--spec-draft=ngram
---spec-ngram 3` **+2.2%**, `--spec-mtp` **−12.7%**. The three dominant kernels run ~91% of the
-384 GB/s bus; the single-token path is at the practical batch-1 GEMV ceiling (~103 tok/s
-roofline). The GPU idle is ~10 ms of a ~17 ms step, split between the CPU-miss wait (~4 ms) and
-the host tail (~3.7 ms), both already attacked (H10, H12) and now near their floor.
-
-**Inkling 2 Mini (`inkling2_loop`, landed at `9fbe535`):** Two-tier NVFP4/Q8_0 VRAM expert cache + host-resident `tok_embd` + AVX2 `ncols` CPU miss deduplication + 3-layer Q8_0 DSpark speculative drafter + batched `ncols` CUDA Graphs running at **45.2 tok/s** (code, K=1), **52.5–53.9 tok/s** (code, K=3), and **39.3 tok/s** (prose, K=1), lossless (`TUFF_EXACT=1` 0-diff vs `--no-spec` across K=1..3). Follow-up optimization hypotheses **H73–H81** below come from auditing sibling runtimes in `~/src` (`basalt`, `colibri`, `Strata`, `llama-modchip`, `HyperQwen`, `megakernels`).
+| Model | Architecture | Status |
+|---|---|---|
+| LFM3 (dense, 1.7B) | `lfm3`: 24 blocks alternating ShortConv (`l_cache` 7) and gated GQA attention (16/4 heads, 128-dim), some attention layers sliding-window (256), post-attention and post-FFN norms, two RoPE bases | planned: no engine yet; the LFM2.5 dense engine (ShortConv + GQA) is the starting point |
 
 ## Open levers, ranked by measured expected value
 
@@ -38,10 +33,12 @@ dim × 2 caches). Full-hit-rate (slots ≥2500) context ceiling per KV type: **F
 **128k/q4_0** (2310 slots), **256k/q3_K** (2095 slots, hit rate ~65–70% vs 71.9%). One slot =
 45/170/322/421/567 tokens for F32/q8/q4/q3/q2, so context steps should be in slot-multiples.
 
-## Hypothesis ledger (pre-register here before testing)
+## Hypothesis ledger
+
+Pre-register an entry here before testing it.
 
 Each entry: mechanism, prediction, the gate it must clear, and the kill criterion. Failures are
-recorded in `ITERATION_LOG.md` with the same rigor as successes.
+recorded in the [experiment log](experiment-log.md) with the same rigor as successes.
 
 | id | hypothesis | prediction | gate | kill |
 |---|---|---|---|---|
@@ -64,7 +61,7 @@ recorded in `ITERATION_LOG.md` with the same rigor as successes.
 | H56 | **Ampere L2 Cache Persistence Pinning** (`branch: hyp/h56-l2-persistence`) | Pin hot inter-layer buffers (`g_d_res_x`, `g_d_norm_x`, `g_d_dense_x_q8`, `g_exslots`) into a dedicated 1 MB L2 cache window using `cudaStreamSetAttribute` (`cudaStreamAttrAccessPolicyWindow`), preventing 2.4 GB weight streams from evicting recurrent/activation buffers. | Zero DRAM roundtrips for inter-layer state | Latency regression or cache thrashing |
 | H57 | **Unified 40-Layer Dynamic CUDA Graph Capture** (`branch: hyp/h57-dynamic-cuda-graphs`) | Capture the full 40-layer forward pass (Delta-Net, Attention, MoE routing) into persistent CUDA Graphs with device-resident position pointer `d_pos` and `cudaGraphExecKernelNodeSetParams`, eliminating ~1.5 ms of CPU driver launch overhead. | Eliminates ~200 launch events/token | Graph capture failure or memory corruption |
 | H58 | **Ampere `cp.async` Multi-Stage Attention KV Pipeline** (`branch: hyp/h58-async-kv-pipeline`) | Use hardware asynchronous global-to-shared copy (`cp.async` / `cuda::memcpy_async`) with circular double-buffering in `attention_kernel` to prefetch KV cache tiles directly into shared memory, hiding DRAM latency. | KV fetch latency hidden behind compute | ✅ **landed unconditionally** (+2.78% Geomean, -39.1% kernel latency, 0 spills) |
-| H60 | **Dual-Mode Stochastic Sampler Pipeline** (`docs: SAMPLER_PLAN.md`) | Implement isolated stochastic sampler (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--seed`) with zero-overhead greedy fast-path invariant (0 VRAM writes, 0 latency penalty for `temp <= 0`). | Bit-identical greedy oracle + fluent/diverse sampled completions | Any regression in greedy throughput (>0.0%) |
+| H60 | **Dual-Mode Stochastic Sampler Pipeline**  | Implement isolated stochastic sampler (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--seed`) with zero-overhead greedy fast-path invariant (0 VRAM writes, 0 latency penalty for `temp <= 0`). | Bit-identical greedy oracle + fluent/diverse sampled completions | Any regression in greedy throughput (>0.0%) |
 | H73 | **Mapped-Memory CUDA-Graph Doorbell (Single 48-Visit Graph)** (`Strata` `ink_hybrid.cuh`, `basalt` `doorbell.cuh`/`cpu_experts.cpp`, `colibri` `cuda_chain.cu`) | Replace the 48 per-layer `cudaStreamSynchronize` stalls with a `cudaHostAllocMapped` doorbell (`ring`/`ack` via `__threadfence_system()` / `cuda::atomic_ref<uint32_t, cuda::thread_scope_system>`), early `d_norm_x` hand-off so CPU pre-quantizes Q8_0 during router, conditional ring only on VRAM misses, and device-side spin+merge inside one continuous 48-visit CUDA Graph. Eliminates ~1.5–3.0 ms/step of host sync jitter (+5–12% decode). | `TUFF_EXACT=1` 0-diff across K=1..3 + watchdog abort safety + order-balanced A/B | ❌ **refuted & gated OFF (`INKLING2_DOORBELL=0` default):** `45.45` vs `48.62 tok/s` on K=3 Code (`-6.5%`), `42.60` vs `43.37 tok/s` on K=1 Prose (`-1.8%`), plus deferred post-forward `admit` misses intra-token pass 2/3 reuses and flips 1 tie token at pos 56 on Prose (`diff=15`). Cleanly retained behind `INKLING2_DOORBELL=1`. |
 | H74 | **Cost-Aware Adaptive Speculative `K` + Confidence Early-Stop + Zero-Cost Suffix Lookup** (`basalt` `DraftPolicy`+`SuffixDrafter`, `colibri` `SpecGate`+`spec_gate_pick_p`, `Strata` `SpecAdapt`, `llama-modchip` `RouteCrack 2.0`) | Learn empirical verify latency curve $T(k) = a + b(1-(15/16)^k)$ and per-confidence-bin acceptance rates online; pick $k^* = \arg\max_k E[\text{acc}(k)]/T(k)$ with early DSpark Markov stop (`may_verify`), plus O(1) Two-Zone Suffix Lookup to skip DSpark on strong repeats or extend past slot `K` for free. Auto-reaches 52–60+ tok/s on code while holding ~40+ tok/s on prose without manual `INKLING2_SPEC_K`, plus +10–35% on copy/edit/repetitive spans. | 100% lossless target verification (`TUFF_EXACT=1` 0-diff) across code + prose + copy prompts | ✅ **landed (`INKLING2_ADAPT_K=1` default, `INKLING2_ADAPT_MAX_K=4`):** `0` diff vs `--no-spec` across Code, Prose, and `-n 280` SWA wraparound; `44.02 tok/s` Code / `40.04 tok/s` Prose with zero-cost suffix hits and automatic `k=0` prose skips (fixed `INKLING2_SPEC_K=3` still peaks higher at `48.36 tok/s` on steady code due to 1.8–2.3 ms sequential DSpark overhead). |
 | H75 | **DSpark Slimming: Mapped `markov.w1` + Quantized Drafter + Markov Head Fold / 2-Bit-INT8 Vocab Screening** (`basalt` `dspark.cpp`/`head_proxy.cuh`, `Strata` `ink_dspark.cuh`, `colibri` `draft_vocab.h`) | Move DSpark `markov.w1` (~100 MiB) to `cudaHostAllocMapped` zero-copy host RAM, quantize DSpark's 3-layer block weights to NVFP4/Q4 (reclaiming ~200–250 MiB VRAM = +45–55 NVFP4 expert slots), and cut DSpark `lm_head` cost via load-time Markov fold (`[V, 256]`) + 2-bit/INT8 `DP4A` top-256 candidate screening (or frequency-pruned `DraftVocab`). Predicts DSpark latency <0.35 ms/step (unlocking K=4..6 on code) + ~50 extra hot VRAM expert slots (+3–8% end-to-end). | 100% lossless (target verifies all drafts); acceptance drop <2 pp vs Q8_0 full-vocab DSpark | open |
@@ -90,20 +87,7 @@ recorded in `ITERATION_LOG.md` with the same rigor as successes.
 
 > **Lossy / opt-in candidates observed in `~/src` (excluded from the lossless default path):** INT8 144 B/row KV cache with `__byte_perm` (`basalt` `attn.cu`, mild KLD +0.0004, strong candidate for long-context lever H72), cold tail-expert skip on loop pass 3 (`Strata` `ink_tail_skip.cuh` / `basalt` `route_tail_skip.cu`, +4–9% decode), Apple `LoopCD` contrastive decoding (`llama-modchip`, opt-in quality boost), and `w4a8` INT8 Tensor Core prefill GEMM (`Strata`).
 
-Marginal-gain discipline (iteration 50): these are all <2% levers. Measure with
-`scripts/marginal_ab.sh <FLAG=1> 4` (order-balanced, alternating). Treat any |win| <2% as
-provisional until it survives ≥4 rounds; H21/H23 are bit-identical by construction and are
-verified by the existing oracle + determinism gates rather than by an A/B.
-
-## Build & run
-
-```bash
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build -j8
-./scripts/check_power_state.sh && ./build/tuff --model <model.gguf> --prompt "Hello" -n 128 --warmup 32 --runs 3
-# marginal A/B (H21/H22/H23):
-./scripts/marginal_ab.sh TUFF_ROUTER_Q8=1 4
-```
-
-New env knobs (all default OFF): `TUFF_ROUTER_Q8=1` (H22). H21/H23 are unconditional
-bit-identical changes (no flag).
+Marginal-gain discipline: these are all <2 % levers. Measure with
+`scripts/bench.py --flag <FLAG=1> --passes 4` (paired, order-randomized). Treat any |win| <2 % as
+provisional until it survives four rounds; bit-identical changes (H21, H23) are verified by the golden
+gate rather than by an A/B.

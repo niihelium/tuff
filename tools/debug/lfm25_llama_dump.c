@@ -1,6 +1,6 @@
 // lfm25_llama_dump: decode the BOS token once in llama.cpp (single-token batch, all layers on GPU) and dump
 // EVERY graph tensor (F32/F16, contiguous) via cb_eval into <outdir>/<name>.{f32,f16}; the tensor list goes to stdout.
-// Use it to localize a numeric divergence layer by layer against a tuff per-layer dump (see wiki/lfm25/devlog.md).
+// Use it to localize a numeric divergence layer by layer against a tuff per-layer dump.
 //
 // build: gcc -O2 tools/debug/lfm25_llama_dump.c -I$LLAMA/include -I$LLAMA/ggml/include
 //            -L$LLAMA/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$LLAMA/build/bin -o lfm25_llama_dump

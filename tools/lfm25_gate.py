@@ -22,7 +22,7 @@
 Why not a long exact-match run: two correct Q8_1-activation runtimes carry different rounding
 noise (~0.1-0.2 logit RMS on LFM2.5-1.2B), and greedy decoding hits FP64 margins as small as
 0.014 within 20 tokens. Past the first such near-tie the streams fork and every later token is
-noise, so long exact parity measures luck, not correctness. See LFM25_ROADMAP.md (Gate design).
+noise, so long exact parity measures luck, not correctness. See docs/verification.md.
 """
 import argparse
 import sys

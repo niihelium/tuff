@@ -530,7 +530,7 @@ engine_t* engine_init(model_t *model, int max_seq_len) {
     eng->model = model;
     eng->max_seq_len = max_seq_len > 0 ? max_seq_len : 4096;
 
-    // All sizes below are derived from GGUF-loaded hyperparameters (PLAN.md sec.4 rule 4) —
+    // All sizes below are derived from GGUF-loaded hyperparameters (CONTRIBUTING.md: shapes come from the GGUF) —
     // no hardcoded 30/11/32/128/8192/etc.
     size_t delta_floats = (size_t)model->n_delta_layers *
                            model->ssm_n_v_heads * model->ssm_head_v_dim * model->ssm_head_k_dim;
@@ -1955,7 +1955,7 @@ int32_t engine_forward_token(engine_t *eng, int32_t token_id, int pos) {
         dump_f32("post_moe", (int)l, x, dim);
     }
 
-    // P1 determinism fix (PLAN.md §3.1): fills are still *issued* per layer (above, budget-limited
+    // P1 determinism fix (docs/experiment-log.md): fills are still *issued* per layer (above, budget-limited
     // by g_fill_budget), but they are *committed* exactly once per token, here at the token
     // boundary, after the last layer's forward work and before the next token begins. Within a
     // token the slot table seen by gpu_expert_lookup is frozen, so whether a routed expert is

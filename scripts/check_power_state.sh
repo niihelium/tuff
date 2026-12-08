@@ -2,13 +2,13 @@
 # Guard against benchmarking on a throttled machine.
 #
 # Why this exists: on 2026-08-14 a benchmark run reproduced 8.09 tok/s on the command that
-# ITERATION_LOG.md records at 21.90 tok/s. The code was identical. The laptop was on battery:
+# docs/experiment-log.md records at 21.90 tok/s. The code was identical. The laptop was on battery:
 # GPU power limit 30 W instead of 80 W, VRAM clock 405 MHz instead of 6001 MHz, CPU governor
 # `powersave`. That is a 2.7x confound, and worse, it is not a uniform slowdown — VRAM
 # bandwidth falls ~15x while host latency barely moves, so the *shape* of the profile inverts
 # and the optimization ranking derived from it would be wrong.
 #
-# Any tok/s number recorded in ITERATION_LOG.md / HONEST_BENCHMARK_REPORT.md must come from a
+# Any tok/s number recorded in docs/experiment-log.md must come from a
 # run where this script exited 0.
 #
 # Exit codes: 0 = safe to benchmark, 1 = throttled (numbers not admissible).

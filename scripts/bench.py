@@ -173,7 +173,7 @@ def main() -> int:
     p.add_argument("--flag", help="shorthand: baseline = unchanged, candidate = KEY[=VAL] (VAL default 1)")
     p.add_argument("--bin", default=os.environ.get("TUFF_BIN", str(ROOT / "build" / "tuff")))
     p.add_argument("--model", default=os.environ.get("MODEL", "qwen36"), help="path or tests/models.sh name (default qwen36)")
-    p.add_argument("--corpus", default=str(ROOT / "prompts_corpus.json"))
+    p.add_argument("--corpus", default=str(ROOT / "tests" / "prompts_corpus.json"))
     p.add_argument("--domains", type=int, default=0, help="use only the first N corpus entries")
     p.add_argument("--prompt", help="single prompt instead of the corpus (one domain)")
     p.add_argument("--prompt-repeat", type=int, default=1)

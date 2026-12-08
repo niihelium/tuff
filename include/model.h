@@ -97,7 +97,7 @@ typedef struct {
     float    rms_norm_eps;             // qwen35moe.attention.layer_norm_rms_epsilon
 
     // Derived gated delta-net dims (computed from the ssm.* hparams above,
-    // see PLAN.md sec.1 "Derived SSM dims" and llama.cpp qwen35moe.cpp load_block_trunk)
+    // see llama.cpp qwen35moe.cpp load_block_trunk)
     uint32_t ssm_head_k_dim;           // = ssm_state_size            (128)
     uint32_t ssm_head_v_dim;           // = ssm_state_size            (128)
     uint32_t ssm_n_k_heads;            // = ssm_group_count           (16)

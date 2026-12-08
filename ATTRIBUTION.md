@@ -5,7 +5,7 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
 ## 1. llama.cpp
 - **License:** MIT License — Copyright (c) 2023-2024 The ggml authors
 - **Upstream Repository:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
-- **Reference checkout:** `/home/nii/workspace/llama.cpp` @ commit `84e908c`
+- **Reference commit:** `84e908c`
 - **Ported Components:**
   - GGML quantization layout definitions (`block_q8_0`, `block_q4_K`, `block_q6_K`) from `ggml/src/ggml-common.h`.
   - Single-token autoregressive Gated Delta-Net forward pass math (`build_delta_net_autoregressive`) from `src/models/delta-net-base.cpp` and `src/models/qwen35moe.cpp`.
@@ -66,7 +66,6 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
 ## 1b. Qwen3.5-0.8B decode megakernel (sm_120 reference implementation)
 - **License:** MIT License — Copyright (c) 2025 Samuel Reeder
 - **Upstream Repository:** [samuelreeder/qwen3.5-0.8b](https://github.com/samuelreeder/qwen3.5-0.8b)
-  (read from `/home/nii/src/megakernels/qwen3.5-0.8b`)
 - **Ported Components (Phase 1, `runtime/src/qwen35/`):**
   - The persistent one-CTA-per-SM decode kernel structure, the flag-in-data activation handoff
     (`(epoch << 32) | fp32` + `ld/st.relaxed.gpu`), the fused GEMV prologue/epilogue layout, the
@@ -84,6 +83,6 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
 
 ## 2. Colibrì
 - **License:** Apache License 2.0
-- **Upstream Repository:** `/home/nii/workspace/colibri`
+- **Upstream Repository:** [JustVugg/colibri](https://github.com/JustVugg/colibri)
 - **Ported Components:**
   - LFRU cache eviction algorithms and score decay policies (`tier.h`, `expert_store.h`).

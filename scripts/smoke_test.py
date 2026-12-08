@@ -8,7 +8,7 @@ import re
 ENGINE_PATH = os.path.join(os.path.dirname(__file__), "..", "build", "tuff")
 MODEL_PATH = os.environ.get("MODEL_PATH") or subprocess.run(["bash", "-c", '. "%s/../tests/models.sh"; printf %%s "$MODEL_QWEN36"' % os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True).stdout
 
-# PLAN.md protocol (short form for a smoke test): 2 warmup + 8 timed tokens, 3 runs.
+# Measurement protocol (CONTRIBUTING.md; short form for a smoke test): 2 warmup + 8 timed tokens, 3 runs.
 N_PREDICT = int(os.environ.get("TUFF_N", "8"))
 N_WARMUP = int(os.environ.get("TUFF_WARMUP", "2"))
 N_RUNS = int(os.environ.get("TUFF_RUNS", "3"))
@@ -47,7 +47,7 @@ def run_smoke_test():
         tok_speed = float(m.group(1))
         spread = float(m.group(2))
 
-    # PLAN.md rule 1: a missing metric is a hard error, never a plausible fallback.
+    # CONTRIBUTING.md: a missing metric is a hard error, never a plausible fallback.
     if tok_speed is None:
         print("[PARSE ERROR] Raw stdout:")
         print(res.stdout)

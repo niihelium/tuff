@@ -1,8 +1,9 @@
 # Experiment Log — Tuff
 
 The record of landed iterations: hypothesis, change, measurement, verdict — confirmed and
-refuted alike. The current state and methodology live in `README.md`; the forward-looking ledger
-of open hypotheses lives in `PLAN.md`.
+refuted alike. The current state lives in the [README](../README.md), the methodology in
+[CONTRIBUTING](../CONTRIBUTING.md) and [performance](performance.md), and the forward-looking ledger of open
+hypotheses in the [roadmap](roadmap.md). Entries are history: they name the scripts and files of their time.
 
 ## Standing
 
@@ -396,6 +397,6 @@ open-ledger. What they established, in one line each:
 
 One entry per landed change: hypothesis → change → order-balanced measurement → gates → verdict.
 Failures are recorded with the same rigor as successes. Never put a speed claim in the log that
-the README's measurement protocol did not produce.
+the measurement protocol in [CONTRIBUTING](../CONTRIBUTING.md#measuring-speed) did not produce.
 
 

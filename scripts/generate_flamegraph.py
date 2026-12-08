@@ -7,12 +7,12 @@ import sys
 import re
 import math
 
-CORPUS_PATH = os.path.join(os.path.dirname(__file__), "..", "prompts_corpus.json")
+CORPUS_PATH = os.path.join(os.path.dirname(__file__), "..", "tests", "prompts_corpus.json")
 ENGINE_PATH = os.path.join(os.path.dirname(__file__), "..", "build", "tuff")
 MODEL_PATH = os.environ.get("MODEL_PATH") or subprocess.run(["bash", "-c", '. "%s/../tests/models.sh"; printf %%s "$MODEL_QWEN36"' % os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True).stdout
 
 
-def render_svg_flamegraph(tree, total_time_ms, out_path="tuff_flamegraph.svg"):
+def render_svg_flamegraph(tree, total_time_ms, out_path="runs/tuff_flamegraph.svg"):
     width = 1200
     row_height = 28
     font_size = 12
@@ -236,7 +236,8 @@ def main():
     print_tree(tree)
     print("=" * 80)
 
-    svg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tuff_flamegraph.svg"))
+    svg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "runs", "tuff_flamegraph.svg"))
+    os.makedirs(os.path.dirname(svg_path), exist_ok=True)
     render_svg_flamegraph(tree, t_tot, svg_path)
 
 

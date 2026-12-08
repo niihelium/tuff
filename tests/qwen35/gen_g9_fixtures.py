@@ -16,7 +16,7 @@ def main():
     ap.add_argument("--port", type=int, default=8096)
     ap.add_argument("--out", type=Path, default=HERE / "fixtures/g9_tokenizer.json")
     a = ap.parse_args()
-    corpus = json.loads((ROOT / "prompts_corpus.json").read_text())
+    corpus = json.loads((ROOT / "tests" / "prompts_corpus.json").read_text())
     texts = [("corpus_%d" % i, c["prompt"]) for i, c in enumerate(corpus)]
     texts += [
         ("english", "The quick brown fox jumps over the lazy dog."),

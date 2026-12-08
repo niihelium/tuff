@@ -2726,11 +2726,11 @@ static int run_job(const engine_vtable_t *vtable, void *model, job_cfg_t *cfg) {
         return 0;
     }
 
-    // Speed-measurement mode: PLAN.md sec.4 protocol — 32 warmup tokens discarded, then a
+    // Speed-measurement mode: CONTRIBUTING.md protocol — 32 warmup tokens discarded, then a
     // timed block, >=3 runs, report mean +/- spread. All diagnostics on stderr; only the
     // generated text streams to stdout, consistent with keeping stdout clean for the oracle.
     if (n_runs < 3) {
-        fprintf(stderr, "[Tuff] WARNING: --runs %d < 3; PLAN.md sec.4 requires >=3 runs "
+        fprintf(stderr, "[Tuff] WARNING: --runs %d < 3; CONTRIBUTING.md requires >=3 runs "
                         "for a reported number to be honest.\n", n_runs);
     }
 

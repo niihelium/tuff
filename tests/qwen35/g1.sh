@@ -28,7 +28,7 @@ import numpy as np
 
 model, N, out, tuf, llama, tokenize, root, near, tol = sys.argv[1:10]
 N = int(N); near = float(near); tol = float(tol)
-corpus = json.load(open(os.path.join(root, "prompts_corpus.json")))
+corpus = json.load(open(os.path.join(root, "tests", "prompts_corpus.json")))
 V = 248320
 
 def run(cmd, **kw):
