@@ -33,7 +33,7 @@ export LD_LIBRARY_PATH="$LLAMA_BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 gpu() { if [ -n "${GPU_LOCK:-}" ]; then flock "$GPU_LOCK" "$@"; else "$@"; fi; }
 mkdir -p "$ORACLE_CACHE"
 
-LFM_ARCHS=(lfm25-dense lfm25-dense26 lfm25-moe8 lfm25-moe)
+LFM_ARCHS=(lfm25-moe8 lfm25-moe)  # dense lfm25-dense/lfm25-dense26 out of all/lfm25 (models gone, not current); still runnable by name
 ALL_ARCHS=(qwen36 qwen35-0.8b qwen35-2b qwen4 inkling2 "${LFM_ARCHS[@]}")
 [ $# -eq 1 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
 TARGET="$1"

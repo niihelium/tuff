@@ -95,7 +95,7 @@ run_model() {  # <label> <model>
     done
     if [ "$rejected" -eq 0 ]; then echo "$label: no rejected draft in any k=7 run (accepted == drafted everywhere) - rollback path never exercised"; fail=1; fi
 }
-[ "$TARGET" = all ] || [ "$TARGET" = dense ] && run_model dense "$M_DENSE"
+[ "$TARGET" = dense ] && run_model dense "$M_DENSE"
 [ "$TARGET" = all ] || [ "$TARGET" = moe8 ] && run_model moe8 "$M_MOE8"
 [ "$TARGET" = all ] || [ "$TARGET" = moe ] && run_model moe "$M_MOE"
 if [ "$err" -ne 0 ]; then echo "SPEC ERROR (setup)"; exit 2; fi

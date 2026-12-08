@@ -3,7 +3,7 @@
 #
 # Usage: golden.sh <arch|all> [--kind tf|tok] [--update --reason "<why the golden may change>"]
 #   arch: qwen36 qwen4 qwen35-0.8b qwen35-2b inkling2 lfm25-dense lfm25-dense26 lfm25-moe8 lfm25-moe
-#         (lfm25 = the four lfm25-*; all = everything)
+#         (lfm25 = lfm25-moe8 + lfm25-moe; all = everything; lfm25-dense* only by name)
 #   --kind tf    only the teacher-forced goldens (qwen36, lfm25-*): 128 greedy tokens + sha256 of every logit row,
 #                tests/golden/{qwen35,lfm25_<mode>}.json, written by tools/lfm25_golden.py. Criteria unchanged from
 #                the old verify_qwen_golden.sh / verify_lfm25_golden.sh (see the long comment in git history of the latter:
@@ -30,7 +30,7 @@ PROMPT="Hello"
 CPU_MISS_DEFAULT=1     # tuff default of LFM25_CPU_MISS on the expert-cache path (must match LFM25_CPU_MISS_DEFAULT)
 TOK_N=64; TOK_CTX=1024
 CODE_PROMPT="Write a Python function that parses a CSV file and returns the average of the second column."
-LFM_ARCHS=(lfm25-dense lfm25-dense26 lfm25-moe8 lfm25-moe)
+LFM_ARCHS=(lfm25-moe8 lfm25-moe)  # dense lfm25-dense/lfm25-dense26 out of all/lfm25 (models gone, not current); still runnable by name
 ALL_ARCHS=(qwen36 qwen4 qwen35-0.8b qwen35-2b inkling2 "${LFM_ARCHS[@]}")
 
 locked() {

@@ -47,8 +47,8 @@ step() {  # <name> <cmd...>
     if [ $rc -ne 0 ]; then RES+=("FAIL (exit $rc)"); elif grep -q "^SKIP\|SKIP (" "$LOG/out"; then RES+=("PASS+SKIP"); else RES+=("PASS"); fi   # SKIP = model file missing, case not run
 }
 
-for m in dense dense26 moe8 moe; do step "golden $m" ./tests/golden.sh "lfm25-$m"; done
-for m in dense dense26 moe8 moe; do step "oracle $m" ./tests/oracle.sh "lfm25-$m"; done
+for m in moe8 moe; do step "golden $m" ./tests/golden.sh "lfm25-$m"; done
+for m in moe8 moe; do step "oracle $m" ./tests/oracle.sh "lfm25-$m"; done
 step "prefill"   ./tests/verify_lfm25_prefill.sh
 step "router8"   "$BDIR/lfm25-router-test"  "$M8"  tests/fixtures/lfm25_8b_router_cases.bin
 step "router24"  "$BDIR/lfm25-router-test"  "$M24" tests/fixtures/lfm25_24b_router_cases.bin

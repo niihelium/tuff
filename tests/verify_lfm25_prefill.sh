@@ -47,7 +47,7 @@ run_model() {  # <label> <model>
     if [ -z "$why" ]; then echo "$label: $n-token prompt, --prefill-batch 1 vs 8: tokens and logits identical (PASS)"
     else echo "$label: $n-token prompt:$why (FAIL)"; fail=1; fi
 }
-[ "$TARGET" = all ] || [ "$TARGET" = dense ] && run_model dense "$M_DENSE"
+[ "$TARGET" = dense ] && run_model dense "$M_DENSE"
 [ "$TARGET" = all ] || [ "$TARGET" = moe8 ] && run_model moe8 "$M_MOE8"
 if [ "$err" -ne 0 ]; then echo "PREFILL ERROR (setup)"; exit 2; fi
 if [ "$fail" -eq 0 ] && [ "$ncase" -gt 0 ]; then echo "PREFILL PASS ($ncase models)"; exit 0; fi
