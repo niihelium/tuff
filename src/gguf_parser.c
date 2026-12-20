@@ -214,6 +214,10 @@ static int gguf_parse_shard(const uint8_t *ptr, size_t fsize, uint32_t alignment
 }
 
 static int tuff_lazy_engram_enabled(void) {
+    // TUFF_PLE_IO=ram mirrors Strata's --ple-io ram: prefault the whole per-layer
+    // embedding table (the second GGUF shard) into page cache during warmup.
+    const char *pio = getenv("TUFF_PLE_IO");
+    if (pio && strcmp(pio, "ram") == 0) return 0;
     const char *env = getenv("TUFF_LAZY_ENGRAM");
     return !(env && strcmp(env, "0") == 0);
 }

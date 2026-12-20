@@ -33,6 +33,7 @@ typedef struct {
     int            max_gen;
     int            steps_per_launch;    // default 16
     int            reasoning_format;    // 0 = none (inline), 1 = deepseek (default)
+    int            mtp_spec;            // Qwen4 MTP speculation: 0 off, else draft depth (1..4)
 } q35_server_cfg;
 
 q35_server *q35_server_create(const q35_server_cfg *cfg);

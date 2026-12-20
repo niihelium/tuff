@@ -140,6 +140,12 @@ static float dot_row_cpu(const uint8_t *row_ptr, ggml_type_t type, const float *
         dequantize_q6_K((const block_q6_K *)row_ptr, tmp, in_dim);
     } else if (type == GGML_TYPE_Q8_0) {
         dequantize_q8_0((const block_q8_0 *)row_ptr, tmp, in_dim);
+    } else if (type == GGML_TYPE_Q2_0) {
+        dequantize_q2_0((const block_q2_0 *)row_ptr, tmp, in_dim);
+    } else if (type == GGML_TYPE_Q2_K) {
+        dequantize_q2_K((const block_q2_K *)row_ptr, tmp, in_dim);
+    } else if (type == GGML_TYPE_Q3_K) {
+        dequantize_q3_K((const block_q3_K *)row_ptr, tmp, in_dim);
     } else {
         return 0.0f;
     }
@@ -168,7 +174,9 @@ static inline int q4_q5k_fast(void) {
 
 static inline int q4_type_fast_q8k(ggml_type_t t, int exact, int q5k_fast) {
     if (exact) return 0;
-    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K || (q5k_fast && t == GGML_TYPE_Q5_K);
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K ||
+           t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q2_0 ||
+           (q5k_fast && t == GGML_TYPE_Q5_K);
 }
 
 static inline int q4_cpu_1bar(void) {

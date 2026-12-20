@@ -43,6 +43,14 @@ typedef struct {
     q4_tensor_t attn_q_norm;
     q4_tensor_t attn_k_norm;
 
+    // QSA indexer (present on full-attention layers with compress_ratio > 0)
+    q4_tensor_t ix_q_proj;
+    q4_tensor_t ix_k_proj;
+    q4_tensor_t ix_q_norm;
+    q4_tensor_t ix_k_norm;
+    uint32_t compress_ratio;
+    bool is_qsa;
+
     // Gated DeltaNet (linear attention layers)
     q4_tensor_t attn_qkv_gate;
     q4_tensor_t ssm_beta_alpha;
@@ -99,6 +107,13 @@ typedef struct {
     uint32_t ssm_time_step_rank;
     uint32_t ssm_inner_size;
 
+    // QSA / indexer metadata (qwen4exp)
+    uint32_t idx_head_count;
+    uint32_t idx_key_length;
+    uint32_t idx_top_k;
+    uint32_t idx_block;
+    uint32_t qsa_layer_count;
+
     // PLE / Engram
     uint32_t ple_ngram_size;
     uint32_t ple_heads_per_ngram;
@@ -139,6 +154,7 @@ int32_t         qwen4_engine_prefill(qwen4_engine_t *eng, const int32_t *tokens,
 int             qwen4_engine_rollback(qwen4_engine_t *eng, int n_keep);
 int             qwen4_engine_spec_step(qwen4_engine_t *eng, int32_t curr_token, int pos,
                                        int32_t *emitted_out, int *drafted_inc, int *accepted_inc);
+void            qwen4_engine_clear_draft(qwen4_engine_t *eng);
 
 #ifdef __cplusplus
 }

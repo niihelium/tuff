@@ -40,5 +40,29 @@
     "domain": "Law & Economics",
     "title": "Antitrust Law & Platform Market Economics",
     "prompt": "Analyze the intersection of antitrust law and two-sided platform economics under the Sherman Act and EU Digital Markets Act. Discuss market definition, SSNIP tests, predatory pricing standards, network effects, and structural versus behavioral remedies."
+  },
+  {
+    "id": "python_fibonacci",
+    "domain": "Code (Python)",
+    "title": "Iterative Fibonacci with Docstring",
+    "prompt": "Write a clean Python function to compute Fibonacci numbers iteratively and include a docstring and example usage."
+  },
+  {
+    "id": "cpp20_ring_buffer",
+    "domain": "Code (C++20)",
+    "title": "Lock-Free Bounded Ring Buffer",
+    "prompt": "Write a C++20 thread-safe bounded ring buffer class using std::atomic with push and pop methods."
+  },
+  {
+    "id": "rust_binary_search",
+    "domain": "Code (Rust)",
+    "title": "Binary Search with Unit Tests",
+    "prompt": "Implement binary search in Rust returning Result<usize, usize> with unit tests covering edge cases."
+  },
+  {
+    "id": "sql_cte_top3",
+    "domain": "Code (SQL)",
+    "title": "Top 3 Customers via CTE & Window",
+    "prompt": "Write a SQL query using a CTE and window function to find the top 3 customers by monthly spend."
   }
 ]

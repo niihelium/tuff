@@ -12,6 +12,9 @@ extern "C" {
 
 // Dequantization routines
 void dequantize_q8_0(const block_q8_0 *x, float *y, int64_t k);
+void dequantize_q2_0(const block_q2_0 *x, float *y, int64_t k);
+void dequantize_q2_K(const block_q2_K *x, float *y, int64_t k);
+void dequantize_q3_K(const block_q3_K *x, float *y, int64_t k);
 void dequantize_q4_K(const block_q4_K *x, float *y, int64_t k);
 void dequantize_q6_K(const block_q6_K *x, float *y, int64_t k);
 

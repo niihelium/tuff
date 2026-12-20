@@ -22,18 +22,35 @@ static char *read_all(FILE *f) {
     return b.data ? b.data : strdup("");
 }
 
-static char *render_body_json(const qj_val *body, char *err, size_t errlen) {
+static int model_is_qwen4(const gguf_context_t *g) {
+    const gguf_kv_t *a = tuff_gguf_get_kv(g, "general.architecture");
+    if (!a || a->type != GGUF_TYPE_STRING) return 0;
+    return strcmp(a->val.str, "qwen4_moe") == 0 || strcmp(a->val.str, "qwen4exp") == 0;
+}
+
+static char *render_body_json(const qj_val *body, int qwen4, char *err, size_t errlen) {
     const qj_val *messages = qj_get(body, "messages");
     if (!messages) { snprintf(err, errlen, "missing messages"); return NULL; }
     q35_msgs msgs;
     if (q35_messages_from_json(messages, &msgs, err, errlen) != 0) return NULL;
+    const qj_val *tools = qj_get(body, "tools");
+    const qj_val *tools_arr = tools && tools->type == QJ_ARR ? tools : NULL;
+    if (qwen4) {
+        q35_template_opts opts;
+        if (q35_qwen4_opts_from_request(body, NULL, &opts, err, errlen) != 0) {
+            q35_messages_free(&msgs);
+            return NULL;
+        }
+        char *p = q35_render_chat_ex(&msgs, tools_arr, &opts, Q35_TEMPLATE_QWEN4,
+                                     err, errlen);
+        q35_messages_free(&msgs);
+        return p;
+    }
     int thinking = 0, add_gen = 1;
     q35_template_kwargs(qj_get(body, "chat_template_kwargs"), &thinking, &add_gen, 0, 1);
     if (qj_get(body, "add_generation_prompt"))
         add_gen = qj_bool(qj_get(body, "add_generation_prompt"), add_gen);
-    const qj_val *tools = qj_get(body, "tools");
-    char *p = q35_render_chat(&msgs, tools && tools->type == QJ_ARR ? tools : NULL,
-                              add_gen, thinking, err, errlen);
+    char *p = q35_render_chat(&msgs, tools_arr, add_gen, thinking, err, errlen);
     q35_messages_free(&msgs);
     return p;
 }
@@ -56,12 +73,13 @@ int main(int argc, char **argv) {
     if (!g) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
     tokenizer_t *tok = tokenizer_init(g);
     if (!tok) { fprintf(stderr, "tokenizer init failed\n"); return 2; }
+    const int qwen4 = model_is_qwen4(g);
 
     char *text = strcmp(argv[2], "-") == 0 ? read_all(stdin) : NULL;
     if (text) {
         qj_val *body = qj_parse(text, strlen(text));
         char err[256] = {0};
-        char *p = body ? render_body_json(body, err, sizeof(err)) : NULL;
+        char *p = body ? render_body_json(body, qwen4, err, sizeof(err)) : NULL;
         if (!p) { fprintf(stderr, "render failed: %s\n", err); return 1; }
         fputs(p, stdout);
         free(p);
@@ -99,7 +117,7 @@ int main(int argc, char **argv) {
             continue;
         }
         char err[256] = {0};
-        char *p = body ? render_body_json(body, err, sizeof(err)) : NULL;
+        char *p = body ? render_body_json(body, qwen4, err, sizeof(err)) : NULL;
         if (!p) {
             printf("FAIL %s render: %s\n", name ? name : "?", err);
             fail++;

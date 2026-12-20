@@ -13,6 +13,7 @@
 #include "q35_toolparse.h"
 #include "q35_sample.h"
 #include "qwen35.h"
+#include "qwen4.h"
 #include "tuff_exact.h"
 
 #include <errno.h>
@@ -193,6 +194,7 @@ typedef struct q35_job {
     int      n_lp;
     int      t_start_set;
     double   t_start, t_first, t_end;
+    unsigned long long draft_n, draft_n_accepted;
 
     q35_buf  response;       // built by the GPU thread for non-streaming requests
     char    *ignored;        // X-Tuf-Ignored value (comma separated)
@@ -322,6 +324,26 @@ static void resolve_template_opts(q35_server *s, const qj_val *root,
     *add_gen = ag;
 }
 
+static int is_qwen4_arch(tuff_arch_t a) {
+    return a == TUFF_ARCH_QWEN4_MOE || a == TUFF_ARCH_QWEN4EXP_MOE;
+}
+
+static int is_qwen4_server(const q35_server *s) {
+    return s && s->cfg.vt && is_qwen4_arch(s->cfg.vt->arch);
+}
+
+static int resolve_qwen4_template_opts(q35_server *s, const qj_val *root,
+                                       q35_template_opts *opts, int *thinking, int *add_gen,
+                                       char *err, size_t errlen) {
+    if (q35_qwen4_opts_from_request(root, s ? s->default_kwargs : NULL, opts, err, errlen) != 0)
+        return -1;
+    const char *effort = NULL;
+    if (q35_qwen4_resolve_effort(opts, &effort, err, errlen) != 0) return -1;
+    if (thinking) *thinking = strcmp(effort, "off") != 0;
+    if (add_gen) *add_gen = opts->add_generation_prompt;
+    return 0;
+}
+
 static int parse_request_common(q35_server *s, const qj_val *root, q35_job *j,
                                 int chat, char *err, size_t errlen) {
     const qj_val *v;
@@ -369,7 +391,14 @@ static int parse_request_common(q35_server *s, const qj_val *root, q35_job *j,
 
     // chat_template_kwargs: server default, then request override
     int thinking = 0, add_gen = 1;
-    resolve_template_opts(s, root, &thinking, &add_gen);
+    if (is_qwen4_server(s)) {
+        q35_template_opts opts;
+        if (resolve_qwen4_template_opts(s, root, &opts, &thinking, &add_gen,
+                                        err, errlen) != 0)
+            return -1;
+    } else {
+        resolve_template_opts(s, root, &thinking, &add_gen);
+    }
     j->thinking = thinking;
     j->extract_reasoning = s->cfg.reasoning_format != 0;
 
@@ -421,12 +450,25 @@ static char *render_prompt(q35_server *s, const qj_val *root, int chat, char *er
         msgs.items[0].role = strdup("user");
         msgs.items[0].content = strdup(prompt);
     }
-    int thinking = 0, add_gen = 1;
-    resolve_template_opts(s, root, &thinking, &add_gen);
     if (chat) {
         const qj_val *tools = qj_get(root, "tools");
-        char *out = render_chat(s, &msgs, tools && tools->type == QJ_ARR ? tools : NULL,
-                                add_gen, thinking, err, errlen);
+        const qj_val *tools_arr = tools && tools->type == QJ_ARR ? tools : NULL;
+        if (is_qwen4_server(s)) {
+            q35_template_opts opts;
+            int thinking = 0, add_gen = 1;
+            if (resolve_qwen4_template_opts(s, root, &opts, &thinking, &add_gen,
+                                            err, errlen) != 0) {
+                q35_messages_free(&msgs);
+                return NULL;
+            }
+            char *out = q35_render_chat_ex(&msgs, tools_arr, &opts, Q35_TEMPLATE_QWEN4,
+                                           err, errlen);
+            q35_messages_free(&msgs);
+            return out;
+        }
+        int thinking = 0, add_gen = 1;
+        resolve_template_opts(s, root, &thinking, &add_gen);
+        char *out = render_chat(s, &msgs, tools_arr, add_gen, thinking, err, errlen);
         q35_messages_free(&msgs);
         return out;
     }
@@ -530,13 +572,15 @@ static void append_usage(q35_buf *b, q35_job *j) {
         ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,"
         "\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.2f,"
         "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_token_ms\":%.3f,"
-        "\"predicted_per_second\":%.2f}",
+        "\"predicted_per_second\":%.2f,"
+        "\"draft_n\":%llu,\"draft_n_accepted\":%llu}",
         j->n_prompt, j->n_gen, total, j->n_prompt_cached, 0,
         j->n_prompt_cached, j->n_prompt - j->n_prompt_cached, prompt_ms,
         prompt_ms / (j->n_prompt ? j->n_prompt : 1),
         j->n_prompt > 0 ? (j->n_prompt / (prompt_ms / 1000.0)) : 0.0,
         j->n_gen, gen_ms, j->n_gen ? gen_ms / j->n_gen : 0.0,
-        j->n_gen ? (j->n_gen / (gen_ms / 1000.0)) : 0.0);
+        j->n_gen ? (j->n_gen / (gen_ms / 1000.0)) : 0.0,
+        j->draft_n, j->draft_n_accepted);
 }
 
 static void build_final_response(q35_server *s, q35_job *j) {
@@ -815,9 +859,7 @@ static int eng_decode(q35_server *s, int n, const int *slots, const int *pos, co
     return argmax[0] < 0 ? -1 : 0;
 }
 
-static void emit_piece(q35_server *s, q35_job *j, q35_slot *sl) {
-    (void)sl;
-    int32_t tok = sl->pending;
+static void emit_piece(q35_server *s, q35_job *j, int32_t tok) {
     if (!j->ignore_eos && tok == s->cfg.tok->eos_id) {
         j->finish = FIN_STOP;
         return;
@@ -895,6 +937,7 @@ static int job_admit(q35_server *s, q35_job *j) {
     sl->rng = q35_rng_seed(j->samp.seed, j->slot, s->job_counter++);
     sl->need_logits = q35_sampling_needs_logits(&j->samp);
     if (reuse == 0) eng_reset(s, j->slot);
+    if (is_qwen4_server(s)) qwen4_engine_clear_draft((qwen4_engine_t *)s->cfg.engine);
     slot_reset_seq(sl, reuse);
     j->n_prompt_cached = reuse;
 
@@ -1026,6 +1069,45 @@ static void *gpu_thread_main(void *arg) {
         }
 
         if (n > 0) {
+            // Qwen4 MTP speculative decode (single greedy slot): feed the pending token
+            // through qwen4_engine_spec_step and emit the 1..(depth+1) verified tokens.
+            if (n == 1 && is_qwen4_server(s) && s->cfg.mtp_spec > 0) {
+                q35_slot *sl = &s->slots[s->d_slots[0]];
+                if (sl->busy && sl->phase == 2) {
+                    q35_job *j = sl->job;
+                    const int greedy = !sl->need_logits && !j->samp.logprobs && j->samp.temp <= 0.0f;
+                    if (greedy && sl->seq_len + 8 < s->cfg.slot_ctx) {
+                        int32_t emitted[8];
+                        int d_inc = 0, a_inc = 0;
+                        int ntok = qwen4_engine_spec_step((qwen4_engine_t *)s->cfg.engine,
+                                                          sl->pending, sl->seq_len,
+                                                          emitted, &d_inc, &a_inc);
+                        if (ntok < 1) {
+                            finish_job(s, sl, FIN_STOP);
+                        } else {
+                            if (ntok > 8) ntok = 8;
+                            j->draft_n += (unsigned long long)d_inc;
+                            j->draft_n_accepted += (unsigned long long)a_inc;
+                            // Tokens now fed into the engine: pending + emitted[0..ntok-2].
+                            int32_t old_pending = sl->pending;
+                            if (sl->seq_len < sl->seq_cap) sl->seq[sl->seq_len++] = old_pending;
+                            for (int k = 0; k < ntok - 1; ++k)
+                                if (sl->seq_len < sl->seq_cap) sl->seq[sl->seq_len++] = emitted[k];
+                            sl->pending = emitted[ntok - 1];
+                            for (int k = 0; k < ntok; ++k) {
+                                if (j->cancelled) break;
+                                if (j->n_gen == 0 && j->t_first == j->t_start) j->t_first = now_s();
+                                emit_piece(s, j, emitted[k]);
+                                if (j->finish >= 0) break;
+                            }
+                            if (j->finish >= 0) finish_job(s, sl, j->finish);
+                            else if (sl->seq_len + 1 >= s->cfg.slot_ctx) finish_job(s, sl, FIN_LENGTH);
+                            else stream_flush(s, j);
+                        }
+                        goto after_decode;
+                    }
+                }
+            }
             int32_t argmax[32];
             float *lg = any_logits ? s->logits : NULL;
             int rc = eng_decode(s, n, s->d_slots, s->d_pos, s->d_tok, argmax, lg);
@@ -1072,7 +1154,7 @@ static void *gpu_thread_main(void *arg) {
                 sl->pending = chosen;
                 if (j->n_gen == 0 && j->t_first == j->t_start) j->t_first = now_s();
 
-                emit_piece(s, j, sl);
+                emit_piece(s, j, chosen);
                 if (j->finish >= 0) {
                     // The sampled token is not fed after a stop/length finish.
                     finish_job(s, sl, j->finish);
@@ -1085,6 +1167,7 @@ static void *gpu_thread_main(void *arg) {
                 }
                 stream_flush(s, j);
             }
+        after_decode: ;
         }
 
         // Cancellations noticed after the launch.
@@ -1347,11 +1430,26 @@ void q35_http_apply_template(q35_server *s, int fd, const char *body, size_t len
         qj_free(root);
         return;
     }
-    int thinking = 0, add_gen = 1;
-    resolve_template_opts(s, root, &thinking, &add_gen);
     const qj_val *tools = qj_get(root, "tools");
-    char *prompt = render_chat(s, &msgs, tools && tools->type == QJ_ARR ? tools : NULL,
-                               add_gen, thinking, err, sizeof(err));
+    const qj_val *tools_arr = tools && tools->type == QJ_ARR ? tools : NULL;
+    char *prompt;
+    if (is_qwen4_server(s)) {
+        q35_template_opts opts;
+        int thinking = 0, add_gen = 1;
+        if (resolve_qwen4_template_opts(s, root, &opts, &thinking, &add_gen,
+                                        err, sizeof(err)) != 0) {
+            q35_messages_free(&msgs);
+            respond_error(fd, 400, err);
+            qj_free(root);
+            return;
+        }
+        prompt = q35_render_chat_ex(&msgs, tools_arr, &opts, Q35_TEMPLATE_QWEN4,
+                                    err, sizeof(err));
+    } else {
+        int thinking = 0, add_gen = 1;
+        resolve_template_opts(s, root, &thinking, &add_gen);
+        prompt = render_chat(s, &msgs, tools_arr, add_gen, thinking, err, sizeof(err));
+    }
     q35_messages_free(&msgs);
     if (!prompt) { respond_error(fd, 400, err); qj_free(root); return; }
     q35_buf b;
@@ -1368,8 +1466,9 @@ void q35_http_apply_template(q35_server *s, int fd, const char *body, size_t len
 void q35_http_props(q35_server *s, int fd) {
     q35_buf b;
     q35_buf_init(&b);
-    q35_buf_appendf(&b, "{\"n_ctx\":%d,\"total_slots\":%d,\"chat_template\":\"qwen35\",\"model\":",
-                    s->cfg.slot_ctx, s->cfg.n_slots);
+    q35_buf_appendf(&b, "{\"n_ctx\":%d,\"total_slots\":%d,\"chat_template\":\"%s\",\"model\":",
+                    s->cfg.slot_ctx, s->cfg.n_slots,
+                    is_qwen4_server(s) ? "qwen4" : "qwen35");
     jesc(&b, s->cfg.model_name ? s->cfg.model_name : "");
     q35_buf_append_str(&b, "}");
     respond_json_q(fd, 200, "OK", &b);

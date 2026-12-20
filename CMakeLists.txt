@@ -311,7 +311,10 @@ target_link_libraries(microbench-gpu PRIVATE CUDA::cudart CUDA::cuda_driver CUDA
 # LFM2.5 oracle: reproducible llama.cpp reference generator (tests/gen_lfm25_ref.sh,
 # tests/verify_lfm25_oracle.sh). Single-token decode on GPU, mirroring tuff's decode path.
 add_executable(lfm25-llama-ref tools/lfm25_llama_ref.c)
-target_compile_options(lfm25-llama-ref PRIVATE -g -O2 -Wall -Wextra -Werror)
+# llama.cpp's newer API marks the legacy llama_decode/llama_batch_get_one helpers
+# deprecated; this reference oracle still uses them. Keep the code unchanged and
+# silence the hard error instead of breaking the default "all" build.
+target_compile_options(lfm25-llama-ref PRIVATE -g -O2 -Wall -Wextra -Werror -Wno-error=deprecated-declarations)
 set_target_properties(lfm25-llama-ref PROPERTIES
     LINK_FLAGS "-Wl,--disable-new-dtags"
     INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
@@ -499,6 +502,25 @@ target_compile_options(inkling2-kvq-test PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${TUFF_CUDA_STREAM_FLAG}>
 )
 target_link_libraries(inkling2-kvq-test PRIVATE CUDA::cudart)
+
+# Qwen4 GSQ-RCO quant parity test (CPU): Q2_0 / Q2_K / Q3_K dequant + AVX2 q8_K dots.
+add_executable(qwen4-quant-test
+    src/cpu_ops.c
+    tests/test_qwen4_quant.c
+)
+target_include_directories(qwen4-quant-test PRIVATE include)
+target_compile_options(qwen4-quant-test PRIVATE -g -O2 -Wall -Wextra -march=native -mfma -mavx2 -mf16c)
+target_link_libraries(qwen4-quant-test PRIVATE OpenMP::OpenMP_C m)
+
+# Qwen4 QSA indexer/scoring/selection parity test (CPU reference vs GPU kernels).
+add_executable(qwen4-qsa-test
+    tests/test_qwen4_qsa.cu
+)
+target_include_directories(qwen4-qsa-test PRIVATE include)
+target_compile_options(qwen4-qsa-test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${TUFF_CUDA_STREAM_FLAG}>
+)
+target_link_libraries(qwen4-qsa-test PRIVATE CUDA::cudart m)
 
 
 

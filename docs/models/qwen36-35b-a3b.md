@@ -1,4 +1,6 @@
-# Qwen3.6-35B-A3B
+# Qwen3.6-35B-A3B *(Deprecated — 2026-12-20)*
+
+> **Deprecated:** `Qwen3.6-35B-A3B` is deprecated in favor of `Qwen4-35B-A3B`. Local 35B weights have been removed; source code is intentionally kept as dead code while it still compiles, and will be removed if future updates break its build.
 
 | | |
 |---|---|

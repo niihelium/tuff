@@ -86,3 +86,105 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
 - **Upstream Repository:** [JustVugg/colibri](https://github.com/JustVugg/colibri)
 - **Ported Components:**
   - LFRU cache eviction algorithms and score decay policies (`tier.h`, `expert_store.h`).
+
+## 3. Strata — GSQ-RCO Q2_0 / Q2_K / Q3_K quant support for Qwen4
+- **License:** MIT License — Copyright (c) 2026 Niko1221 and the Strata contributors;
+  portions derived from ggml / llama.cpp, MIT License, Copyright (c) 2023-2026 The ggml authors
+  (`engine/third_party/ggml/LICENSE`).
+- **Upstream checkout:** `/home/nii/src/Strata` (GSQ-RCO Q3_K support, Dec 2026 checkout).
+- **Reference files / functions:**
+  - `engine/include/strata/quant/strata-quant-common.h`: `QK2_0` / `block_q2_0`
+    (64 values, 18 bytes, sequential 2-bit codes mapped `{0,1,2,3} -> {-1,0,+1,+2}`),
+    `block_q2_K` (256 values, 84 bytes), `block_q3_K` (256 values, 110 bytes).
+  - `engine/include/strata/quant/types.hpp` + `engine/src/quant/types.cpp`: GGUF type ids
+    `Q2_K = 10`, `Q3_K = 11`, `Q2_0 = 42` and their block geometry.
+  - `engine/src/quant/dequant.cpp`: `dequant_q2_0`, `dequant_q2_K`, `dequant_q3_K`
+    (the K-quant decoders follow ggml's `dequantize_row_*`, llama.cpp pin
+    `3cf03257f219afbe7334045ff7c6a06ac68c627d`).
+  - `engine/src/quant/x86/x86_dots.inc`: AVX2 `dot_q2_K_q8_K` and `dot_q3_K_q8_K`;
+    `engine/src/quant/x86/x86_helpers.inc`: `get_scale_shuffle_q3k` (ggml AVX2 branch).
+  - `engine/src/quant/dot_generic.cpp`: `dot_q2_0_q8_0_generic` code mapping (adapted to
+    tuff's Q8_K activation path).
+- **Ported / adapted into Tuff:**
+  - `include/ggml_types.h`: `block_q2_0` (`QK2_0=64`, 18 B), `block_q2_K` (84 B),
+    `block_q3_K` (110 B), `GGML_TYPE_Q2_0 = 42`, and type-traits entries.
+  - `src/cpu_ops.c`: `dequantize_q2_0`, `dequantize_q2_K`, `dequantize_q3_K`;
+    `cpu_vec_dot_q2_K_q8_K`, `cpu_vec_dot_q3_K_q8_K` (AVX2, plus
+    `cpu_get_scale_shuffle_q3k`), `cpu_vec_dot_q2_0_q8_K`; multi-column adapters;
+    `dequantize_row` dispatch.
+  - `src/qwen4_gpu.cu`: device helpers `d_dot_q2_0`, `d_dot_q2k`, `d_dot_q3k`,
+    `d_q3k_unpack_scales`; grouped-MoE branches in `d_quant_tile_accum`; per-token and
+    grouped kernel dispatch; Tensor-Core prefill/selftest wiring.
+  - `src/tuff_prefill_gemm.cu`: `RawW` fetch/store dequantize-to-fp16 specializations and
+    dispatch for `GGML_TYPE_Q2_0`, `GGML_TYPE_Q2_K`, `GGML_TYPE_Q3_K`.
+  - `src/qwen4_engine.c`, `src/qwen4_cpu_expert.c`: CPU fallback dequant/dot paths.
+- **QSA / indexer sparse attention (ported/adapted):**
+  - Upstream checkout commit: `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2`
+    (`/home/nii/src/Strata`, Dec 2026); Strata is MIT, Copyright (c) 2026 Niko1221
+    and the Strata contributors, with portions derived from ggml/llama.cpp (MIT,
+    Copyright (c) 2023-2026 The ggml authors).
+  - **Math/spec references read:**
+    - `engine/tests/q4lite/q4_attn_ref.py`: `attn_ref` (complete 4-token group
+      mean + RMSNorm + partial NeoX RoPE at the group's first position, per-head
+      ReLU indexer score, top-512 groups + unfinished tail, causal token list,
+      GQA softmax and sigmoid output gate).
+    - `engine/src/q4lite/q4_attn.cu`: `steps_kernel` / `upload_steps`
+      (HF selection width `min(n_kv, top_k + n_kv % idx_block)`),
+      `attn_run` (append keys before querying; per-query block selection and
+      attention), `split_idx_kernel` (indexer q/k projection split layout).
+    - `engine/include/strata/core/geometry.hpp` and
+      `engine/include/strata/kernels/qsa.hpp`: Qwen4 geometry (4 indexer heads,
+      128 dims, block 4, top-k 2048 cells, 64 rotated dims, theta 1e7, eps
+      1e-6), step-record layout and selection/tie semantics.
+    - `engine/include/strata/kernels/qsa_select.hpp` and
+      `engine/src/kernels/cuda/native_qsa_indexer.hpp` /
+      `native_qsa_indexer.cu`: indexer key append/pooling contract (raw keys,
+      4-token mean, block-first-position RoPE), and
+      `engine/src/kernels/cuda/native_qsa_score.cu`: block score contract
+      (ReLU per head summed, completed blocks, positive common score scale
+      omitted from selection).
+    - `engine/third_party/strata-gguf-py/converter/conversion/qwen4exp.py`:
+      GGUF tensor mapping (`indexer.q_proj` / `k_proj` split from
+      `index_qk_proj`, `q_norm` / `k_norm` zero-centred gammas, compress ratio
+      metadata).
+  - **Ported/adapted directly into Tuff (`include/qwen4_qsa.cuh`, used by
+    `src/qwen4_gpu.cu`):**
+    - `qsa_order_key` from `src/kernels/cuda/qsa.cu` / `qsa_select.cu`
+      (`order_key`: total order over f32, -0.0 == +0.0, NaNs lowest).
+    - `k_qsa_block_scores` from `src/kernels/cuda/qsa_select.cu`
+      (`block_scores_kernel`): one warp per (query, block), `float4` key/query
+      loads, one warp-shuffle dot per indexer head, per-head ReLU summed.
+    - `k_qsa_block_topk` from `src/kernels/cuda/qsa_select.cu`
+      (`block_topk_kernel`): 4-pass 8-bit radix threshold select over block
+      scores, exact tie rule (lowest block index first), ascending cell ids,
+      plus the incomplete tail; Tuff returns the identity when
+      `n_kv <= 2051` (handled inside the attention kernel).
+    - `k_qsa_indexer_append` / `k_qsa_ix_q_norm_rope` adapted from
+      `src/kernels/cuda/qsa.cu` (`indexer_key_append_kernel`) and
+      `native_qsa_indexer.cu` (`append_body` / `pooled_value`): raw 128-dim
+      keys, 4-cell mean, RMSNorm with the GGUF `k_norm` gamma (the GGUF already
+      stores `1 + w`), partial NeoX RoPE on the first 64 dims at the block's
+      first position; query RMSNorm + partial RoPE at token position.
+    - `k_qsa_attn_split`, `k_qsa_attn_row`, `k_qsa_attn_row_shared`,
+      `k_qsa_attn_split_shared`: Tuff-original GQA sparse attention kernels
+      (q8_0 and fp16 KV cache, causal selected-cell lists, online softmax,
+      sigmoid gate), using the existing `k_attn_sdpa_combine` merge for the
+      split decode path. Only the QSA reference math and indexer/selection
+      kernels above are ported from Strata; Strata's FlashNext TF32/INT8/FP8
+      tensor-core prefill kernels, ward/LSA clustering, KV streaming/seal-kv
+      formats, paged pools and CUDA-graph step-buffer machinery are not
+      copied.
+  - **Tuff integration (`src/qwen4_engine.c`, `src/qwen4_gpu.cu`,
+    `include/qwen4.h`, `include/qwen4_qsa.cuh`):** GGUF metadata/tensor binding
+    (`compress_ratios`, `attention.indexer.*`, `blk.N.indexer.{q_proj,k_proj,
+    q_norm,k_norm}`), BF16 indexer projections on the existing GEMV / prefill
+    GEMM paths, per-layer f32 pooled-key cache and raw tail, chunked prefill
+    and decode/MTP integration, CUDA-graph-capturable device-position kernels,
+    `TUFF_QWEN4_QSA=0` dense-GQA fallback, and `tests/test_qwen4_qsa.cu`.
+- **Independent Tuff work (no Strata code copied):** BF16 `ple_conv1d` decode fix (GSQ-RCO
+  stores `blk.1.ple_conv1d.weight` as BF16 where the earlier Q4_K_XL file used F16), BF16/F16
+  `host_dequant_row`, split-shard ngram symlink loading, `--kv-quant int8/q8_0` wiring for
+  Qwen4, MTP checkpoint/prefill decoupling, server MTP path, and the parity tests
+  `tests/test_qwen4_quant.c` and `qwen4_gpu_quant_selftest()`. The QSA
+  shared-memory tiled prefill/split attention kernels and the CPU-vs-GPU
+  parity test are Tuff-original.

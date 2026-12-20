@@ -40,6 +40,8 @@ typedef enum {
     GGML_TYPE_F64     = 28,
     GGML_TYPE_BF16    = 30,
     GGML_TYPE_NVFP4   = 40,
+    GGML_TYPE_Q1_0    = 41,
+    GGML_TYPE_Q2_0    = 42,
     GGML_TYPE_COUNT
 } ggml_type_t;
 
@@ -68,6 +70,32 @@ typedef struct {
     uint8_t  qs[QK_K / 2];
 } block_q5_K;
 GGML_STATIC_ASSERT(sizeof(block_q5_K) == 176, "wrong q5_K block size/padding");
+
+// block_q2_0: block size 64, 18 bytes (Strata Q2_0 layout, GSQ-RCO)
+#define QK2_0 64
+typedef struct {
+    uint16_t d;              // fp16 delta
+    uint8_t  qs[QK2_0 / 4];  // 16 bytes = 64 two-bit quants, 4 sequential values per byte
+} block_q2_0;
+GGML_STATIC_ASSERT(sizeof(block_q2_0) == 18, "wrong q2_0 block size/padding");
+
+// block_q2_K: block size 256, 84 bytes
+typedef struct {
+    uint8_t  scales[QK_K / 16]; // 16 bytes: low nibble scale, high nibble min
+    uint8_t  qs[QK_K / 4];      // 64 bytes = 256 two-bit quants
+    uint16_t d;                 // fp16 super-block scale
+    uint16_t dmin;              // fp16 super-block min
+} block_q2_K;
+GGML_STATIC_ASSERT(sizeof(block_q2_K) == 84, "wrong q2_K block size/padding");
+
+// block_q3_K: block size 256, 110 bytes
+typedef struct {
+    uint8_t  hmask[QK_K / 8];   // 32 bytes: high bit of the 3-bit quant
+    uint8_t  qs[QK_K / 4];      // 64 bytes: low 2 bits
+    uint8_t  scales[12];        // 12 bytes: 16 packed 6-bit scales
+    uint16_t d;                 // fp16 super-block scale
+} block_q3_K;
+GGML_STATIC_ASSERT(sizeof(block_q3_K) == 110, "wrong q3_K block size/padding");
 
 #define QK_IQ4_NL 32
 typedef struct {
@@ -107,6 +135,8 @@ static inline const ggml_type_traits_t *ggml_get_type_traits(ggml_type_t type) {
     static const ggml_type_traits_t t_f32   = { "f32",   1,        sizeof(float),       false };
     static const ggml_type_traits_t t_f16   = { "f16",   1,        sizeof(uint16_t),    false };
     static const ggml_type_traits_t t_q8_0  = { "q8_0",  QK8_0,    sizeof(block_q8_0),  true  };
+    static const ggml_type_traits_t t_q2_K  = { "q2_K",  QK_K,     sizeof(block_q2_K),  true  };
+    static const ggml_type_traits_t t_q3_K  = { "q3_K",  QK_K,     sizeof(block_q3_K),  true  };
     static const ggml_type_traits_t t_q4_k   = { "q4_K",   QK_K,      sizeof(block_q4_K),   true  };
     static const ggml_type_traits_t t_q5_k   = { "q5_K",   QK_K,      sizeof(block_q5_K),   true  };
     static const ggml_type_traits_t t_q6_k   = { "q6_K",   QK_K,      sizeof(block_q6_K),   true  };
@@ -117,11 +147,14 @@ static inline const ggml_type_traits_t *ggml_get_type_traits(ggml_type_t type) {
     static const ggml_type_traits_t t_i64   = { "i64",   1,        sizeof(int64_t),     false };
     static const ggml_type_traits_t t_bf16  = { "bf16",  1,        sizeof(uint16_t),    false };
     static const ggml_type_traits_t t_nvfp4 = { "nvfp4", QK_NVFP4, sizeof(block_nvfp4), true  };
+    static const ggml_type_traits_t t_q2_0  = { "q2_0",  QK2_0,   sizeof(block_q2_0),  true  };
 
     switch (type) {
         case GGML_TYPE_F32:   return &t_f32;
         case GGML_TYPE_F16:   return &t_f16;
         case GGML_TYPE_Q8_0:  return &t_q8_0;
+        case GGML_TYPE_Q2_K:  return &t_q2_K;
+        case GGML_TYPE_Q3_K:  return &t_q3_K;
         case GGML_TYPE_Q4_K:   return &t_q4_k;
         case GGML_TYPE_Q5_K:   return &t_q5_k;
         case GGML_TYPE_Q6_K:   return &t_q6_k;
@@ -132,6 +165,7 @@ static inline const ggml_type_traits_t *ggml_get_type_traits(ggml_type_t type) {
         case GGML_TYPE_I64:   return &t_i64;
         case GGML_TYPE_BF16:  return &t_bf16;
         case GGML_TYPE_NVFP4: return &t_nvfp4;
+        case GGML_TYPE_Q2_0:  return &t_q2_0;
         default:              return NULL;
     }
 }

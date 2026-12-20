@@ -56,6 +56,11 @@ void qwen4_cpu_eval_misses_batch(
 
 void qwen4_cpu_pool_shutdown(void);
 
+// Synthetic GPU parity self-test for the Q2_0 / Q2_K / Q3_K kernels added for
+// GSQ-RCO Q3_K (row dot, grouped MoE, Tensor-Core prefill GEMM + MoE GEMM).
+// Returns 0 on full pass, non-zero on any mismatch.
+int qwen4_gpu_quant_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif

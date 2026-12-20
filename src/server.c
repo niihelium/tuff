@@ -377,6 +377,9 @@ static void print_usage(const char *prog) {
         "  --chat-template-kwargs J   default template kwargs, e.g. '{\"enable_thinking\":true}'\n"
         "  --reasoning-format F       deepseek (default) | none\n"
         "  --steps-per-launch <n>     max decode launches between admissions (default 16)\n"
+        "  --kv-quant <m>             KV cache quant: f32, q8_0/int8, q4_0 (default fp16 here)\n"
+        "  --ple-io <m>               PLE/ngram table I/O: lazy (default), mmap, ram\n"
+        "  --spec-mtp, --spec <N>     enable Qwen4 MTP speculation (N drafts 1..4)\n"
         "  --kv-unified, --jinja      accepted as no-ops\n"
         "\n"
         "Endpoints:\n"
@@ -406,6 +409,9 @@ int main(int argc, char **argv) {
     const char *chat_template_kwargs = NULL;
     int reasoning_format = 1;
     int steps_per_launch = 16;
+    int kv_quant = -1;
+    const char *ple_io = NULL;
+    int spec_n = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -434,6 +440,26 @@ int main(int argc, char **argv) {
             reasoning_format = (strcmp(f, "none") == 0) ? 0 : 1;
         } else if (strcmp(argv[i], "--steps-per-launch") == 0 && i + 1 < argc) {
             steps_per_launch = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "--kv-quant") == 0 || strcmp(argv[i], "--kv") == 0) && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (strcmp(v, "f32") == 0 || strcmp(v, "fp32") == 0 || strcmp(v, "fp16") == 0) kv_quant = 0;
+            else if (strcmp(v, "q8_0") == 0 || strcmp(v, "q8") == 0 || strcmp(v, "int8") == 0) kv_quant = 1;
+            else if (strcmp(v, "q4_0") == 0 || strcmp(v, "q4") == 0) kv_quant = 2;
+            else { fprintf(stderr, "Error: --kv-quant must be f32/fp16, q8_0/int8, or q4_0 (got '%s')\n", v); return 2; }
+        } else if (strcmp(argv[i], "--ple-io") == 0 && i + 1 < argc) {
+            ple_io = argv[++i];
+            if (strcmp(ple_io, "ram") != 0 && strcmp(ple_io, "mmap") != 0 && strcmp(ple_io, "lazy") != 0) {
+                fprintf(stderr, "Error: --ple-io must be ram, mmap, or lazy (got '%s')\n", ple_io);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--spec-mtp") == 0) {
+            spec_n = 1;
+        } else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
+            spec_n = atoi(argv[++i]);
+            if (spec_n < 1 || spec_n > 4) {
+                fprintf(stderr, "Error: --spec must be between 1 and 4 (got %d)\n", spec_n);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--kv-unified") == 0 || strcmp(argv[i], "--jinja") == 0 ||
                    strcmp(argv[i], "--no-kv-unified") == 0 || strcmp(argv[i], "--no-jinja") == 0) {
             // accepted as no-ops, matching llama-server defaults
@@ -457,6 +483,16 @@ int main(int argc, char **argv) {
     if (parallel < 1 || parallel > 32) { fprintf(stderr, "Error: --parallel must be 1..32\n"); return 2; }
 
     signal(SIGPIPE, SIG_IGN);
+
+    if (kv_quant >= 0) setenv("TUFF_QWEN4_Q8KV", kv_quant == 1 ? "1" : "0", 1);
+    if (ple_io) setenv("TUFF_PLE_IO", strcmp(ple_io, "ram") == 0 ? "ram" : "mmap", 1);
+    if (spec_n > 0) {
+        char nb[16];
+        snprintf(nb, sizeof(nb), "%d", spec_n);
+        setenv("TUFF_QWEN4_MTP", "1", 1);
+        setenv("TUFF_QWEN4_CKPTS", "1", 1);
+        setenv("TUFF_QWEN4_SPEC", nb, 1);
+    }
 
     fprintf(stderr, "[tuff-server] TUFF_EXACT=%d (%s)\n", tuff_exact(),
             tuff_exact() ? "bit-exact reference kernels" : "fast paths permitted");
@@ -515,6 +551,7 @@ int main(int argc, char **argv) {
     cfg.max_gen = max_gen;
     cfg.steps_per_launch = steps_per_launch;
     cfg.reasoning_format = reasoning_format;
+    cfg.mtp_spec = spec_n;
     q35_server *srv = q35_server_create(&cfg);
     if (!srv) { fprintf(stderr, "[tuff-server] scheduler init failed\n"); return 1; }
 

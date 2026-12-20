@@ -109,6 +109,9 @@ static inline size_t tpg_row_bytes(int w_type, int in_dim) {
     switch (w_type) {
         case GGML_TYPE_F32:   return (size_t)in_dim * sizeof(float);
         case GGML_TYPE_Q8_0:  return (size_t)(in_dim / QK8_0) * sizeof(block_q8_0);
+        case GGML_TYPE_Q2_0:  return (size_t)(in_dim / QK2_0) * sizeof(block_q2_0);
+        case GGML_TYPE_Q2_K:  return (size_t)(in_dim / QK_K) * sizeof(block_q2_K);
+        case GGML_TYPE_Q3_K:  return (size_t)(in_dim / QK_K) * sizeof(block_q3_K);
         case GGML_TYPE_Q4_K:  return (size_t)(in_dim / QK_K) * sizeof(block_q4_K);
         case GGML_TYPE_Q5_K:  return (size_t)(in_dim / QK_K) * sizeof(block_q5_K);
         case GGML_TYPE_Q6_K:  return (size_t)(in_dim / QK_K) * sizeof(block_q6_K);
@@ -211,6 +214,23 @@ struct RawW<GGML_TYPE_NVFP4> {
     uint32_t q0, q1;
     uint8_t  d;
     uint8_t  hi;
+};
+
+// New GSQ-RCO types: fetch dequantizes the 8 weights into f32 registers; store
+// packs them to fp16 in the swizzled SMEM tile exactly like the F32 path.
+template <>
+struct RawW<GGML_TYPE_Q2_0> {
+    float v[8];
+};
+
+template <>
+struct RawW<GGML_TYPE_Q2_K> {
+    float v[8];
+};
+
+template <>
+struct RawW<GGML_TYPE_Q3_K> {
+    float v[8];
 };
 
 template <int WT>
@@ -374,6 +394,102 @@ __device__ __forceinline__ void tpg_fetch_w<GGML_TYPE_NVFP4>(
     rw.q1 = __ldg(qp + 1);
 }
 
+__device__ __forceinline__ void tpg_q3k_unpack_scales(const uint8_t *sc12, int8_t out[16]) {
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
+    uint32_t aux[4];
+    aux[0] = (uint32_t)sc12[0]  | ((uint32_t)sc12[1]  << 8) | ((uint32_t)sc12[2]  << 16) | ((uint32_t)sc12[3]  << 24);
+    aux[1] = (uint32_t)sc12[4]  | ((uint32_t)sc12[5]  << 8) | ((uint32_t)sc12[6]  << 16) | ((uint32_t)sc12[7]  << 24);
+    aux[2] = (uint32_t)sc12[8]  | ((uint32_t)sc12[9]  << 8) | ((uint32_t)sc12[10] << 16) | ((uint32_t)sc12[11] << 24);
+    const uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    const int8_t *s = (const int8_t *)aux;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = s[i];
+}
+
+template <>
+__device__ __forceinline__ void tpg_fetch_w<GGML_TYPE_Q2_0>(
+        RawW<GGML_TYPE_Q2_0> &rw, const uint8_t * __restrict__ w_row, bool row_valid,
+        int k_idx, int in_dim) {
+    if (!row_valid || k_idx >= in_dim) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) rw.v[i] = 0.0f;
+        return;
+    }
+    const block_q2_0 *blk = reinterpret_cast<const block_q2_0 *>(w_row) + (k_idx >> 6);
+    const float d = tpg_h16_to_f32(blk->d);
+    const uint32_t e = (uint32_t)(k_idx & 63);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t j = e + (uint32_t)i;
+        const uint32_t q = (blk->qs[j >> 2] >> ((j & 3u) * 2u)) & 3u;
+        rw.v[i] = ((float)q - 1.0f) * d;
+    }
+}
+
+template <>
+__device__ __forceinline__ void tpg_fetch_w<GGML_TYPE_Q2_K>(
+        RawW<GGML_TYPE_Q2_K> &rw, const uint8_t * __restrict__ w_row, bool row_valid,
+        int k_idx, int in_dim) {
+    if (!row_valid || k_idx >= in_dim) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) rw.v[i] = 0.0f;
+        return;
+    }
+    const block_q2_K *blk = reinterpret_cast<const block_q2_K *>(w_row) + (k_idx >> 8);
+    const float d = tpg_h16_to_f32(blk->d);
+    const float dmin = tpg_h16_to_f32(blk->dmin);
+    const uint32_t e = (uint32_t)(k_idx & 255);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t pos = e + (uint32_t)i;
+        const uint32_t half = pos >> 7;
+        const uint32_t in128 = pos & 127u;
+        const uint32_t j = in128 >> 5;
+        const uint32_t l = in128 & 31u;
+        const uint8_t qb = blk->qs[half * 32u + l];
+        const uint32_t qv = (uint32_t)((qb >> (2u * j)) & 3u);
+        const uint32_t sc_idx = half * 8u + j * 2u + (l >> 4);
+        const uint8_t sc = blk->scales[sc_idx];
+        const float dl = d * (float)(sc & 0xFu);
+        const float ml = dmin * (float)(sc >> 4);
+        rw.v[i] = dl * (float)qv - ml;
+    }
+}
+
+template <>
+__device__ __forceinline__ void tpg_fetch_w<GGML_TYPE_Q3_K>(
+        RawW<GGML_TYPE_Q3_K> &rw, const uint8_t * __restrict__ w_row, bool row_valid,
+        int k_idx, int in_dim) {
+    if (!row_valid || k_idx >= in_dim) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) rw.v[i] = 0.0f;
+        return;
+    }
+    const block_q3_K *blk = reinterpret_cast<const block_q3_K *>(w_row) + (k_idx >> 8);
+    const float d = tpg_h16_to_f32(blk->d);
+    int8_t scales[16];
+    tpg_q3k_unpack_scales(blk->scales, scales);
+    const uint32_t e = (uint32_t)(k_idx & 255);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t pos = e + (uint32_t)i;
+        const uint32_t half = pos >> 7;
+        const uint32_t in128 = pos & 127u;
+        const uint32_t j = in128 >> 5;
+        const uint32_t l = in128 & 31u;
+        const uint8_t qb = blk->qs[half * 32u + l];
+        const uint32_t mbit = 1u << (half * 4u + j);
+        const int qv = (int)((qb >> (2u * j)) & 3u) - ((blk->hmask[l] & mbit) ? 0 : 4);
+        const uint32_t sc_idx = half * 8u + j * 2u + (l >> 4);
+        rw.v[i] = d * (float)(scales[sc_idx] - 32) * (float)qv;
+    }
+}
+
 template <int WT>
 __device__ __forceinline__ void tpg_store_w(uint8_t *ws_stage, int row, int c, const RawW<WT> &rw);
 
@@ -490,6 +606,39 @@ __device__ __forceinline__ void tpg_store_w<GGML_TYPE_NVFP4>(
     pack.y = tpg_pack_h2(tpg_e2m1_val14((w0 >> 16) & 0xFu) * sc, tpg_e2m1_val14((w0 >> 24) & 0xFu) * sc);
     pack.z = tpg_pack_h2(tpg_e2m1_val14(w1 & 0xFu) * sc,         tpg_e2m1_val14((w1 >> 8) & 0xFu) * sc);
     pack.w = tpg_pack_h2(tpg_e2m1_val14((w1 >> 16) & 0xFu) * sc, tpg_e2m1_val14((w1 >> 24) & 0xFu) * sc);
+    *reinterpret_cast<uint4 *>(ws_stage + tpg_swz(row, c)) = pack;
+}
+
+template <>
+__device__ __forceinline__ void tpg_store_w<GGML_TYPE_Q2_0>(
+        uint8_t *ws_stage, int row, int c, const RawW<GGML_TYPE_Q2_0> &rw) {
+    uint4 pack;
+    pack.x = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[0]), tpg_clamp_half(rw.v[1])));
+    pack.y = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[2]), tpg_clamp_half(rw.v[3])));
+    pack.z = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[4]), tpg_clamp_half(rw.v[5])));
+    pack.w = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[6]), tpg_clamp_half(rw.v[7])));
+    *reinterpret_cast<uint4 *>(ws_stage + tpg_swz(row, c)) = pack;
+}
+
+template <>
+__device__ __forceinline__ void tpg_store_w<GGML_TYPE_Q2_K>(
+        uint8_t *ws_stage, int row, int c, const RawW<GGML_TYPE_Q2_K> &rw) {
+    uint4 pack;
+    pack.x = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[0]), tpg_clamp_half(rw.v[1])));
+    pack.y = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[2]), tpg_clamp_half(rw.v[3])));
+    pack.z = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[4]), tpg_clamp_half(rw.v[5])));
+    pack.w = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[6]), tpg_clamp_half(rw.v[7])));
+    *reinterpret_cast<uint4 *>(ws_stage + tpg_swz(row, c)) = pack;
+}
+
+template <>
+__device__ __forceinline__ void tpg_store_w<GGML_TYPE_Q3_K>(
+        uint8_t *ws_stage, int row, int c, const RawW<GGML_TYPE_Q3_K> &rw) {
+    uint4 pack;
+    pack.x = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[0]), tpg_clamp_half(rw.v[1])));
+    pack.y = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[2]), tpg_clamp_half(rw.v[3])));
+    pack.z = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[4]), tpg_clamp_half(rw.v[5])));
+    pack.w = tpg_h2u(__halves2half2(tpg_clamp_half(rw.v[6]), tpg_clamp_half(rw.v[7])));
     *reinterpret_cast<uint4 *>(ws_stage + tpg_swz(row, c)) = pack;
 }
 
@@ -1030,9 +1179,17 @@ static inline void tpg_validate_type_and_k(int w_type, int in_dim, const char *f
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
             if (in_dim % QK_K != 0) {
                 fprintf(stderr, "[tuff_prefill_gemm] %s: K-quant type=%d in_dim=%d not divisible by 256\n",
                         fn, w_type, in_dim);
+                abort();
+            }
+            return;
+        case GGML_TYPE_Q2_0:
+            if (in_dim % QK2_0 != 0) {
+                fprintf(stderr, "[tuff_prefill_gemm] %s: Q2_0 in_dim=%d not divisible by 64\n", fn, in_dim);
                 abort();
             }
             return;
@@ -1090,6 +1247,9 @@ extern "C" void tuff_prefill_gemm_dense(
         case GGML_TYPE_Q4_K:  LAUNCH_DENSE(GGML_TYPE_Q4_K);  break;
         case GGML_TYPE_Q5_K:  LAUNCH_DENSE(GGML_TYPE_Q5_K);  break;
         case GGML_TYPE_Q6_K:  LAUNCH_DENSE(GGML_TYPE_Q6_K);  break;
+        case GGML_TYPE_Q2_0:  LAUNCH_DENSE(GGML_TYPE_Q2_0);  break;
+        case GGML_TYPE_Q2_K:  LAUNCH_DENSE(GGML_TYPE_Q2_K);  break;
+        case GGML_TYPE_Q3_K:  LAUNCH_DENSE(GGML_TYPE_Q3_K);  break;
         case GGML_TYPE_BF16:  LAUNCH_DENSE(GGML_TYPE_BF16);  break;
         case GGML_TYPE_NVFP4: LAUNCH_DENSE(GGML_TYPE_NVFP4); break;
         default: break;
@@ -1137,6 +1297,9 @@ extern "C" void tuff_prefill_gemm_moe_gu(
             case GGML_TYPE_Q4_K:  LAUNCH_GU(GGML_TYPE_Q4_K,  TUFF_MOE_ACT_SWIGLU); break;
             case GGML_TYPE_Q5_K:  LAUNCH_GU(GGML_TYPE_Q5_K,  TUFF_MOE_ACT_SWIGLU); break;
             case GGML_TYPE_Q6_K:  LAUNCH_GU(GGML_TYPE_Q6_K,  TUFF_MOE_ACT_SWIGLU); break;
+            case GGML_TYPE_Q2_0:  LAUNCH_GU(GGML_TYPE_Q2_0,  TUFF_MOE_ACT_SWIGLU); break;
+            case GGML_TYPE_Q2_K:  LAUNCH_GU(GGML_TYPE_Q2_K,  TUFF_MOE_ACT_SWIGLU); break;
+            case GGML_TYPE_Q3_K:  LAUNCH_GU(GGML_TYPE_Q3_K,  TUFF_MOE_ACT_SWIGLU); break;
             case GGML_TYPE_BF16:  LAUNCH_GU(GGML_TYPE_BF16,  TUFF_MOE_ACT_SWIGLU); break;
             case GGML_TYPE_NVFP4: LAUNCH_GU(GGML_TYPE_NVFP4, TUFF_MOE_ACT_SWIGLU); break;
             default: break;
@@ -1148,6 +1311,9 @@ extern "C" void tuff_prefill_gemm_moe_gu(
             case GGML_TYPE_Q4_K:  LAUNCH_GU(GGML_TYPE_Q4_K,  TUFF_MOE_ACT_SITU); break;
             case GGML_TYPE_Q5_K:  LAUNCH_GU(GGML_TYPE_Q5_K,  TUFF_MOE_ACT_SITU); break;
             case GGML_TYPE_Q6_K:  LAUNCH_GU(GGML_TYPE_Q6_K,  TUFF_MOE_ACT_SITU); break;
+            case GGML_TYPE_Q2_0:  LAUNCH_GU(GGML_TYPE_Q2_0,  TUFF_MOE_ACT_SITU); break;
+            case GGML_TYPE_Q2_K:  LAUNCH_GU(GGML_TYPE_Q2_K,  TUFF_MOE_ACT_SITU); break;
+            case GGML_TYPE_Q3_K:  LAUNCH_GU(GGML_TYPE_Q3_K,  TUFF_MOE_ACT_SITU); break;
             case GGML_TYPE_BF16:  LAUNCH_GU(GGML_TYPE_BF16,  TUFF_MOE_ACT_SITU); break;
             case GGML_TYPE_NVFP4: LAUNCH_GU(GGML_TYPE_NVFP4, TUFF_MOE_ACT_SITU); break;
             default: break;
@@ -1192,6 +1358,9 @@ extern "C" void tuff_prefill_gemm_moe_down(
         case GGML_TYPE_Q4_K:  LAUNCH_DOWN(GGML_TYPE_Q4_K);  break;
         case GGML_TYPE_Q5_K:  LAUNCH_DOWN(GGML_TYPE_Q5_K);  break;
         case GGML_TYPE_Q6_K:  LAUNCH_DOWN(GGML_TYPE_Q6_K);  break;
+        case GGML_TYPE_Q2_0:  LAUNCH_DOWN(GGML_TYPE_Q2_0);  break;
+        case GGML_TYPE_Q2_K:  LAUNCH_DOWN(GGML_TYPE_Q2_K);  break;
+        case GGML_TYPE_Q3_K:  LAUNCH_DOWN(GGML_TYPE_Q3_K);  break;
         case GGML_TYPE_BF16:  LAUNCH_DOWN(GGML_TYPE_BF16);  break;
         case GGML_TYPE_NVFP4: LAUNCH_DOWN(GGML_TYPE_NVFP4); break;
         default: break;

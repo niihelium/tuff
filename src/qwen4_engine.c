@@ -127,6 +127,51 @@ static float dot_row(const uint8_t *row_ptr, ggml_type_t type, const float *x, i
             }
             return s;
         }
+        case GGML_TYPE_Q2_0: {
+            float tmp[4096];
+            if (in_dim <= 4096) {
+                dequantize_q2_0((const block_q2_0 *)row_ptr, tmp, in_dim);
+                float s = 0.0f;
+                for (int64_t i = 0; i < in_dim; ++i) s += tmp[i] * x[i];
+                return s;
+            }
+            float *buf = (float *)malloc((size_t)in_dim * sizeof(float));
+            dequantize_q2_0((const block_q2_0 *)row_ptr, buf, in_dim);
+            float s = 0.0f;
+            for (int64_t i = 0; i < in_dim; ++i) s += buf[i] * x[i];
+            free(buf);
+            return s;
+        }
+        case GGML_TYPE_Q2_K: {
+            float tmp[4096];
+            if (in_dim <= 4096) {
+                dequantize_q2_K((const block_q2_K *)row_ptr, tmp, in_dim);
+                float s = 0.0f;
+                for (int64_t i = 0; i < in_dim; ++i) s += tmp[i] * x[i];
+                return s;
+            }
+            float *buf = (float *)malloc((size_t)in_dim * sizeof(float));
+            dequantize_q2_K((const block_q2_K *)row_ptr, buf, in_dim);
+            float s = 0.0f;
+            for (int64_t i = 0; i < in_dim; ++i) s += buf[i] * x[i];
+            free(buf);
+            return s;
+        }
+        case GGML_TYPE_Q3_K: {
+            float tmp[4096];
+            if (in_dim <= 4096) {
+                dequantize_q3_K((const block_q3_K *)row_ptr, tmp, in_dim);
+                float s = 0.0f;
+                for (int64_t i = 0; i < in_dim; ++i) s += tmp[i] * x[i];
+                return s;
+            }
+            float *buf = (float *)malloc((size_t)in_dim * sizeof(float));
+            dequantize_q3_K((const block_q3_K *)row_ptr, buf, in_dim);
+            float s = 0.0f;
+            for (int64_t i = 0; i < in_dim; ++i) s += buf[i] * x[i];
+            free(buf);
+            return s;
+        }
         case GGML_TYPE_Q4_K: {
             float tmp[4096];
             if (in_dim <= 4096) {
@@ -223,6 +268,9 @@ static void q4_dequant_row(const q4_tensor_t *W, int64_t row, float *out) {
         case GGML_TYPE_F16:  for (int64_t i = 0; i < in_dim; ++i) out[i] = q4_fp16(((const uint16_t *)p)[i]); break;
         case GGML_TYPE_BF16: for (int64_t i = 0; i < in_dim; ++i) out[i] = q4_bf16(((const uint16_t *)p)[i]); break;
         case GGML_TYPE_Q8_0: dequantize_q8_0((const block_q8_0 *)p, out, in_dim); break;
+        case GGML_TYPE_Q2_0: dequantize_q2_0((const block_q2_0 *)p, out, in_dim); break;
+        case GGML_TYPE_Q2_K: dequantize_q2_K((const block_q2_K *)p, out, in_dim); break;
+        case GGML_TYPE_Q3_K: dequantize_q3_K((const block_q3_K *)p, out, in_dim); break;
         case GGML_TYPE_Q4_K: dequantize_q4_K((const block_q4_K *)p, out, in_dim); break;
         case GGML_TYPE_Q6_K: dequantize_q6_K((const block_q6_K *)p, out, in_dim); break;
         case GGML_TYPE_IQ4_NL: dequant_iq4_nl((const block_iq4_nl *)p, out, in_dim); break;
@@ -300,6 +348,9 @@ qwen4_model_t* qwen4_model_load(const char *gguf_path) {
     Q4_U32(ssm_group_count,    "ssm.group_count", 16);
     Q4_U32(ssm_time_step_rank, "ssm.time_step_rank", 32);
     Q4_U32(ssm_inner_size,     "ssm.inner_size", 4096);
+    Q4_U32(idx_head_count,     "attention.indexer.head_count", 0);
+    Q4_U32(idx_key_length,     "attention.indexer.key_length", 128);
+    Q4_U32(idx_top_k,          "attention.indexer.top_k", 2048);
     Q4_U32(ple_ngram_size,     "ple.ngram_size", 3);
     Q4_U32(ple_heads_per_ngram,"ple.heads_per_ngram", 8);
     Q4_U32(ple_conv_kernel,    "ple.conv_kernel", 4);
@@ -349,6 +400,16 @@ qwen4_model_t* qwen4_model_load(const char *gguf_path) {
     m->vocab_size = (uint32_t)m->token_embd.info.dims[1];
 
     m->layers = (q4_layer_t *)calloc(m->block_count, sizeof(q4_layer_t));
+    // Optional per-layer QSA compression ratios (qwen4exp); 0 = no indexer.
+    const int32_t *compress_ratios = NULL;
+    uint64_t compress_ratios_len = 0;
+    snprintf(kv_name, sizeof(kv_name), "%s.attention.compress_ratios", m->arch_prefix);
+    if ((kv = tuff_gguf_get_kv(gguf, kv_name)) && kv->type == GGUF_TYPE_ARRAY && kv->val.arr.data) {
+        if (kv->val.arr.item_type == GGUF_TYPE_INT32 || kv->val.arr.item_type == GGUF_TYPE_UINT32) {
+            compress_ratios = (const int32_t *)kv->val.arr.data;
+            compress_ratios_len = kv->val.arr.len;
+        }
+    }
     char tname[128];
     for (uint32_t idx = 0; idx < m->block_count + (m->nextn_predict_layers > 0 ? 1 : 0) && ok; ++idx) {
         q4_layer_t *l = (idx < m->block_count) ? &m->layers[idx] : &m->mtp_layer;
@@ -380,6 +441,26 @@ qwen4_model_t* qwen4_model_load(const char *gguf_path) {
             snprintf(tname, sizeof(tname), "blk.%u.attn_output.weight", i); ok &= q4_bind(gguf, &l->attn_output, tname, true);
             snprintf(tname, sizeof(tname), "blk.%u.attn_q_norm.weight", i); ok &= q4_bind(gguf, &l->attn_q_norm, tname, true);
             snprintf(tname, sizeof(tname), "blk.%u.attn_k_norm.weight", i); ok &= q4_bind(gguf, &l->attn_k_norm, tname, true);
+            uint32_t ratio = 0;
+            if (compress_ratios && i < compress_ratios_len && compress_ratios[i] > 0)
+                ratio = (uint32_t)compress_ratios[i];
+            l->compress_ratio = ratio;
+            l->is_qsa = false;
+            if (ratio > 0) {
+                snprintf(tname, sizeof(tname), "blk.%u.indexer.q_proj.weight", i);
+                if (tuff_gguf_get_tensor(gguf, tname)) {
+                    ok &= q4_bind(gguf, &l->ix_q_proj, tname, true);
+                    snprintf(tname, sizeof(tname), "blk.%u.indexer.k_proj.weight", i);
+                    ok &= q4_bind(gguf, &l->ix_k_proj, tname, true);
+                    snprintf(tname, sizeof(tname), "blk.%u.indexer.q_norm.weight", i);
+                    ok &= q4_bind(gguf, &l->ix_q_norm, tname, true);
+                    snprintf(tname, sizeof(tname), "blk.%u.indexer.k_norm.weight", i);
+                    ok &= q4_bind(gguf, &l->ix_k_norm, tname, true);
+                    l->is_qsa = true;
+                    if (m->idx_block == 0) m->idx_block = ratio;
+                    m->qsa_layer_count++;
+                }
+            }
         } else {
             l->is_attn = false;
             snprintf(tname, sizeof(tname), "blk.%u.attn_qkv_gate.weight", i); ok &= q4_bind(gguf, &l->attn_qkv_gate, tname, true);
@@ -425,10 +506,16 @@ void qwen4_model_free(qwen4_model_t *m) {
 
 void qwen4_model_print_inspection(const qwen4_model_t *m) {
     if (!m) return;
-    printf("[qwen4] arch=%s layers=%u embd=%u vocab=%u hc=%u experts=%u/%u ple_heads=%u\n",
+    printf("[qwen4] arch=%s layers=%u embd=%u vocab=%u hc=%u experts=%u/%u ple_heads=%u qsa_layers=%u idx_heads=%u idx_klen=%u top_k=%u block=%u\n",
            m->arch_prefix, m->block_count, m->n_embd, m->vocab_size, m->hc_count,
-           m->expert_count, m->expert_used_count, m->ple_n_heads);
+           m->expert_count, m->expert_used_count, m->ple_n_heads, m->qsa_layer_count,
+           m->idx_head_count, m->idx_key_length, m->idx_top_k, m->idx_block);
 }
+
+#define Q4_SUF_HT_SZ   16384
+#define Q4_SUF_HT_MASK (Q4_SUF_HT_SZ - 1)
+#define Q4_SUF_MAX_WIN 8
+#define Q4_SUF_MAX_CAP 3
 
 struct qwen4_engine {
     const qwen4_model_t *m;
@@ -445,7 +532,153 @@ struct qwen4_engine {
     float *logits;          // [vocab_size]
     int32_t pending_draft;
     int     pending_draft_pos;
+
+    // H29: Hierarchical prompt-seeded suffix / n-gram lookup state
+    int32_t *suf_hist;      // [suf_cap] committed token history
+    int      suf_cap;
+    int      suf_len;
+    int32_t *suf_ht3;       // [Q4_SUF_HT_SZ * 2] last 2 positions per 3-gram hash (-1 = empty)
+    int32_t *suf_ht2;       // [Q4_SUF_HT_SZ]     last position per 2-gram hash (-1 = empty)
+    uint64_t suf_steps;
+    uint64_t suf_drafted;
+    uint64_t suf_accepted;
 };
+
+static inline uint32_t q4_suf_hash2(int32_t a, int32_t b) {
+    uint32_t h = (uint32_t)a * 2654435761u ^ ((uint32_t)b * 2246822519u);
+    h ^= h >> 16;
+    return h & Q4_SUF_HT_MASK;
+}
+
+static inline uint32_t q4_suf_hash3(int32_t a, int32_t b, int32_t c) {
+    uint32_t h = (uint32_t)a * 2654435761u ^ ((uint32_t)b * 2246822519u) ^ ((uint32_t)c * 3266489917u);
+    h ^= h >> 16;
+    return h & Q4_SUF_HT_MASK;
+}
+
+static inline int q4_suffix_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TUFF_QWEN4_SUFFIX");
+        // Opt-in (=1): draft accuracy is 97.1% (3.23 tok/step) on copy/JSON,
+        // but current batch4 verify scales 3.28x vs batch2 in tuff.
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static inline int q4_suffix_min_n(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TUFF_QWEN4_SUFFIX_MIN");
+        int n = (e && e[0]) ? atoi(e) : 3;
+        if (n < 2) n = 2;
+        if (n > Q4_SUF_MAX_WIN) n = Q4_SUF_MAX_WIN;
+        v = n;
+    }
+    return v;
+}
+
+static inline int q4_suffix_override_min(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TUFF_QWEN4_SUFFIX_OVERRIDE_MIN");
+        int n = (e && e[0]) ? atoi(e) : 5;
+        if (n < 2) n = 2;
+        if (n > Q4_SUF_MAX_WIN) n = Q4_SUF_MAX_WIN;
+        v = n;
+    }
+    return v;
+}
+
+static inline int q4_suffix_max_draft(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TUFF_QWEN4_SUFFIX_MAX");
+        int n = (e && e[0]) ? atoi(e) : Q4_SUF_MAX_CAP;
+        if (n < 1) n = 1;
+        if (n > Q4_SUF_MAX_CAP) n = Q4_SUF_MAX_CAP;
+        v = n;
+    }
+    return v;
+}
+
+static void q4_suf_reset(qwen4_engine_t *e) {
+    if (!e) return;
+    e->suf_len = 0;
+    if (e->suf_ht3) memset(e->suf_ht3, 0xff, (size_t)Q4_SUF_HT_SZ * 2 * sizeof(int32_t));
+    if (e->suf_ht2) memset(e->suf_ht2, 0xff, (size_t)Q4_SUF_HT_SZ * sizeof(int32_t));
+}
+
+static inline void q4_suf_record_one(qwen4_engine_t *e, int32_t tok, int pos) {
+    if (!e->suf_hist || pos < 0 || pos >= e->suf_cap) return;
+    e->suf_hist[pos] = tok;
+    if (pos >= e->suf_len) e->suf_len = pos + 1;
+    if (pos >= 1 && e->suf_ht2) {
+        uint32_t h2 = q4_suf_hash2(e->suf_hist[pos - 1], tok);
+        e->suf_ht2[h2] = pos;
+    }
+    if (pos >= 2 && e->suf_ht3) {
+        uint32_t h3 = q4_suf_hash3(e->suf_hist[pos - 2], e->suf_hist[pos - 1], tok);
+        int32_t prev = e->suf_ht3[h3 * 2];
+        if (prev != pos) {
+            e->suf_ht3[h3 * 2 + 1] = prev;
+            e->suf_ht3[h3 * 2] = pos;
+        }
+    }
+}
+
+static void q4_suf_record_batch(qwen4_engine_t *e, const int32_t *tokens, int n, int pos0) {
+    if (!e || !e->suf_hist || !tokens || n <= 0) return;
+    for (int i = 0; i < n; ++i) q4_suf_record_one(e, tokens[i], pos0 + i);
+}
+
+// Propose up to max_draft continuation tokens following a suffix ending at `pos` (where hist[pos]==curr_token).
+static int q4_suf_propose(const qwen4_engine_t *e, int32_t curr_token, int pos,
+                          int32_t *out, int max_draft, int min_n) {
+    if (!e || !e->suf_hist || max_draft <= 0 || pos < 1 || pos >= e->suf_cap) return 0;
+    const int32_t *h = e->suf_hist;
+    int best_len = 0;
+    int best_end = -1; // historical index matching `pos` (continuation starts at best_end + 1)
+
+    if (pos >= 2 && e->suf_ht3) {
+        uint32_t h3 = q4_suf_hash3(h[pos - 2], h[pos - 1], curr_token);
+        for (int s = 0; s < 2; ++s) {
+            int cand = e->suf_ht3[h3 * 2 + s];
+            if (cand < 2 || cand >= pos || cand + 1 >= e->suf_len) continue;
+            if (h[cand] != curr_token || h[cand - 1] != h[pos - 1] || h[cand - 2] != h[pos - 2]) continue;
+            int mlen = 3;
+            while (mlen < Q4_SUF_MAX_WIN && cand - mlen >= 0 && pos - mlen >= 0 &&
+                   h[cand - mlen] == h[pos - mlen]) {
+                mlen++;
+            }
+            if (mlen >= min_n && (mlen > best_len || (mlen == best_len && cand > best_end))) {
+                best_len = mlen;
+                best_end = cand;
+            }
+        }
+    }
+
+    if (best_end < 0 && min_n <= 2 && e->suf_ht2) {
+        uint32_t h2 = q4_suf_hash2(h[pos - 1], curr_token);
+        int cand = e->suf_ht2[h2];
+        if (cand >= 1 && cand < pos && cand + 1 < e->suf_len &&
+            h[cand] == curr_token && h[cand - 1] == h[pos - 1]) {
+            best_len = 2;
+            best_end = cand;
+        }
+    }
+
+    if (best_end < 0) return 0;
+    int avail = pos - (best_end + 1); // safe: allow continuation even if wrapping into recent tokens
+    int limit = max_draft;
+    if (best_end + 1 + limit > e->suf_len) limit = e->suf_len - (best_end + 1);
+    if (pos + limit + 1 >= e->max_seq_len) limit = e->max_seq_len - pos - 2;
+    (void)avail;
+    if (limit <= 0) return 0;
+    for (int i = 0; i < limit; ++i) out[i] = h[best_end + 1 + i];
+    return limit;
+}
 
 qwen4_engine_t* qwen4_engine_init(const qwen4_model_t *m, int max_seq_len) {
     qwen4_engine_t *e = (qwen4_engine_t *)calloc(1, sizeof(qwen4_engine_t));
@@ -453,6 +686,11 @@ qwen4_engine_t* qwen4_engine_init(const qwen4_model_t *m, int max_seq_len) {
     e->max_seq_len = max_seq_len > 0 ? max_seq_len : 2048;
     e->pending_draft = -1;
     e->pending_draft_pos = -1;
+    e->suf_cap = e->max_seq_len > 131072 ? 131072 : e->max_seq_len;
+    e->suf_hist = (int32_t *)calloc((size_t)e->suf_cap, sizeof(int32_t));
+    e->suf_ht3  = (int32_t *)malloc((size_t)Q4_SUF_HT_SZ * 2 * sizeof(int32_t));
+    e->suf_ht2  = (int32_t *)malloc((size_t)Q4_SUF_HT_SZ * sizeof(int32_t));
+    q4_suf_reset(e);
     e->gpu = qwen4_gpu_init(m, e->max_seq_len);
     if (e->gpu) return e;
     const uint32_t hc_dim = m->hc_count * m->n_embd;
@@ -487,6 +725,7 @@ void qwen4_engine_reset(qwen4_engine_t *e) {
     if (!e) return;
     e->pending_draft = -1;
     e->pending_draft_pos = -1;
+    q4_suf_reset(e);
     if (e->gpu) { qwen4_gpu_reset(e->gpu); return; }
     const qwen4_model_t *m = e->m;
     const uint32_t hc_dim = m->hc_count * m->n_embd;
@@ -504,6 +743,9 @@ void qwen4_engine_reset(qwen4_engine_t *e) {
 
 void qwen4_engine_free(qwen4_engine_t *e) {
     if (!e) return;
+    free(e->suf_hist);
+    free(e->suf_ht3);
+    free(e->suf_ht2);
     if (e->gpu) {
         qwen4_gpu_free(e->gpu);
         qwen4_cpu_pool_shutdown();
@@ -618,16 +860,21 @@ static void apply_ple(qwen4_engine_t *e, const q4_layer_t *l, int pos) {
     const uint32_t kern = m->ple_conv_kernel;
     const uint32_t dil = m->ple_ngram_size;
     const uint32_t hist = (kern - 1) * dil;
-    const uint16_t *cw = (const uint16_t *)l->ple_conv1d.data; // [kern, hc_dim] F16
+    const uint16_t *cw = (const uint16_t *)l->ple_conv1d.data; // [kern, hc_dim] F16 or BF16
+    const int cw_bf16 = ((ggml_type_t)l->ple_conv1d.info.type == GGML_TYPE_BF16);
 
     for (uint32_t c = 0; c < hc_dim; ++c) {
         float *ch = e->ple_conv_hist + (size_t)c * hist;
         float acc = 0.0f;
         for (uint32_t k = 0; k < kern - 1; ++k) {
             uint32_t idx = k * dil; // distance (kern-1-k)*dil back -> stored at idx
-            acc += q4_fp16(cw[(size_t)c * kern + k]) * ch[idx];
+            uint16_t wb = cw[(size_t)c * kern + k];
+            acc += (cw_bf16 ? q4_bf16(wb) : q4_fp16(wb)) * ch[idx];
         }
-        acc += q4_fp16(cw[(size_t)c * kern + (kern - 1)]) * norm_conv[c];
+        {
+            uint16_t wb = cw[(size_t)c * kern + (kern - 1)];
+            acc += (cw_bf16 ? q4_bf16(wb) : q4_fp16(wb)) * norm_conv[c];
+        }
         // shift history left by 1, push norm_conv[c] at tail
         if (hist > 1) memmove(ch, ch + 1, (hist - 1) * sizeof(float));
         if (hist > 0) ch[hist - 1] = norm_conv[c];
@@ -637,7 +884,10 @@ static void apply_ple(qwen4_engine_t *e, const q4_layer_t *l, int pos) {
 }
 
 int32_t qwen4_engine_forward_token(qwen4_engine_t *e, int32_t token, int pos, float *logits_out) {
-    if (e->gpu) return qwen4_gpu_forward_token(e->gpu, token, pos, logits_out);
+    if (e->gpu) {
+        q4_suf_record_one(e, token, pos);
+        return qwen4_gpu_forward_token(e->gpu, token, pos, logits_out);
+    }
     const qwen4_model_t *m = e->m;
     const uint32_t n_embd = m->n_embd;
     const uint32_t hc = m->hc_count;
@@ -899,6 +1149,7 @@ int qwen4_engine_forward_batch(qwen4_engine_t *e, const int32_t *tokens, int n, 
     while (off < n) {
         int chunk = n - off;
         if (chunk > max_chunk) chunk = max_chunk;
+        q4_suf_record_batch(e, tokens + off, chunk, pos0 + off);
         int rc = qwen4_gpu_forward_batch(
             e->gpu, tokens + off, chunk, pos0 + off,
             argmax_out ? argmax_out + off : NULL,
@@ -926,6 +1177,12 @@ int qwen4_engine_rollback(qwen4_engine_t *e, int n_keep) {
     return qwen4_gpu_rollback(e->gpu, n_keep);
 }
 
+void qwen4_engine_clear_draft(qwen4_engine_t *e) {
+    if (!e) return;
+    e->pending_draft = -1;
+    e->pending_draft_pos = -1;
+}
+
 int qwen4_engine_spec_step(qwen4_engine_t *e, int32_t curr_token, int pos,
                            int32_t *emitted_out, int *drafted_inc, int *accepted_inc) {
     if (!e || !e->gpu) return -1;
@@ -939,7 +1196,69 @@ int qwen4_engine_spec_step(qwen4_engine_t *e, int32_t curr_token, int pos,
     static double t_batch = 0, t_mtp = 0, t_rb = 0;
     static int n_steps = 0;
 
+    // H29: Hierarchical prompt-seeded suffix/n-gram lookup (zero GPU/CPU cost on miss).
+    // When a suffix match proposes >=2 drafts (or MTP has no confident draft), verify
+    // [curr_token, d0..d_{k-1}] in a single forward_batch call with exact greedy verification.
+    if (q4_suffix_enabled()) {
+        int32_t suf_draft[Q4_SUF_MAX_CAP];
+        int suf_max = q4_suffix_max_draft();
+        int has_mtp = qwen4_gpu_has_mtp(e->gpu);
+        int mtp_ok = (has_mtp && e->pending_draft >= 0 && e->pending_draft_pos == pos);
+        int n_suf = q4_suf_propose(e, curr_token, pos, suf_draft, suf_max,
+                                   mtp_ok ? q4_suffix_override_min() : q4_suffix_min_n());
+        if (n_suf >= 2 || (n_suf == 1 && !mtp_ok)) {
+            int32_t toks[Q4_SUF_MAX_CAP + 1];
+            int32_t am[Q4_SUF_MAX_CAP + 1];
+            toks[0] = curr_token;
+            for (int i = 0; i < n_suf; ++i) { toks[i + 1] = suf_draft[i]; am[i + 1] = -1; }
+            am[0] = -1;
+            double tb0 = prof_on ? omp_get_wtime() : 0.0;
+            int rc = qwen4_gpu_forward_batch(e->gpu, toks, 1 + n_suf, pos, am, NULL);
+            if (rc == 0) {
+                if (prof_on) t_batch += (omp_get_wtime() - tb0) * 1000.0;
+                int acc = 0;
+                while (acc < n_suf && am[acc] == suf_draft[acc]) acc++;
+                if (acc < n_suf) {
+                    double tr0 = prof_on ? omp_get_wtime() : 0.0;
+                    qwen4_gpu_rollback(e->gpu, 1 + acc);
+                    if (prof_on) t_rb += (omp_get_wtime() - tr0) * 1000.0;
+                }
+                q4_suf_record_one(e, curr_token, pos);
+                for (int i = 0; i < acc; ++i) q4_suf_record_one(e, suf_draft[i], pos + 1 + i);
+                for (int i = 0; i <= acc; ++i) emitted_out[i] = am[i];
+                *drafted_inc += n_suf;
+                *accepted_inc += acc;
+                e->suf_steps++;
+                e->suf_drafted += (uint64_t)n_suf;
+                e->suf_accepted += (uint64_t)acc;
+                if (has_mtp) {
+                    double tm0 = prof_on ? omp_get_wtime() : 0.0;
+                    float p1 = 1.0f;
+                    int32_t d = qwen4_gpu_mtp_draft(e->gpu, am[acc], pos + acc, acc, &p1);
+                    if (prof_on) t_mtp += (omp_get_wtime() - tm0) * 1000.0;
+                    if (p1 >= mtp_tau) {
+                        e->pending_draft = d;
+                        e->pending_draft_pos = pos + acc + 1;
+                    } else {
+                        e->pending_draft = -1;
+                    }
+                } else {
+                    e->pending_draft = -1;
+                }
+                if (prof_on && (++n_steps % 16 == 0)) {
+                    fprintf(stderr, "[MTP/SUF PROF %d steps] batch=%.2f ms mtp=%.2f ms rb=%.2f ms | suf=%llu (%llu/%llu)\n",
+                            n_steps, t_batch / n_steps, t_mtp / n_steps, t_rb / n_steps,
+                            (unsigned long long)e->suf_steps,
+                            (unsigned long long)e->suf_accepted,
+                            (unsigned long long)e->suf_drafted);
+                }
+                return 1 + acc;
+            }
+        }
+    }
+
     if (!qwen4_gpu_has_mtp(e->gpu) || e->pending_draft < 0 || e->pending_draft_pos != pos) {
+        q4_suf_record_one(e, curr_token, pos);
         int32_t next0 = qwen4_gpu_forward_token(e->gpu, curr_token, pos, NULL);
         emitted_out[0] = next0;
         if (qwen4_gpu_has_mtp(e->gpu)) {
@@ -964,7 +1283,9 @@ int qwen4_engine_spec_step(qwen4_engine_t *e, int32_t curr_token, int pos,
     if (prof_on) t_batch += (omp_get_wtime() - tb0) * 1000.0;
     (*drafted_inc)++;
 
+    q4_suf_record_one(e, curr_token, pos);
     if (am[0] == e->pending_draft) {
+        q4_suf_record_one(e, e->pending_draft, pos + 1);
         (*accepted_inc)++;
         emitted_out[0] = am[0];
         emitted_out[1] = am[1];

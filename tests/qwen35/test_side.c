@@ -44,6 +44,26 @@ static void test_json(void) {
 
 static qj_val *parse_lit(const char *s) { return qj_parse(s, strlen(s)); }
 
+static char *render_q4_body(const char *json, char *err, size_t errlen) {
+    qj_val *body = parse_lit(json);
+    if (!body) { snprintf(err, errlen, "bad json"); return NULL; }
+    q35_msgs m;
+    if (q35_messages_from_json(qj_get(body, "messages"), &m, err, errlen) != 0) {
+        qj_free(body);
+        return NULL;
+    }
+    q35_template_opts opts;
+    char *p = NULL;
+    if (q35_qwen4_opts_from_request(body, NULL, &opts, err, errlen) == 0) {
+        const qj_val *tools = qj_get(body, "tools");
+        p = q35_render_chat_ex(&m, tools && tools->type == QJ_ARR ? tools : NULL, &opts,
+                               Q35_TEMPLATE_QWEN4, err, errlen);
+    }
+    q35_messages_free(&m);
+    qj_free(body);
+    return p;
+}
+
 static void test_template(void) {
     char err[256];
     qj_val *msgs = parse_lit(
@@ -123,6 +143,149 @@ static void test_template(void) {
     free(p);
     q35_messages_free(&m);
     qj_free(msgs);
+}
+
+static void test_template_qwen4(void) {
+    char err[256];
+    char *p;
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}",
+                       err, sizeof(err));
+    check_str("qwen4 default thinking high", p,
+              "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+              "<|im_start|>user\nHello<|im_end|>\n"
+              "<|im_start|>assistant\n<think>");
+    free(p);
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+                       "\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+                       err, sizeof(err));
+    check_str("qwen4 thinking off prefix", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\nHello<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+                       "\"reasoning_effort\":\"low\"}", err, sizeof(err));
+    check_str("qwen4 reasoning_effort low", p,
+              "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+              "<|im_start|>user\nHello<|im_end|>\n"
+              "<|im_start|>assistant\n<think>");
+    free(p);
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+                       "\"reasoning_effort\":\"off\"}", err, sizeof(err));
+    check_str("qwen4 top-level reasoning_effort off", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\nHello<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+                       "\"reasoning_effort\":\"medium\"}", err, sizeof(err));
+    check_int("qwen4 rejects unsupported reasoning_effort", p == NULL, 1);
+    free(p);
+
+    p = render_q4_body("{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+                       "\"chat_template_kwargs\":{\"enable_thinking\":false,"
+                       "\"reasoning_effort\":\"low\"}}", err, sizeof(err));
+    check_int("qwen4 rejects conflicting thinking settings", p == NULL, 1);
+    free(p);
+
+    p = render_q4_body(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"q1\"},"
+        "{\"role\":\"assistant\",\"content\":\"a1\",\"reasoning_content\":\"r1\"},"
+        "{\"role\":\"user\",\"content\":\"q2\"},"
+        "{\"role\":\"assistant\",\"content\":\"a2\",\"reasoning_content\":\"r2\"},"
+        "{\"role\":\"user\",\"content\":\"q3\"}],"
+        "\"chat_template_kwargs\":{\"enable_thinking\":false,\"preserve_thinking\":false}}",
+        err, sizeof(err));
+    check_str("qwen4 preserve_thinking false", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\nq1<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>a1<|im_end|>\n"
+              "<|im_start|>user\nq2<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>a2<|im_end|>\n"
+              "<|im_start|>user\nq3<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"q1\"},"
+        "{\"role\":\"assistant\",\"content\":\"a1\",\"reasoning_content\":\"r1\"},"
+        "{\"role\":\"user\",\"content\":\"q2\"},"
+        "{\"role\":\"assistant\",\"content\":\"a2\",\"reasoning_content\":\"r2\"},"
+        "{\"role\":\"user\",\"content\":\"q3\"}],"
+        "\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+        err, sizeof(err));
+    check_str("qwen4 preserve_thinking default true", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\nq1<|im_end|>\n"
+              "<|im_start|>assistant\n<think>r1</think>a1<|im_end|>\n"
+              "<|im_start|>user\nq2<|im_end|>\n"
+              "<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n"
+              "<|im_start|>user\nq3<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body(
+        "{\"messages\":[{\"role\":\"developer\",\"content\":\"dev\"},"
+        "{\"role\":\"user\",\"content\":\"go\"}],"
+        "\"chat_template_kwargs\":{\"enable_thinking\":false}}", err, sizeof(err));
+    check_str("qwen4 developer role", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>system\ndev<|im_end|>\n"
+              "<|im_start|>user\ngo<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"  user  \"},"
+        "{\"role\":\"assistant\",\"content\":\"  ans  \",\"reasoning_content\":\"  why  \"},"
+        "{\"role\":\"user\",\"content\":\"q\"}],"
+        "\"chat_template_kwargs\":{\"enable_thinking\":false}}", err, sizeof(err));
+    check_str("qwen4 content whitespace rules", p,
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\n  user  <|im_end|>\n"
+              "<|im_start|>assistant\n<think>why</think>ans<|im_end|>\n"
+              "<|im_start|>user\nq<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
+
+    p = render_q4_body(
+        "{\"messages\":["
+        "{\"role\":\"user\",\"content\":\"weather?\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"city\":\"Oslo\"}}},"
+        "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"city\":\"Rome\"}}}]},"
+        "{\"role\":\"tool\",\"content\":\"rain\",\"tool_call_id\":\"c2\"},"
+        "{\"role\":\"tool\",\"content\":\"sunny\",\"tool_call_id\":\"c1\"},"
+        "{\"role\":\"user\",\"content\":\"thanks\"}],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},"
+        "\"required\":[\"city\"]}}}],"
+        "\"chat_template_kwargs\":{\"enable_thinking\":false}}", err, sizeof(err));
+    check_str("qwen4 tools and tool_call_id ordering", p,
+              "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\n"
+              "You may call one or more functions to assist with the user query.\n\n"
+              "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+              "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", "
+              "\"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, "
+              "\"required\": [\"city\"]}}}\n</tools>\n\n"
+              "If you choose to call a function, use exactly this format:\n"
+              "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+              "{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+              "<|im_start|>user\nweather?<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>"
+              "<tool_call>\n<function=f>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+              "<tool_call>\n<function=f>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>"
+              "<|im_end|>\n"
+              "<|im_start|>tool\nsunny\n<|im_end|>\n"
+              "<|im_start|>tool\nrain\n<|im_end|>\n"
+              "<|im_start|>user\nthanks<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+    free(p);
 }
 
 static const char *TOOLS =
@@ -213,6 +376,7 @@ static void test_parser(void) {
 int main(void) {
     test_json();
     test_template();
+    test_template_qwen4();
     test_parser();
     if (g_fail) { fprintf(stderr, "%d failure(s)\n", g_fail); return 1; }
     printf("all side tests passed\n");

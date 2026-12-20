@@ -9,6 +9,7 @@
 #include "tuff_vtable.h"
 #include "lfm25.h"
 #include "qwen4.h"
+#include "qwen4_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,8 +84,10 @@ static void print_usage(const char *prog) {
         "  --spec-ngram-min <n>        minimum n-gram fallback order (default: 2)\n"
         "  --spec-k <K>                LFM engines: max draft tokens per verify step, 1..7 (default: 4; LFM25_SPEC_K=<k> fixes k)\n"
         "  --spec-mtp                  enable MTP head speculation\n"
+        "  --spec <N>                  Qwen4 MTP verify-window drafts per check (1..4; enables --spec-mtp)\n"
         "Memory / KV Cache Options:\n"
-        "  --kv-quant <mode>           KV cache quant mode: f32 (native), q8_0 (default), q4_0\n"
+        "  --kv-quant <mode>           KV cache quant mode: f32 (native), q8_0/int8, q4_0\n"
+        "  --ple-io <mode>             PLE/ngram table I/O: lazy (default), mmap, ram (prefault)\n"
         "\n"
         "Diagnostic / Benchmark Options:\n"
         "  --inspect                   print model/hparam inventory and exit\n"
@@ -1165,6 +1168,8 @@ typedef struct job_cfg {
     sampler_params_t sampler_params;
     float default_temp;
     int kv_quant;
+    bool kv_quant_explicit;
+    int qwen4_spec;
     // process-wide knobs of the Qwen/draft machinery, applied by cfg_apply_globals()
     int g_spec_mtp, g_spec_draft, g_spec_draft_len, g_spec_ngram_n, g_spec_ngram_min;
     // job-only options (--jobs mode)
@@ -1209,18 +1214,27 @@ static void cfg_init(job_cfg_t *cfg) {
     cfg->sampler_params = sampler_params_default();
     cfg->default_temp = cfg->sampler_params.temp;
     cfg->kv_quant = KV_QUANT_Q8_0;
+    cfg->kv_quant_explicit = false;
+    cfg->qwen4_spec = 0;
     cfg->g_spec_mtp = g_glob_def.mtp; cfg->g_spec_draft = g_glob_def.draft; cfg->g_spec_draft_len = g_glob_def.draft_len;
     cfg->g_spec_ngram_n = g_glob_def.ngram_n; cfg->g_spec_ngram_min = g_glob_def.ngram_min;
     const char *kvq_env = getenv("TUFF_KV_QUANT");
     if (kvq_env && kvq_env[0] != '\0') {
         if (strcmp(kvq_env, "f32") == 0 || strcmp(kvq_env, "fp32") == 0) cfg->kv_quant = KV_QUANT_F32;
-        else if (strcmp(kvq_env, "q8_0") == 0 || strcmp(kvq_env, "q8") == 0) cfg->kv_quant = KV_QUANT_Q8_0;
+        else if (strcmp(kvq_env, "q8_0") == 0 || strcmp(kvq_env, "q8") == 0 || strcmp(kvq_env, "int8") == 0) cfg->kv_quant = KV_QUANT_Q8_0;
         else if (strcmp(kvq_env, "q4_0") == 0 || strcmp(kvq_env, "q4") == 0) cfg->kv_quant = KV_QUANT_Q4_0;
+        cfg->kv_quant_explicit = true;
     }
 }
 
 static void cfg_apply_globals(const job_cfg_t *cfg) {
     gpu_set_kv_quant(cfg->kv_quant);
+    // Qwen4 has its own int8/q8_0 KV switch (TUFF_QWEN4_Q8KV); honor an explicit
+    // --kv-quant / TUFF_KV_QUANT selection for it without changing the default
+    // (fp16) path used by existing Qwen4 golden runs.
+    if (cfg->kv_quant_explicit) {
+        setenv("TUFF_QWEN4_Q8KV", cfg->kv_quant == KV_QUANT_Q8_0 ? "1" : "0", 1);
+    }
     g_spec_mtp = cfg->g_spec_mtp; g_spec_draft = cfg->g_spec_draft; g_spec_draft_len = cfg->g_spec_draft_len;
     g_spec_ngram_n = cfg->g_spec_ngram_n; g_spec_ngram_min = cfg->g_spec_ngram_min;
 }
@@ -1275,6 +1289,24 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             cfg->spec_mtp_mode = true;
             cfg->g_spec_mtp = 1;
             if (cfg->g_spec_draft == SPEC_DRAFT_NONE) cfg->g_spec_draft = SPEC_DRAFT_NGRAM;   // the pre-opt-in default
+            setenv("TUFF_QWEN4_MTP", "1", 0);
+            setenv("TUFF_QWEN4_CKPTS", "1", 0);
+        } else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
+            int n = atoi(argv[++i]);
+            if (n < 1 || n > 4) {
+                fprintf(stderr, "Error: --spec must be between 1 and 4 (got %d)\n", n);
+                { *rc = 2; return 0; }
+            }
+            cfg->spec_explicit = true;
+            cfg->spec_mtp_mode = true;
+            cfg->g_spec_mtp = 1;
+            cfg->qwen4_spec = n;
+            if (cfg->g_spec_draft == SPEC_DRAFT_NONE) cfg->g_spec_draft = SPEC_DRAFT_MTP;
+            {
+                char nb[16];
+                snprintf(nb, sizeof(nb), "%d", n);
+                setenv("TUFF_QWEN4_SPEC", nb, 1);
+            }
             setenv("TUFF_QWEN4_MTP", "1", 0);
             setenv("TUFF_QWEN4_CKPTS", "1", 0);
         } else if (strncmp(argv[i], "--spec-draft=", 13) == 0) {
@@ -1405,24 +1437,34 @@ static int parse_args(int argc, char **argv, job_cfg_t *cfg, int *rc) {
             const char *s = argv[i] + 11;
             if (strcmp(s, "f32") == 0 || strcmp(s, "fp32") == 0) {
                 cfg->kv_quant = KV_QUANT_F32;
-            } else if (strcmp(s, "q8_0") == 0 || strcmp(s, "q8") == 0) {
+            } else if (strcmp(s, "q8_0") == 0 || strcmp(s, "q8") == 0 || strcmp(s, "int8") == 0) {
                 cfg->kv_quant = KV_QUANT_Q8_0;
             } else if (strcmp(s, "q4_0") == 0 || strcmp(s, "q4") == 0) {
                 cfg->kv_quant = KV_QUANT_Q4_0;
             } else {
-                fprintf(stderr, "Error: --kv-quant must be f32, q8_0, or q4_0 (got '%s')\n", s);
+                fprintf(stderr, "Error: --kv-quant must be f32, q8_0, int8, or q4_0 (got '%s')\n", s);
                 { *rc = 2; return 0; }
             }
+            cfg->kv_quant_explicit = true;
         } else if (strcmp(argv[i], "--kv-quant") == 0 && i + 1 < argc) {
             const char *s = argv[++i];
             if (strcmp(s, "f32") == 0 || strcmp(s, "fp32") == 0) {
                 cfg->kv_quant = KV_QUANT_F32;
-            } else if (strcmp(s, "q8_0") == 0 || strcmp(s, "q8") == 0) {
+            } else if (strcmp(s, "q8_0") == 0 || strcmp(s, "q8") == 0 || strcmp(s, "int8") == 0) {
                 cfg->kv_quant = KV_QUANT_Q8_0;
             } else if (strcmp(s, "q4_0") == 0 || strcmp(s, "q4") == 0) {
                 cfg->kv_quant = KV_QUANT_Q4_0;
             } else {
-                fprintf(stderr, "Error: --kv-quant must be f32, q8_0, or q4_0 (got '%s')\n", s);
+                fprintf(stderr, "Error: --kv-quant must be f32, q8_0, int8, or q4_0 (got '%s')\n", s);
+                { *rc = 2; return 0; }
+            }
+            cfg->kv_quant_explicit = true;
+        } else if (strcmp(argv[i], "--ple-io") == 0 && i + 1 < argc) {
+            const char *s = argv[++i];
+            if (strcmp(s, "ram") == 0) setenv("TUFF_PLE_IO", "ram", 1);
+            else if (strcmp(s, "mmap") == 0 || strcmp(s, "lazy") == 0) setenv("TUFF_PLE_IO", "mmap", 1);
+            else {
+                fprintf(stderr, "Error: --ple-io must be ram, mmap, or lazy (got '%s')\n", s);
                 { *rc = 2; return 0; }
             }
         } else if (strcmp(argv[i], "--tf-batch") == 0 && i + 1 < argc) {
@@ -3138,6 +3180,11 @@ static int run_jobs(const char *jobs_path, int cli_argc, char **cli_argv) {
 }
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--selftest-quant") == 0) {
+            return qwen4_gpu_quant_selftest();
+        }
+    }
     g_glob_def.mtp = g_spec_mtp; g_glob_def.draft = g_spec_draft; g_glob_def.draft_len = g_spec_draft_len;
     g_glob_def.ngram_n = g_spec_ngram_n; g_glob_def.ngram_min = g_spec_ngram_min;
     tm_reset();
