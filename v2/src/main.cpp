@@ -1,0 +1,177 @@
+#include "engine.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static std::vector<int32_t> parse_csv_ints(const char *s) {
+    std::vector<int32_t> out;
+    while (*s) {
+        char *end = nullptr;
+        long v = strtol(s, &end, 10);
+        if (end == s) break;
+        out.push_back((int32_t)v);
+        s = end;
+        if (*s == ',') s++;
+    }
+    return out;
+}
+
+int main(int argc, char **argv) {
+    leanlab::EngineConfig cfg;
+    cfg.pack_dir     = "/run/media/nii/pohjola/leanlab_qwen4_q3k";
+    cfg.shard1_gguf  = "/run/media/nii/pohjola/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf";
+    cfg.ple_gguf     = "/run/media/nii/pohjola/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf";
+    cfg.profile_path = "/run/media/nii/pohjola/tmp_strata_qwen4_q3k/expert-profile-real.bin";
+
+    std::vector<int32_t> prompt = {7734, 264, 4101, 12654, 709, 310, 12204, 76938, 4947, 5199, 7638, 321, 2830, 264, 4479, 889, 321, 3010, 10121, 13};
+    std::string prompts_file;
+    int n_gen = 64;
+    int warmup = 8;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--pack" && i + 1 < argc) cfg.pack_dir = argv[++i];
+        else if (a == "--shard1" && i + 1 < argc) cfg.shard1_gguf = argv[++i];
+        else if (a == "--ple-gguf" && i + 1 < argc) cfg.ple_gguf = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) cfg.profile_path = argv[++i];
+        else if (a == "-c" && i + 1 < argc) cfg.max_ctx = atoi(argv[++i]);
+        else if (a == "-n" && i + 1 < argc) n_gen = atoi(argv[++i]);
+        else if (a == "--warmup" && i + 1 < argc) warmup = atoi(argv[++i]);
+        else if (a == "--reserve-mib" && i + 1 < argc) cfg.reserve_mib = atoi(argv[++i]);
+        else if (a == "--threads" && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
+        else if (a == "--no-mtp") cfg.use_mtp = false;
+        else if (a == "--spec" && i + 1 < argc) {
+            cfg.spec_depth = atoi(argv[++i]);
+            cfg.use_mtp = (cfg.spec_depth > 0);
+        } else if (a == "--mtp-vocab" && i + 1 < argc) {
+            cfg.mtp_vocab = atoi(argv[++i]);
+        } else if (a == "--mtp-margin" && i + 1 < argc) {
+            cfg.mtp_margin_tau = (float)atof(argv[++i]);
+        }
+        else if (a == "--no-graph") cfg.use_graph = false;
+        else if (a == "--no-doorbell") cfg.use_doorbell = false;
+        else if (a == "--admit" && i + 1 < argc) cfg.admit_max = atoi(argv[++i]);
+        else if (a == "--ple-ram") cfg.ple_ram = true;
+        else if (a == "--prof") cfg.prof = true;
+        else if (a == "--kv" && i + 1 < argc) {
+            std::string kv = argv[++i];
+            cfg.kv_mode = (kv == "k8v4") ? leanlab::KV_K8V4 : leanlab::KV_INT8;
+        } else if (a == "--tokens" && i + 1 < argc) {
+            prompt = parse_csv_ints(argv[++i]);
+        } else if (a == "--prompts-file" && i + 1 < argc) {
+            prompts_file = argv[++i];
+        }
+    }
+
+    leanlab::LeanLabEngine eng;
+    if (!eng.init(cfg)) {
+        fprintf(stderr, "[leanlab] Engine init failed\n");
+        return 1;
+    }
+
+    if (!prompts_file.empty()) {
+        std::ifstream ifs(prompts_file);
+        if (!ifs) { fprintf(stderr, "[leanlab] Failed to open %s\n", prompts_file.c_str()); return 1; }
+        std::vector<std::pair<std::string, std::vector<int32_t>>> suite;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.empty()) continue;
+            auto bar = line.find('|');
+            if (bar == std::string::npos) continue;
+            suite.emplace_back(line.substr(0, bar), parse_csv_ints(line.c_str() + bar + 1));
+        }
+        if (suite.empty()) return 1;
+        // Single warmup matching Strata --serve (16 tokens on suite[0])
+        {
+            eng.reset();
+            int32_t cur = eng.prefill(suite[0].second.data(), (int)suite[0].second.size(), 0);
+            int p = (int)suite[0].second.size(), g = 0, em[leanlab::Q4_MAX_VERIFY_T];
+            while (g < 16) { int k = eng.spec_step(cur, p, em, nullptr); cur = em[k-1]; p += k; g += k; }
+        }
+        int tot_tok = 0; double tot_s = 0.0, tot_pf_s = 0.0, tot_dec_s = 0.0, sum_tps = 0.0;
+        for (auto &it : suite) {
+            eng.reset();
+            eng.reset_stats();
+            leanlab::StepStats st{};
+            int emitted[leanlab::Q4_MAX_VERIFY_T];
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t curr = eng.prefill(it.second.data(), (int)it.second.size(), 0);
+            auto t_pf = std::chrono::steady_clock::now();
+            int pos = (int)it.second.size();
+            int gen = 1; // count first token from prefill like Strata T
+            while (gen < n_gen) {
+                int k = eng.spec_step(curr, pos, emitted, &st);
+                curr = emitted[k - 1];
+                pos += k;
+                gen += k;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            double pf_s = std::chrono::duration<double>(t_pf - t0).count();
+            double dec_s = std::chrono::duration<double>(t1 - t_pf).count();
+            double dt = std::chrono::duration<double>(t1 - t0).count();
+            double dec_tps = (double)(gen - 1) / dec_s;
+            double acc_pct = st.drafted ? (100.0 * st.accepted / st.drafted) : 0.0;
+            printf("  %-28s : %3d tok | pf=%.3fs dec=%.3fs (%6.2f dec tok/s) | hit=%4.1f%% acc=%4.1f%% (%d/%d)\n",
+                   it.first.c_str(), gen, pf_s, dec_s, dec_tps, eng.cache_hit_rate(), acc_pct, st.accepted, st.drafted);
+            tot_tok += gen; tot_s += dt; tot_pf_s += pf_s; tot_dec_s += dec_s; sum_tps += dec_tps;
+        }
+        printf("\n[LEANLAB_SUITE] %d tok | total=%.3fs (%.2f agg) | pf=%.3fs | dec=%.3fs -> %.2f agg DEC tok/s (mean %.2f) | slots=%d\n",
+               tot_tok, tot_s, (double)tot_tok / tot_s, tot_pf_s, tot_dec_s,
+               (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots());
+        return 0;
+    }
+
+    fprintf(stderr, "[leanlab] Prefilling %zu tokens (ctx=%d, kv=%s, spec=%d, mtp_v=%d, slots=%d)...\n",
+            prompt.size(), cfg.max_ctx, cfg.kv_mode == leanlab::KV_K8V4 ? "k8v4" : "int8",
+            cfg.use_mtp ? cfg.spec_depth : 0, cfg.mtp_vocab, eng.cache_slots());
+
+    auto tp0 = std::chrono::steady_clock::now();
+    int32_t curr = eng.prefill(prompt.data(), (int)prompt.size(), 0);
+    auto tp1 = std::chrono::steady_clock::now();
+    double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
+    fprintf(stderr, "[leanlab] Prefill: %zu tok in %.3f s -> %.2f tok/s\n",
+            prompt.size(), pf_s, (double)prompt.size() / pf_s);
+
+    int pos = (int)prompt.size();
+    leanlab::StepStats st{};
+    int emitted[leanlab::Q4_MAX_VERIFY_T];
+    std::vector<int32_t> out_toks;
+    out_toks.push_back(curr);
+
+    int gen = 0;
+    bool timed = false;
+    auto td0 = std::chrono::steady_clock::now();
+    while (gen < warmup + n_gen) {
+        if (!timed && gen >= warmup) {
+            timed = true;
+            eng.reset_stats();
+            st = {};
+            td0 = std::chrono::steady_clock::now();
+        }
+        int k = eng.spec_step(curr, pos, emitted, &st);
+        for (int i = 0; i < k; ++i) out_toks.push_back(emitted[i]);
+        curr = emitted[k - 1];
+        pos += k;
+        gen += k;
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(td1 - td0).count();
+    int timed_gen = gen - warmup;
+    printf("[leanlab] Decode: %d tok in %.3f s -> %.2f tok/s | hit=%.1f%% | slots=%d\n",
+           timed_gen, dt, (double)timed_gen / dt, eng.cache_hit_rate(), eng.cache_slots());
+    if (cfg.prof) {
+        printf("[leanlab] Prof: verify=%.1f ms commit=%.1f ms draft=%.1f ms (drafted=%d acc=%d)\n",
+               st.ms_verify, st.ms_commit, st.ms_draft, st.drafted, st.accepted);
+        printf("[leanlab] Breakdown: router_wait=%.1f ms cpu_miss=%.1f ms ple_host=%.1f ms | gpu_est: pre=%.1f ms moe=%.1f ms (hits=%llu misses=%llu)\n",
+               st.ms_router_wait, st.ms_cpu_miss, st.ms_ple_host, st.ms_attn_gdn, st.ms_gpu_hits,
+               (unsigned long long)eng.cache_hits(), (unsigned long long)eng.cache_misses());
+    }
+    printf("tokens:");
+    for (size_t i = 0; i < out_toks.size(); ++i) printf("%s%d", i ? "," : " ", out_toks[i]);
+    printf("\n");
+    return 0;
+}

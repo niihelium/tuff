@@ -1,0 +1,83 @@
+#pragma once
+#include "pack_format.h"
+#include <cstdint>
+#include <vector>
+
+namespace leanlab {
+
+// Variable-size ("open_sized") GPU expert cache across all 41 layers (avg ~1.22 MiB/slot
+// vs tuff's worst-case 1.94 MiB/slot!). Seeded from expert-profile-real.bin + LFRU eviction.
+class ExpertCache {
+public:
+    ExpertCache() = default;
+    ~ExpertCache();
+
+    // Reserve a single contiguous VRAM slab of `budget_bytes` (aligned 128B) and carve
+    // variable-sized slots per layer according to `hdr.layers[il].slot_bytes`.
+    // If `profile_path` exists (Strata expert-profile.bin format), pre-populate hottest pairs.
+    bool init(const ExpertsGPUHeader &hdr,
+              const uint8_t *gpu_pack_base,
+              size_t budget_bytes,
+              const char *profile_path = nullptr,
+              void *copy_stream = nullptr);
+    void shutdown();
+
+    // Lookup (layer, expert_id): returns GPU base pointer of expert (GU at ptr, DN at ptr + gu_slot_bytes),
+    // or nullptr on miss. Updates LFRU counters when hit.
+    const uint8_t *lookup_gu(int layer, int expert_id);
+    const uint8_t *lookup_dn(int layer, int expert_id);
+    const uint8_t *slot_gu(int slot_idx) const;
+    const uint8_t *slot_dn(int slot_idx, int layer) const;
+    int lookup_slot(int layer, int expert_id, bool touch = true);
+
+    // Wait for copy_stream admissions before next tick reads them
+    void wait_admits(void *compute_stream);
+    bool admit_async(int layer, int expert_id, void *copy_stream);
+    void finish_tick(void *copy_stream = nullptr);
+
+    int total_slots() const { return (int)slots_.size(); }
+    size_t used_bytes() const { return used_bytes_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    void reset_stats() { hits_ = 0; misses_ = 0; }
+
+private:
+    struct Slot {
+        int32_t  layer     = -1;
+        int32_t  expert_id = -1;
+        uint64_t offset    = 0;     // byte offset in d_arena_
+        uint32_t bytes     = 0;
+        uint32_t freq      = 0;
+        uint64_t last_tick = 0;
+    };
+
+    const ExpertsGPUHeader *hdr_ = nullptr;
+    const uint8_t *host_base_ = nullptr;
+    uint8_t *d_arena_ = nullptr;
+    size_t budget_bytes_ = 0;
+    size_t used_bytes_ = 0;
+
+    // map_[layer * 256 + expert_id] -> slot index or -1
+    int32_t map_[Q4_TOTAL_LAYERS * Q4_N_EXPERTS];
+    // Per-layer list of slot indices (open_sized: each slot matches its layer's exact byte size!)
+    std::vector<int> layer_slots_[Q4_TOTAL_LAYERS];
+    std::vector<Slot> slots_;
+
+    uint64_t tick_ = 1;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    // Pinned host staging ring (avoids synchronous unpinned mmap cudaMemcpyAsync staging!)
+    static constexpr int STAGE_SLOTS = 8;
+    static constexpr size_t STAGE_BYTES = 2ULL << 20; // 2 MiB each (covers largest Q5_K/Q4_K expert)
+    uint8_t *h_stage_[STAGE_SLOTS]{};
+    void    *stage_ev_[STAGE_SLOTS]{};
+    bool     stage_armed_[STAGE_SLOTS]{};
+    int      stage_idx_ = 0;
+    uint16_t miss_cnt_[Q4_TOTAL_LAYERS * Q4_N_EXPERTS]{};
+    void    *ev_admit_ = nullptr; // cudaEvent_t synchronizing victim reuse & next-tick visibility
+    void    *ev_use_   = nullptr; // cudaEvent_t ensuring compute finished reading victim
+    bool     admit_queued_ = false;
+    bool     admit_event_recorded_ = false;
+};
+
+} // namespace leanlab

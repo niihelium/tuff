@@ -1,0 +1,1145 @@
+#include "kernels_sm86_moe.cuh"
+#include <cuda_fp16.h>
+#include <cmath>
+#include <cstdio>
+
+namespace leanlab {
+
+namespace {
+
+static constexpr int kWarp    = 32;
+static constexpr int kWarps   = 4;
+static constexpr int kQK_K    = 256;
+static constexpr int kQK2_0   = 64;
+static constexpr int kQ8Blk   = 32;
+
+static constexpr int kGuQ3Blk = Q4_N_EMBD / kQK_K;    // 8
+static constexpr int kDnQ3Blk = Q4_INTER  / kQK_K;    // 2
+static constexpr int kGuQ20Blk = Q4_N_EMBD / kQK2_0;  // 32
+static constexpr int kDnQ20Blk = Q4_INTER  / kQK2_0;  // 8
+static constexpr int kGuQ8Row = Q4_N_EMBD / kQ8Blk;   // 64
+static constexpr int kDnQ8Row = Q4_INTER  / kQ8Blk;   // 16
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int offset = kWarp / 2; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset, kWarp);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp8_sum(float v) {
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset, kWarp);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int offset = kWarp / 2; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset, kWarp));
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+__device__ __forceinline__ uint4 ld_v4_u32(const uint4 *ptr) {
+    uint4 v;
+    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void q3k_unpack_4_lop3(uint32_t vl, uint32_t hm_w, int half,
+                                                  int (&vi)[4]) {
+    const uint32_t vh_neg = (~hm_w) >> (4 * half);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t h0 = (vh_neg >> j) & 0x01010101u;
+        vi[j] = static_cast<int>(lop3_and_or(vl >> (2 * j), 0x03030303u, h0 * 0xFCu));
+    }
+}
+
+__device__ __forceinline__ void q3k_extract_scales4(uint4 sc_vec, int half, int qhi,
+                                                    int (&sc)[4]) {
+    const uint32_t sc01 = half ? sc_vec.z : sc_vec.x;
+    const uint32_t sc23 = half ? sc_vec.w : sc_vec.y;
+    const int sh0 = qhi * 8;
+    const int sh1 = sh0 + 16;
+    sc[0] = static_cast<int>(static_cast<int8_t>((sc01 >> sh0) & 0xFFu));
+    sc[1] = static_cast<int>(static_cast<int8_t>((sc01 >> sh1) & 0xFFu));
+    sc[2] = static_cast<int>(static_cast<int8_t>((sc23 >> sh0) & 0xFFu));
+    sc[3] = static_cast<int>(static_cast<int8_t>((sc23 >> sh1) & 0xFFu));
+}
+
+__device__ __forceinline__ void q2k_extract_sc_mn4(uint4 sc_vec, int half, int qhi,
+                                                   int (&sc)[4], int (&mn)[4]) {
+    const uint32_t sc01 = half ? sc_vec.z : sc_vec.x;
+    const uint32_t sc23 = half ? sc_vec.w : sc_vec.y;
+    const int sh0 = qhi * 8;
+    const int sh1 = sh0 + 16;
+    const uint32_t b0 = (sc01 >> sh0) & 0xFFu;
+    const uint32_t b1 = (sc01 >> sh1) & 0xFFu;
+    const uint32_t b2 = (sc23 >> sh0) & 0xFFu;
+    const uint32_t b3 = (sc23 >> sh1) & 0xFFu;
+    sc[0] = static_cast<int>(b0 & 0x0Fu); mn[0] = static_cast<int>(b0 >> 4);
+    sc[1] = static_cast<int>(b1 & 0x0Fu); mn[1] = static_cast<int>(b1 >> 4);
+    sc[2] = static_cast<int>(b2 & 0x0Fu); mn[2] = static_cast<int>(b2 >> 4);
+    sc[3] = static_cast<int>(b3 & 0x0Fu); mn[3] = static_cast<int>(b3 >> 4);
+}
+
+// Unpack 1 byte of Q2_0 (4 × 2-bit values) -> packed signed int8x4 in {-1, 0, +1, +2}.
+__device__ __forceinline__ int q20_unpack_byte_i8x4(uint32_t b) {
+    const uint32_t u = (b & 0x03u)
+                     | ((b << 6)  & 0x00000300u)
+                     | ((b << 12) & 0x00030000u)
+                     | ((b << 18) & 0x03000000u);
+    return static_cast<int>(__vsub4(u, 0x01010101u));
+}
+
+__device__ __forceinline__ uint32_t qk_scale_byte(uint32_t s0, uint32_t s1, uint32_t s2, int idx) {
+    const uint32_t w = (idx < 4) ? s0 : ((idx < 8) ? s1 : s2);
+    return (w >> (8 * (idx & 3))) & 0xFFu;
+}
+
+__device__ __forceinline__ void q45k_get_scale_min(int is, uint32_t s0, uint32_t s1, uint32_t s2,
+                                                   int &sc, int &mn) {
+    if (is < 4) {
+        sc = static_cast<int>(qk_scale_byte(s0, s1, s2, is) & 63u);
+        mn = static_cast<int>(qk_scale_byte(s0, s1, s2, is + 4) & 63u);
+    } else {
+        const uint32_t hi = qk_scale_byte(s0, s1, s2, is + 4);
+        const uint32_t a  = qk_scale_byte(s0, s1, s2, is - 4);
+        const uint32_t b  = qk_scale_byte(s0, s1, s2, is);
+        sc = static_cast<int>((hi & 0x0Fu) | ((a >> 6) << 4));
+        mn = static_cast<int>((hi >> 4)    | ((b >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ float2 half2_bits_to_float2(uint32_t bits) {
+    const half2 h = *reinterpret_cast<const half2 *>(&bits);
+    return __half22float2(h);
+}
+
+// -----------------------------------------------------------------------------
+// Q8_1 quantization kernels (1 warp per 32-element block)
+// -----------------------------------------------------------------------------
+__global__ void quant_q8_1_f32_kernel(const float *__restrict__ x,
+                                      MoeQ81Block *__restrict__ dst,
+                                      int n_blocks_per_tok, int T) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int blk = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= T || blk >= n_blocks_per_tok) return;
+
+    const size_t out_idx = static_cast<size_t>(t) * n_blocks_per_tok + blk;
+    const float v = x[out_idx * kQ8Blk + lane];
+    const float amax = warp_max(fabsf(v));
+    const float sum = warp_sum(v);
+
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = max(-127, min(127, q));
+
+    dst[out_idx].qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        dst[out_idx].d = d;
+        dst[out_idx].s = sum;
+    }
+}
+
+// Masked quantization of d_act [n_uniq, T, Q4_INTER] -> d_act_q8 [n_uniq, T, 16]
+__global__ void quant_act_q8_1_masked_kernel(const float *__restrict__ act,
+                                             const uint32_t *__restrict__ tok_mask,
+                                             MoeQ81Block *__restrict__ act_q8,
+                                             int n_uniq, int T,
+                                             const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int blk = static_cast<int>(blockIdx.x) * kWarps + warp_id; // 0..15
+    const int t = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.z);
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || t >= T || blk >= kDnQ8Row) return;
+    if (((tok_mask[e] >> t) & 1u) == 0u) return;
+
+    const size_t row_idx = static_cast<size_t>(e) * T + t;
+    const size_t q_idx = row_idx * kDnQ8Row + blk;
+    const float v = act[q_idx * kQ8Blk + lane];
+    const float amax = warp_max(fabsf(v));
+    const float sum = warp_sum(v);
+
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = max(-127, min(127, q));
+
+    act_q8[q_idx].qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        act_q8[q_idx].d = d;
+        act_q8[q_idx].s = sum;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fused Gate+Up + SiLU kernels (1 warp per intermediate row r, T in 1..4)
+// -----------------------------------------------------------------------------
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q3k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const MoeQ81Block *__restrict__ x_q8,
+                                  float *__restrict__ act_out,
+                                  uint32_t qs_off, uint32_t hm_off,
+                                  uint32_t sc_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+    const uint4 *w_hm = reinterpret_cast<const uint4 *>(base + hm_off);
+    const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
+    const half  *w_d  = reinterpret_cast<const half  *>(base + d_off);
+
+    const size_t g_row = static_cast<size_t>(r) * 2;
+    const size_t u_row = g_row + 1;
+    const int b = lane >> 2;
+    const int sub = lane & 3;
+    const int half_id = sub >> 1;
+    const int qhi = sub & 1;
+
+    const size_t g_blk = g_row * kGuQ3Blk + b;
+    const size_t u_blk = u_row * kGuQ3Blk + b;
+
+    const uint4 g_qs = ld_v4_u32(w_qs + g_row * 32 + lane);
+    const uint4 g_hm = ld_v4_u32(w_hm + g_blk * 2 + qhi);
+    const uint4 g_sc_vec = ld_v4_u32(w_sc + g_blk);
+    const float g_d3 = __half2float(__ldg(w_d + g_blk));
+
+    const uint4 u_qs = ld_v4_u32(w_qs + u_row * 32 + lane);
+    const uint4 u_hm = ld_v4_u32(w_hm + u_blk * 2 + qhi);
+    const uint4 u_sc_vec = ld_v4_u32(w_sc + u_blk);
+    const float u_d3 = __half2float(__ldg(w_d + u_blk));
+
+    int g_sc[4], u_sc[4];
+    q3k_extract_scales4(g_sc_vec, half_id, qhi, g_sc);
+    q3k_extract_scales4(u_sc_vec, half_id, qhi, u_sc);
+
+    const uint32_t g_qs_arr[4] = {g_qs.x, g_qs.y, g_qs.z, g_qs.w};
+    const uint32_t g_hm_arr[4] = {g_hm.x, g_hm.y, g_hm.z, g_hm.w};
+    const uint32_t u_qs_arr[4] = {u_qs.x, u_qs.y, u_qs.z, u_qs.w};
+    const uint32_t u_hm_arr[4] = {u_hm.x, u_hm.y, u_hm.z, u_hm.w};
+
+    const MoeQ81Block *xe = x_q8 + b * 8 + half_id * 4;
+
+    float g_acc[T], u_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        g_acc[t] = 0.0f;
+        u_acc[t] = 0.0f;
+    }
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int lane4 = qhi * 4 + k;
+        int g_vi[4], u_vi[4];
+        q3k_unpack_4_lop3(g_qs_arr[k], g_hm_arr[k], half_id, g_vi);
+        q3k_unpack_4_lop3(u_qs_arr[k], u_hm_arr[k], half_id, u_vi);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const MoeQ81Block *xb = xe + t * kGuQ8Row;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int act = reinterpret_cast<const int *>(xb[j].qs)[lane4];
+                const float d8 = xb[j].d;
+                g_acc[t] += d8 * static_cast<float>(__dp4a(g_vi[j], act, 0) * g_sc[j]);
+                u_acc[t] += d8 * static_cast<float>(__dp4a(u_vi[j], act, 0) * u_sc[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if ((mask & (1u << t)) == 0u) continue;
+        const float gs = warp_sum(g_acc[t] * g_d3);
+        const float us = warp_sum(u_acc[t] * u_d3);
+        if (lane == 0) {
+            act_out[(static_cast<size_t>(e) * T + t) * Q4_INTER + r] = silu_f32(gs) * us;
+        }
+    }
+}
+
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q2k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const MoeQ81Block *__restrict__ x_q8,
+                                  float *__restrict__ act_out,
+                                  uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+    const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
+    const half2 *w_d  = reinterpret_cast<const half2 *>(base + d_off);
+
+    const size_t g_row = static_cast<size_t>(r) * 2;
+    const size_t u_row = g_row + 1;
+    const int b = lane >> 2;
+    const int sub = lane & 3;
+    const int half = sub >> 1;
+    const int qhi = sub & 1;
+
+    const size_t g_blk = g_row * kGuQ3Blk + b;
+    const size_t u_blk = u_row * kGuQ3Blk + b;
+
+    const uint4 g_qs = ld_v4_u32(w_qs + g_row * 32 + lane);
+    const uint4 g_sc_vec = ld_v4_u32(w_sc + g_blk);
+    const float2 g_dd = __half22float2(__ldg(w_d + g_blk));
+
+    const uint4 u_qs = ld_v4_u32(w_qs + u_row * 32 + lane);
+    const uint4 u_sc_vec = ld_v4_u32(w_sc + u_blk);
+    const float2 u_dd = __half22float2(__ldg(w_d + u_blk));
+
+    int g_sc[4], g_mn[4], u_sc[4], u_mn[4];
+    q2k_extract_sc_mn4(g_sc_vec, half, qhi, g_sc, g_mn);
+    q2k_extract_sc_mn4(u_sc_vec, half, qhi, u_sc, u_mn);
+
+    const uint32_t g_qs_arr[4] = {g_qs.x, g_qs.y, g_qs.z, g_qs.w};
+    const uint32_t u_qs_arr[4] = {u_qs.x, u_qs.y, u_qs.z, u_qs.w};
+    const MoeQ81Block *xe = x_q8 + b * 8 + half * 4;
+
+    float g_pos[T], g_neg[T], u_pos[T], u_neg[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        g_pos[t] = 0.0f; g_neg[t] = 0.0f;
+        u_pos[t] = 0.0f; u_neg[t] = 0.0f;
+    }
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int lane4 = qhi * 4 + k;
+        const uint32_t g_w = g_qs_arr[k];
+        const uint32_t u_w = u_qs_arr[k];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const MoeQ81Block *xb = xe + t * kGuQ8Row;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int act = reinterpret_cast<const int *>(xb[j].qs)[lane4];
+                const float d8 = xb[j].d;
+                const int sum_a = __dp4a(0x01010101, act, 0);
+                const int gq = static_cast<int>((g_w >> (2 * j)) & 0x03030303u);
+                const int uq = static_cast<int>((u_w >> (2 * j)) & 0x03030303u);
+                g_pos[t] += d8 * static_cast<float>(__dp4a(gq, act, 0) * g_sc[j]);
+                g_neg[t] += d8 * static_cast<float>(sum_a * g_mn[j]);
+                u_pos[t] += d8 * static_cast<float>(__dp4a(uq, act, 0) * u_sc[j]);
+                u_neg[t] += d8 * static_cast<float>(sum_a * u_mn[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if ((mask & (1u << t)) == 0u) continue;
+        const float gs = warp_sum(g_dd.x * g_pos[t] - g_dd.y * g_neg[t]);
+        const float us = warp_sum(u_dd.x * u_pos[t] - u_dd.y * u_neg[t]);
+        if (lane == 0) {
+            act_out[(static_cast<size_t>(e) * T + t) * Q4_INTER + r] = silu_f32(gs) * us;
+        }
+    }
+}
+
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q20_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const MoeQ81Block *__restrict__ x_q8,
+                                  float *__restrict__ act_out,
+                                  uint32_t qs_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x); // 0..31 = 1 block of 64 elems each
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+    const half  *w_d  = reinterpret_cast<const half  *>(base + d_off);
+
+    const size_t g_idx = (static_cast<size_t>(r) * 2)     * kGuQ20Blk + lane;
+    const size_t u_idx = (static_cast<size_t>(r) * 2 + 1) * kGuQ20Blk + lane;
+
+    const uint4 g_qs = ld_v4_u32(w_qs + g_idx);
+    const uint4 u_qs = ld_v4_u32(w_qs + u_idx);
+    const float g_dw = __half2float(__ldg(w_d + g_idx));
+    const float u_dw = __half2float(__ldg(w_d + u_idx));
+
+    const uint32_t g_arr[4] = {g_qs.x, g_qs.y, g_qs.z, g_qs.w};
+    const uint32_t u_arr[4] = {u_qs.x, u_qs.y, u_qs.z, u_qs.w};
+    const MoeQ81Block *xe = x_q8 + lane * 2;
+
+    float g_acc[T], u_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        g_acc[t] = 0.0f;
+        u_acc[t] = 0.0f;
+    }
+
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const int half_b = w >> 1; // 0 or 1 (which 32-elem Q8_1 block)
+        const int off4 = (w & 1) * 4;
+        const uint32_t gw = g_arr[w];
+        const uint32_t uw = u_arr[w];
+        int g_vi[4], u_vi[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            g_vi[c] = q20_unpack_byte_i8x4((gw >> (8 * c)) & 0xFFu);
+            u_vi[c] = q20_unpack_byte_i8x4((uw >> (8 * c)) & 0xFFu);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const MoeQ81Block &xb = xe[t * kGuQ8Row + half_b];
+            const int *aq = reinterpret_cast<const int *>(xb.qs) + off4;
+            int gs = 0, us = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                gs = __dp4a(g_vi[c], aq[c], gs);
+                us = __dp4a(u_vi[c], aq[c], us);
+            }
+            g_acc[t] += xb.d * static_cast<float>(gs);
+            u_acc[t] += xb.d * static_cast<float>(us);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if ((mask & (1u << t)) == 0u) continue;
+        const float gs = warp_sum(g_acc[t] * g_dw);
+        const float us = warp_sum(u_acc[t] * u_dw);
+        if (lane == 0) {
+            act_out[(static_cast<size_t>(e) * T + t) * Q4_INTER + r] = silu_f32(gs) * us;
+        }
+    }
+}
+
+// Raw 16B-aligned Q4_K / Q5_K helper: compute 1 chunk of 64 elems (j in 0..3) against FP32 x.
+template <bool IsQ5K>
+__device__ __forceinline__ float q45k_chunk_dot_f32(const uint8_t *blk_ptr, int j,
+                                                    const float *xp) {
+    const uint4 hdr = ld_v4_u32(reinterpret_cast<const uint4 *>(blk_ptr));
+    const float2 dd = half2_bits_to_float2(hdr.x);
+    int sc0, mn0, sc1, mn1;
+    q45k_get_scale_min(2 * j + 0, hdr.y, hdr.z, hdr.w, sc0, mn0);
+    q45k_get_scale_min(2 * j + 1, hdr.y, hdr.z, hdr.w, sc1, mn1);
+    const float d0 = dd.x * static_cast<float>(sc0);
+    const float m0 = dd.y * static_cast<float>(mn0);
+    const float d1 = dd.x * static_cast<float>(sc1);
+    const float m1 = dd.y * static_cast<float>(mn1);
+
+    const uint4 *qs_p = reinterpret_cast<const uint4 *>(blk_ptr + (IsQ5K ? 48 : 16)) + j * 2;
+    const uint4 *qh_p = IsQ5K ? reinterpret_cast<const uint4 *>(blk_ptr + 16) : nullptr;
+    const uint8_t bit0 = static_cast<uint8_t>(1u << (2 * j));
+    const uint8_t bit1 = static_cast<uint8_t>(2u << (2 * j));
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const uint4 qv = ld_v4_u32(qs_p + part);
+        const uint32_t qa[4] = {qv.x, qv.y, qv.z, qv.w};
+        uint32_t ha[4] = {0, 0, 0, 0};
+        if constexpr (IsQ5K) {
+            const uint4 hv = ld_v4_u32(qh_p + part);
+            ha[0] = hv.x; ha[1] = hv.y; ha[2] = hv.z; ha[3] = hv.w;
+        }
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t qw = qa[w];
+            const uint32_t hw = ha[w];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int l = part * 16 + w * 4 + c;
+                const uint32_t qb = (qw >> (8 * c)) & 0xFFu;
+                int ql = static_cast<int>(qb & 0x0Fu);
+                int qh = static_cast<int>(qb >> 4);
+                if constexpr (IsQ5K) {
+                    const uint32_t hb = (hw >> (8 * c)) & 0xFFu;
+                    if (hb & bit0) ql += 16;
+                    if (hb & bit1) qh += 16;
+                }
+                sum += (d0 * static_cast<float>(ql) - m0) * xp[l];
+                sum += (d1 * static_cast<float>(qh) - m1) * xp[l + 32];
+            }
+        }
+    }
+    return sum;
+}
+
+template <bool IsQ5K, int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q45k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                   const uint32_t *__restrict__ tok_mask,
+                                   const float *__restrict__ x_f32,
+                                   const MoeQ81Block *__restrict__ x_q8,
+                                   float *__restrict__ act_out,
+                                   uint32_t qs_off, uint32_t row_stride,
+                                   int n_uniq,
+                                   const int *__restrict__ d_n_uniq = nullptr) {
+    constexpr int kBlkBytes = IsQ5K ? 176 : 144;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const int b = lane >> 2;  // 0..7
+    const int j = lane & 3;   // 0..3
+    const uint8_t *g_blk = base + qs_off + static_cast<size_t>(2 * r)     * row_stride + b * kBlkBytes;
+    const uint8_t *u_blk = base + qs_off + static_cast<size_t>(2 * r + 1) * row_stride + b * kBlkBytes;
+
+    // Precompute unpacked 64-byte weights once across all tokens t in mask
+    float g_acc[T], u_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        g_acc[t] = 0.0f;
+        u_acc[t] = 0.0f;
+    }
+
+    if (x_f32 != nullptr) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const float *xp = x_f32 + static_cast<size_t>(t) * Q4_N_EMBD + b * kQK_K + j * 64;
+            g_acc[t] = q45k_chunk_dot_f32<IsQ5K>(g_blk, j, xp);
+            u_acc[t] = q45k_chunk_dot_f32<IsQ5K>(u_blk, j, xp);
+        }
+    } else {
+        // Fallback if caller passed null d_x_f32: dequantize directly from d_x_q8
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const MoeQ81Block *xb = x_q8 + static_cast<size_t>(t) * kGuQ8Row + b * 8 + j * 2;
+            const uint4 ghdr = ld_v4_u32(reinterpret_cast<const uint4 *>(g_blk));
+            const uint4 uhdr = ld_v4_u32(reinterpret_cast<const uint4 *>(u_blk));
+            const float2 gdd = half2_bits_to_float2(ghdr.x);
+            const float2 udd = half2_bits_to_float2(uhdr.x);
+            int gsc0, gmn0, gsc1, gmn1, usc0, umn0, usc1, umn1;
+            q45k_get_scale_min(2 * j + 0, ghdr.y, ghdr.z, ghdr.w, gsc0, gmn0);
+            q45k_get_scale_min(2 * j + 1, ghdr.y, ghdr.z, ghdr.w, gsc1, gmn1);
+            q45k_get_scale_min(2 * j + 0, uhdr.y, uhdr.z, uhdr.w, usc0, umn0);
+            q45k_get_scale_min(2 * j + 1, uhdr.y, uhdr.z, uhdr.w, usc1, umn1);
+
+            const uint4 *gqs = reinterpret_cast<const uint4 *>(g_blk + (IsQ5K ? 48 : 16)) + j * 2;
+            const uint4 *uqs = reinterpret_cast<const uint4 *>(u_blk + (IsQ5K ? 48 : 16)) + j * 2;
+            const uint4 *gqh = IsQ5K ? reinterpret_cast<const uint4 *>(g_blk + 16) : nullptr;
+            const uint4 *uqh = IsQ5K ? reinterpret_cast<const uint4 *>(u_blk + 16) : nullptr;
+            const uint32_t bit0 = 1u << (2 * j);
+            const uint32_t bit1 = 2u << (2 * j);
+
+            int gp0 = 0, gp1 = 0, up0 = 0, up1 = 0, s0 = 0, s1 = 0;
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const uint4 gqv = ld_v4_u32(gqs + part);
+                const uint4 uqv = ld_v4_u32(uqs + part);
+                const uint32_t gqa[4] = {gqv.x, gqv.y, gqv.z, gqv.w};
+                const uint32_t uqa[4] = {uqv.x, uqv.y, uqv.z, uqv.w};
+                uint32_t gha[4] = {0, 0, 0, 0}, uha[4] = {0, 0, 0, 0};
+                if constexpr (IsQ5K) {
+                    const uint4 ghv = ld_v4_u32(gqh + part);
+                    const uint4 uhv = ld_v4_u32(uqh + part);
+                    gha[0] = ghv.x; gha[1] = ghv.y; gha[2] = ghv.z; gha[3] = ghv.w;
+                    uha[0] = uhv.x; uha[1] = uhv.y; uha[2] = uhv.z; uha[3] = uhv.w;
+                }
+                const int *aq0 = reinterpret_cast<const int *>(xb[0].qs) + part * 4;
+                const int *aq1 = reinterpret_cast<const int *>(xb[1].qs) + part * 4;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    uint32_t gl = gqa[w] & 0x0F0F0F0Fu;
+                    uint32_t gh = (gqa[w] >> 4) & 0x0F0F0F0Fu;
+                    uint32_t ul = uqa[w] & 0x0F0F0F0Fu;
+                    uint32_t uh = (uqa[w] >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (IsQ5K) {
+                        const uint32_t gb0 = ((gha[w] >> (2 * j)) & 0x01010101u) << 4;
+                        const uint32_t gb1 = ((gha[w] >> (2 * j + 1)) & 0x01010101u) << 4;
+                        const uint32_t ub0 = ((uha[w] >> (2 * j)) & 0x01010101u) << 4;
+                        const uint32_t ub1 = ((uha[w] >> (2 * j + 1)) & 0x01010101u) << 4;
+                        gl |= gb0; gh |= gb1; ul |= ub0; uh |= ub1;
+                    }
+                    (void)bit0; (void)bit1;
+                    gp0 = __dp4a(static_cast<int>(gl), aq0[w], gp0);
+                    gp1 = __dp4a(static_cast<int>(gh), aq1[w], gp1);
+                    up0 = __dp4a(static_cast<int>(ul), aq0[w], up0);
+                    up1 = __dp4a(static_cast<int>(uh), aq1[w], up1);
+                    s0  = __dp4a(0x01010101, aq0[w], s0);
+                    s1  = __dp4a(0x01010101, aq1[w], s1);
+                }
+            }
+            const float d80 = xb[0].d, d81 = xb[1].d;
+            g_acc[t] = d80 * (gdd.x * static_cast<float>(gp0 * gsc0) - gdd.y * static_cast<float>(s0 * gmn0))
+                     + d81 * (gdd.x * static_cast<float>(gp1 * gsc1) - gdd.y * static_cast<float>(s1 * gmn1));
+            u_acc[t] = d80 * (udd.x * static_cast<float>(up0 * usc0) - udd.y * static_cast<float>(s0 * umn0))
+                     + d81 * (udd.x * static_cast<float>(up1 * usc1) - udd.y * static_cast<float>(s1 * umn1));
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if ((mask & (1u << t)) == 0u) continue;
+        const float gs = warp_sum(g_acc[t]);
+        const float us = warp_sum(u_acc[t]);
+        if (lane == 0) {
+            act_out[(static_cast<size_t>(e) * T + t) * Q4_INTER + r] = silu_f32(gs) * us;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Down-projection + deterministic accumulation into d_block_out [T, Q4_N_EMBD]
+// 8 threads per output row (4 rows per warp), loops e = 0..n_uniq-1 in fixed order.
+// -----------------------------------------------------------------------------
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_dn_q3k_kernel(const uint8_t *const *__restrict__ dn_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const float *__restrict__ tok_w,
+                                  const MoeQ81Block *__restrict__ act_q8,
+                                  float *__restrict__ block_out,
+                                  uint32_t qs_off, uint32_t hm_off,
+                                  uint32_t sc_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int lane8 = lane & 7;
+    const int row_in_warp = lane >> 3;
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
+    if (row >= Q4_N_EMBD) return;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0) return;
+
+    const int b = lane8 >> 2;
+    const int sub = lane8 & 3;
+    const int half_id = sub >> 1;
+    const int qhi = sub & 1;
+    const size_t blk = static_cast<size_t>(row) * kDnQ3Blk + b;
+
+    float out_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) out_acc[t] = 0.0f;
+
+    for (int e = 0; e < n_eff; ++e) {
+        const uint32_t mask = tok_mask[e];
+        const uint8_t *base = dn_ptrs[e];
+        if (!base || mask == 0u) continue;
+
+        const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+        const uint4 *w_hm = reinterpret_cast<const uint4 *>(base + hm_off);
+        const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
+        const __half *w_d = reinterpret_cast<const __half *>(base + d_off);
+
+        const uint4 qs_vec = ld_v4_u32(w_qs + static_cast<size_t>(row) * 8 + lane8);
+        const uint4 hm_vec = ld_v4_u32(w_hm + blk * 2 + qhi);
+        const uint4 sc_vec = ld_v4_u32(w_sc + blk);
+        const float d3 = __half2float(__ldg(w_d + blk));
+
+        int sc[4];
+        q3k_extract_scales4(sc_vec, half_id, qhi, sc);
+
+        const uint32_t qs_arr[4] = {qs_vec.x, qs_vec.y, qs_vec.z, qs_vec.w};
+        const uint32_t hm_arr[4] = {hm_vec.x, hm_vec.y, hm_vec.z, hm_vec.w};
+        const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * T * kDnQ8Row + b * 8 + half_id * 4;
+
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int lane4 = qhi * 4 + k;
+            int vi[4];
+            q3k_unpack_4_lop3(qs_arr[k], hm_arr[k], half_id, vi);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if ((mask & (1u << t)) == 0u) continue;
+                const MoeQ81Block *xb = ae + t * kDnQ8Row;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int act = reinterpret_cast<const int *>(xb[j].qs)[lane4];
+                    const float d8 = xb[j].d;
+                    acc[t] += d8 * static_cast<float>(__dp4a(vi[j], act, 0) * sc[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            out_acc[t] += tok_w[e * T + t] * (acc[t] * d3);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = warp8_sum(out_acc[t]);
+        if (lane8 == 0) {
+            block_out[static_cast<size_t>(t) * Q4_N_EMBD + row] += sum;
+        }
+    }
+}
+
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_dn_q2k_kernel(const uint8_t *const *__restrict__ dn_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const float *__restrict__ tok_w,
+                                  const MoeQ81Block *__restrict__ act_q8,
+                                  float *__restrict__ block_out,
+                                  uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int lane8 = lane & 7;
+    const int row_in_warp = lane >> 3;
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
+    if (row >= Q4_N_EMBD) return;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0) return;
+
+    const int b = lane8 >> 2;
+    const int sub = lane8 & 3;
+    const int half = sub >> 1;
+    const int qhi = sub & 1;
+    const size_t blk = static_cast<size_t>(row) * kDnQ3Blk + b;
+
+    float out_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) out_acc[t] = 0.0f;
+
+    for (int e = 0; e < n_eff; ++e) {
+        const uint32_t mask = tok_mask[e];
+        const uint8_t *base = dn_ptrs[e];
+        if (!base || mask == 0u) continue;
+
+        const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+        const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
+        const half2 *w_d  = reinterpret_cast<const half2 *>(base + d_off);
+
+        const uint4 qs_vec = ld_v4_u32(w_qs + static_cast<size_t>(row) * 8 + lane8);
+        const uint4 sc_vec = ld_v4_u32(w_sc + blk);
+        const float2 dd = __half22float2(__ldg(w_d + blk));
+
+        int sc[4], mn[4];
+        q2k_extract_sc_mn4(sc_vec, half, qhi, sc, mn);
+
+        const uint32_t qs_arr[4] = {qs_vec.x, qs_vec.y, qs_vec.z, qs_vec.w};
+        const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * T * kDnQ8Row + b * 8 + half * 4;
+
+        float pos[T], neg[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) { pos[t] = 0.0f; neg[t] = 0.0f; }
+
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int lane4 = qhi * 4 + k;
+            const uint32_t qw = qs_arr[k];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if ((mask & (1u << t)) == 0u) continue;
+                const MoeQ81Block *xb = ae + t * kDnQ8Row;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int act = reinterpret_cast<const int *>(xb[j].qs)[lane4];
+                    const float d8 = xb[j].d;
+                    const int qv = static_cast<int>((qw >> (2 * j)) & 0x03030303u);
+                    const int sa = __dp4a(0x01010101, act, 0);
+                    pos[t] += d8 * static_cast<float>(__dp4a(qv, act, 0) * sc[j]);
+                    neg[t] += d8 * static_cast<float>(sa * mn[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            out_acc[t] += tok_w[e * T + t] * (dd.x * pos[t] - dd.y * neg[t]);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = warp8_sum(out_acc[t]);
+        if (lane8 == 0) {
+            block_out[static_cast<size_t>(t) * Q4_N_EMBD + row] += sum;
+        }
+    }
+}
+
+template <int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_dn_q20_kernel(const uint8_t *const *__restrict__ dn_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const float *__restrict__ tok_w,
+                                  const MoeQ81Block *__restrict__ act_q8,
+                                  float *__restrict__ block_out,
+                                  uint32_t qs_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int lane8 = lane & 7; // 0..7 = 8 blocks of 64 elems in row
+    const int row_in_warp = lane >> 3;
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
+    if (row >= Q4_N_EMBD) return;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0) return;
+
+    const size_t blk_idx = static_cast<size_t>(row) * kDnQ20Blk + lane8;
+    float out_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) out_acc[t] = 0.0f;
+
+    for (int e = 0; e < n_eff; ++e) {
+        const uint32_t mask = tok_mask[e];
+        const uint8_t *base = dn_ptrs[e];
+        if (!base || mask == 0u) continue;
+
+        const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
+        const half  *w_d  = reinterpret_cast<const half  *>(base + d_off);
+
+        const uint4 qs_vec = ld_v4_u32(w_qs + blk_idx);
+        const float dw = __half2float(__ldg(w_d + blk_idx));
+        const uint32_t q_arr[4] = {qs_vec.x, qs_vec.y, qs_vec.z, qs_vec.w};
+        const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * T * kDnQ8Row + lane8 * 2;
+
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const int half_b = w >> 1;
+            const int off4 = (w & 1) * 4;
+            const uint32_t qw = q_arr[w];
+            int vi[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                vi[c] = q20_unpack_byte_i8x4((qw >> (8 * c)) & 0xFFu);
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if ((mask & (1u << t)) == 0u) continue;
+                const MoeQ81Block &xb = ae[t * kDnQ8Row + half_b];
+                const int *aq = reinterpret_cast<const int *>(xb.qs) + off4;
+                int s = 0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s = __dp4a(vi[c], aq[c], s);
+                }
+                acc[t] += xb.d * static_cast<float>(s);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            out_acc[t] += tok_w[e * T + t] * (acc[t] * dw);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = warp8_sum(out_acc[t]);
+        if (lane8 == 0) {
+            block_out[static_cast<size_t>(t) * Q4_N_EMBD + row] += sum;
+        }
+    }
+}
+
+template <bool IsQ5K, int T>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_dn_q45k_kernel(const uint8_t *const *__restrict__ dn_ptrs,
+                                   const uint32_t *__restrict__ tok_mask,
+                                   const float *__restrict__ tok_w,
+                                   const float *__restrict__ act_f32,
+                                   float *__restrict__ block_out,
+                                   uint32_t qs_off, uint32_t row_stride,
+                                   int n_uniq,
+                                   const int *__restrict__ d_n_uniq = nullptr) {
+    constexpr int kBlkBytes = IsQ5K ? 176 : 144;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int lane8 = lane & 7;
+    const int row_in_warp = lane >> 3;
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
+    if (row >= Q4_N_EMBD) return;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0) return;
+
+    const int b = lane8 >> 2; // 0..1
+    const int j = lane8 & 3;  // 0..3
+
+    float out_acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) out_acc[t] = 0.0f;
+
+    for (int e = 0; e < n_eff; ++e) {
+        const uint32_t mask = tok_mask[e];
+        const uint8_t *base = dn_ptrs[e];
+        if (!base || mask == 0u) continue;
+
+        const uint8_t *blk_ptr = base + qs_off + static_cast<size_t>(row) * row_stride + b * kBlkBytes;
+        const float *ae = act_f32 + static_cast<size_t>(e) * T * Q4_INTER + b * kQK_K + j * 64;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if ((mask & (1u << t)) == 0u) continue;
+            const float val = q45k_chunk_dot_f32<IsQ5K>(blk_ptr, j, ae + t * Q4_INTER);
+            out_acc[t] += tok_w[e * T + t] * val;
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float sum = warp8_sum(out_acc[t]);
+        if (lane8 == 0) {
+            block_out[static_cast<size_t>(t) * Q4_N_EMBD + row] += sum;
+        }
+    }
+}
+
+template <int T>
+void launch_gu_t(const LayerExpDescGPU &desc,
+                 const uint8_t *const *d_gu_ptrs,
+                 const uint32_t *d_tok_mask,
+                 const MoeQ81Block *d_x_q8,
+                 const float *d_x_f32,
+                 float *d_act,
+                 int n_uniq,
+                 const int *d_n_uniq,
+                 cudaStream_t stream) {
+    dim3 block(kWarp, kWarps);
+    dim3 grid((Q4_INTER + kWarps - 1) / kWarps, n_uniq);
+    switch (desc.gate_qtype) {
+        case QT_Q3_K:
+            moe_gu_q3k_kernel<T><<<grid, block, 0, stream>>>(
+                d_gu_ptrs, d_tok_mask, d_x_q8, d_act,
+                desc.gu_qs_off, desc.gu_hm_off, desc.gu_sc_off, desc.gu_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q2_K:
+            moe_gu_q2k_kernel<T><<<grid, block, 0, stream>>>(
+                d_gu_ptrs, d_tok_mask, d_x_q8, d_act,
+                desc.gu_qs_off, desc.gu_sc_off, desc.gu_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q2_0:
+            moe_gu_q20_kernel<T><<<grid, block, 0, stream>>>(
+                d_gu_ptrs, d_tok_mask, d_x_q8, d_act,
+                desc.gu_qs_off, desc.gu_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q4_K: {
+            const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q4_K, Q4_N_EMBD), 16));
+            moe_gu_q45k_kernel<false, T><<<grid, block, 0, stream>>>(
+                d_gu_ptrs, d_tok_mask, d_x_f32, d_x_q8, d_act,
+                desc.gu_qs_off, stride, n_uniq, d_n_uniq);
+            break;
+        }
+        case QT_Q5_K: {
+            const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q5_K, Q4_N_EMBD), 16));
+            moe_gu_q45k_kernel<true, T><<<grid, block, 0, stream>>>(
+                d_gu_ptrs, d_tok_mask, d_x_f32, d_x_q8, d_act,
+                desc.gu_qs_off, stride, n_uniq, d_n_uniq);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+template <int T>
+void launch_dn_t(const LayerExpDescGPU &desc,
+                 const uint8_t *const *d_dn_ptrs,
+                 const uint32_t *d_tok_mask,
+                 const float *d_tok_w,
+                 const float *d_act,
+                 const MoeQ81Block *d_act_q8,
+                 float *d_block_out,
+                 int n_uniq,
+                 const int *d_n_uniq,
+                 cudaStream_t stream) {
+    dim3 block(kWarp, kWarps);
+    dim3 grid((Q4_N_EMBD + kWarps * 4 - 1) / (kWarps * 4));
+    switch (desc.down_qtype) {
+        case QT_Q3_K:
+            moe_dn_q3k_kernel<T><<<grid, block, 0, stream>>>(
+                d_dn_ptrs, d_tok_mask, d_tok_w, d_act_q8, d_block_out,
+                desc.dn_qs_off, desc.dn_hm_off, desc.dn_sc_off, desc.dn_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q2_K:
+            moe_dn_q2k_kernel<T><<<grid, block, 0, stream>>>(
+                d_dn_ptrs, d_tok_mask, d_tok_w, d_act_q8, d_block_out,
+                desc.dn_qs_off, desc.dn_sc_off, desc.dn_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q2_0:
+            moe_dn_q20_kernel<T><<<grid, block, 0, stream>>>(
+                d_dn_ptrs, d_tok_mask, d_tok_w, d_act_q8, d_block_out,
+                desc.dn_qs_off, desc.dn_d_off, n_uniq, d_n_uniq);
+            break;
+        case QT_Q4_K: {
+            const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q4_K, Q4_INTER), 16));
+            moe_dn_q45k_kernel<false, T><<<grid, block, 0, stream>>>(
+                d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_block_out,
+                desc.dn_qs_off, stride, n_uniq, d_n_uniq);
+            break;
+        }
+        case QT_Q5_K: {
+            const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q5_K, Q4_INTER), 16));
+            moe_dn_q45k_kernel<true, T><<<grid, block, 0, stream>>>(
+                d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_block_out,
+                desc.dn_qs_off, stride, n_uniq, d_n_uniq);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+} // namespace
+
+void moe_launch_quant_q8_1(
+    const float *d_x, MoeQ81Block *d_q8, int in_dim, int T, cudaStream_t stream) {
+    if (!d_x || !d_q8 || in_dim <= 0 || T <= 0) return;
+    const int n_blocks = in_dim / kQ8Blk;
+    dim3 block(kWarp, kWarps);
+    dim3 grid((n_blocks + kWarps - 1) / kWarps, T);
+    quant_q8_1_f32_kernel<<<grid, block, 0, stream>>>(d_x, d_q8, n_blocks, T);
+}
+
+static void moe_launch_grouped_hits_impl(
+    const LayerExpDescGPU &desc,
+    const uint8_t *const *d_gu_ptrs,
+    const uint8_t *const *d_dn_ptrs,
+    const uint32_t       *d_tok_mask,
+    const float          *d_tok_w,
+    const MoeQ81Block    *d_x_q8,
+    const float          *d_x_f32,
+    float                *d_act,
+    MoeQ81Block          *d_act_q8,
+    float                *d_block_out,
+    int                   grid_n_uniq,
+    const int            *d_n_uniq,
+    int                   T,
+    cudaStream_t          stream) {
+    if (grid_n_uniq <= 0 || T <= 0 || T > Q4_MAX_VERIFY_T) return;
+
+    switch (T) {
+        case 1: launch_gu_t<1>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
+        case 2: launch_gu_t<2>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
+        case 3: launch_gu_t<3>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
+        case 4: launch_gu_t<4>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
+        default: return;
+    }
+
+    const bool dn_needs_q8 = (desc.down_qtype == QT_Q3_K ||
+                              desc.down_qtype == QT_Q2_K ||
+                              desc.down_qtype == QT_Q2_0);
+    if (dn_needs_q8) {
+        dim3 block(kWarp, kWarps);
+        dim3 grid((kDnQ8Row + kWarps - 1) / kWarps, T, grid_n_uniq);
+        quant_act_q8_1_masked_kernel<<<grid, block, 0, stream>>>(
+            d_act, d_tok_mask, d_act_q8, grid_n_uniq, T, d_n_uniq);
+    }
+
+    switch (T) {
+        case 1: launch_dn_t<1>(desc, d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_act_q8, d_block_out, grid_n_uniq, d_n_uniq, stream); break;
+        case 2: launch_dn_t<2>(desc, d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_act_q8, d_block_out, grid_n_uniq, d_n_uniq, stream); break;
+        case 3: launch_dn_t<3>(desc, d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_act_q8, d_block_out, grid_n_uniq, d_n_uniq, stream); break;
+        case 4: launch_dn_t<4>(desc, d_dn_ptrs, d_tok_mask, d_tok_w, d_act, d_act_q8, d_block_out, grid_n_uniq, d_n_uniq, stream); break;
+        default: return;
+    }
+}
+
+void moe_launch_grouped_hits(
+    const LayerExpDescGPU &desc,
+    const uint8_t *const *d_gu_ptrs,
+    const uint8_t *const *d_dn_ptrs,
+    const uint32_t       *d_tok_mask,
+    const float          *d_tok_w,
+    const MoeQ81Block    *d_x_q8,
+    const float          *d_x_f32,
+    float                *d_act,
+    MoeQ81Block          *d_act_q8,
+    float                *d_block_out,
+    int                   n_uniq,
+    int                   T,
+    cudaStream_t          stream) {
+    moe_launch_grouped_hits_impl(
+        desc, d_gu_ptrs, d_dn_ptrs, d_tok_mask, d_tok_w, d_x_q8, d_x_f32,
+        d_act, d_act_q8, d_block_out, n_uniq, nullptr, T, stream);
+}
+
+void moe_launch_grouped_hits_devn(
+    const LayerExpDescGPU &desc,
+    const uint8_t *const *d_gu_ptrs,
+    const uint8_t *const *d_dn_ptrs,
+    const uint32_t       *d_tok_mask,
+    const float          *d_tok_w,
+    const MoeQ81Block    *d_x_q8,
+    const float          *d_x_f32,
+    float                *d_act,
+    MoeQ81Block          *d_act_q8,
+    float                *d_block_out,
+    const int            *d_n_uniq,
+    int                   T,
+    cudaStream_t          stream,
+    int                   max_uniq) {
+    if (!d_n_uniq) return;
+    moe_launch_grouped_hits_impl(
+        desc, d_gu_ptrs, d_dn_ptrs, d_tok_mask, d_tok_w, d_x_q8, d_x_f32,
+        d_act, d_act_q8, d_block_out, max_uniq, d_n_uniq, T, stream);
+}
+
+} // namespace leanlab

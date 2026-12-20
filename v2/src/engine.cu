@@ -1,0 +1,1607 @@
+#include "engine.hpp"
+#include "vmm_arena.cuh"
+#include "expert_cache.hpp"
+#include "cpu_miss_pool.hpp"
+#include "kernels_sm86_moe.cuh"
+#include "kernels_sm86_dense.cuh"
+#include "kernels_gdn_qsa.cuh"
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <pthread.h>
+#include <sched.h>
+
+namespace leanlab {
+
+static inline double now_ms() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+static inline float fp16_to_f32(uint16_t h) {
+    __half_raw r;
+    r.x = h;
+    return __half2float(__half(r));
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// Host dequant for token_embd (BF16/F16/F32) and PLE ngram-Q8_0 (Q8_0/BF16/F16/F32)
+static void host_dequant_row(const uint8_t *base, uint32_t qt, int n, int64_t row, float *out) {
+    size_t rb = q4_ggml_row_bytes(qt, n);
+    const uint8_t *p = base + (size_t)row * rb;
+    if (qt == QT_BF16) {
+        const uint16_t *b = (const uint16_t *)p;
+        for (int i = 0; i < n; ++i) out[i] = bf16_to_f32(b[i]);
+    } else if (qt == QT_F16) {
+        const uint16_t *h = (const uint16_t *)p;
+        for (int i = 0; i < n; ++i) out[i] = fp16_to_f32(h[i]);
+    } else if (qt == QT_F32) {
+        memcpy(out, p, (size_t)n * 4);
+    } else if (qt == QT_Q8_0) {
+        int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            uint16_t dh;
+            memcpy(&dh, p + b * 34, 2);
+            float d = fp16_to_f32(dh);
+            const int8_t *qs = (const int8_t *)(p + b * 34 + 2);
+            for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float)qs[j];
+        }
+    } else {
+        memset(out, 0, (size_t)n * 4);
+    }
+}
+
+struct MmapFile {
+    uint8_t *ptr  = nullptr;
+    size_t   size = 0;
+    bool open_ro(const char *path, bool hugepage = false, bool willneed = false) {
+        int fd = ::open(path, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "[leanlab] open failed: %s\n", path);
+            return false;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return false; }
+        size = (size_t)st.st_size;
+        void *m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) { fprintf(stderr, "[leanlab] mmap failed: %s\n", path); return false; }
+        ptr = (uint8_t *)m;
+        if (hugepage) madvise(ptr, size, MADV_HUGEPAGE);
+        if (willneed) madvise(ptr, size, MADV_WILLNEED);
+        return true;
+    }
+    void close() {
+        if (ptr) { munmap(ptr, size); ptr = nullptr; size = 0; }
+    }
+    ~MmapFile() { close(); }
+};
+
+struct LayerWeights {
+    bool is_attn = false;
+    bool is_ple  = false;
+    int  gdn_idx = -1;
+    int  attn_idx = -1;
+
+    DevTensor hc_attn_norm{}, hc_attn_down{}, hc_attn_up{};
+    DevTensor hc_ffn_norm{},  hc_ffn_down{},  hc_ffn_up{};
+
+    DevTensor ple_key{}, ple_value{}, ple_norm_k{}, ple_norm_q{}, ple_norm_c{}, ple_conv1d{};
+
+    DevTensor attn_q{}, attn_k{}, attn_v{}, attn_output{}, attn_q_norm{}, attn_k_norm{};
+    DevTensor ix_q_proj{}, ix_k_proj{}, ix_q_norm{}, ix_k_norm{};
+
+    DevTensor attn_qkv_gate{}, ssm_beta_alpha{}, ssm_conv1d{}, ssm_a{}, ssm_dt_bias{}, ssm_norm{}, ssm_out{};
+
+    DevTensor ffn_gate_inp{}, ffn_gate_inp_shexp{};
+    DevTensor ffn_gate_shexp{}, ffn_up_shexp{}, ffn_down_shexp{};
+
+    // MTP blk.40 extras
+    DevTensor nextn_enorm{}, nextn_hnorm{}, nextn_eh_proj{};
+    DevTensor nextn_hc_head_norm{}, nextn_hc_head_down{}, nextn_hc_head_up{};
+};
+
+struct LeanLabEngine::Impl {
+    EngineConfig cfg{};
+    DenseHeader dense_hdr{};
+    ExpertsGPUHeader expg_hdr{};
+
+    MmapFile f_dense, f_expg, f_shard1, f_ple;
+    uint8_t *d_dense_slab = nullptr;
+    size_t   dense_bytes  = 0;
+
+    std::unordered_map<std::string, DevTensor> tensors;
+    LayerWeights layers[Q4_TOTAL_LAYERS];
+    DevTensor out_hc_norm{}, out_hc_down{}, out_hc_up{}, out_weight{};
+
+    ExpertCache cache;
+    CpuMissPool cpu_pool;
+
+    // Streams
+    cudaStream_t stream = nullptr;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t  ev_router = nullptr;
+
+    // Whole-model verify CUDA Graph + mapped zero-copy doorbell mailbox (Phase 1.5)
+    struct alignas(64) VerifyMailbox {
+        volatile int   pos0;
+        volatile int   abort_flag;
+        volatile int   ready_layer;
+        volatile int   hits_go;
+        volatile int   miss_go;
+        volatile int   done_flag;
+        int            n_uniq;
+        int            n_miss;
+        float          emb[Q4_MAX_VERIFY_T * Q4_N_EMBD];
+        float          ple_emb[Q4_MAX_VERIFY_T * Q4_PLE_DIM];
+        int            top_idx[Q4_MAX_VERIFY_T * Q4_K_USED];
+        float          top_w[Q4_MAX_VERIFY_T * Q4_K_USED];
+        float          cur[Q4_MAX_VERIFY_T * Q4_N_EMBD];
+        float          miss_out[Q4_MAX_VERIFY_T * Q4_N_EMBD];
+        const uint8_t *gu_ptrs[Q4_MAX_VERIFY_T * Q4_K_USED];
+        const uint8_t *dn_ptrs[Q4_MAX_VERIFY_T * Q4_K_USED];
+        uint32_t       tok_mask[Q4_MAX_VERIFY_T * Q4_K_USED];
+        float          tok_w[Q4_MAX_VERIFY_T * Q4_K_USED * Q4_MAX_VERIFY_T];
+        int            argmax[Q4_MAX_VERIFY_T];
+    };
+    VerifyMailbox  *h_mb = nullptr;
+    VerifyMailbox  *d_mb = nullptr;
+    cudaGraphExec_t g_verify[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_warm[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_fail[Q4_MAX_VERIFY_T + 1]{};
+
+    // Per-(il, T) CUDA graphs for GDN pre-router (!L.is_attn) and shared expert (all trunk layers)
+    cudaGraphExec_t g_pre[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    cudaGraphExec_t g_shexp[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    bool            g_pre_warm[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    bool            g_shexp_warm[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    bool            g_pre_fail[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    bool            g_shexp_fail[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+
+    template <typename Fn>
+    void launch_or_capture(cudaGraphExec_t &exec, bool &warm, bool &fail, Fn &&fn) {
+        if (!cfg.use_graph || fail) {
+            fn();
+            return;
+        }
+        if (exec) {
+            cudaGraphLaunch(exec, stream);
+            return;
+        }
+        if (!warm) {
+            warm = true;
+            fn();
+            return;
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+            fn();
+            return;
+        }
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            (void)cudaGetLastError();
+            fail = true;
+            fn();
+            return;
+        }
+        fn();
+        cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
+        if (end_err != cudaSuccess || !graph) {
+            if (graph) cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            fail = true;
+            fn();
+            return;
+        }
+        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        if (inst_err != cudaSuccess || !exec) {
+            exec = nullptr;
+            (void)cudaGetLastError();
+            fail = true;
+            fn();
+            return;
+        }
+        cudaGraphLaunch(exec, stream);
+    }
+
+    // Persistent GDN state (30 layers — NEVER copied during verify!)
+    static constexpr int N_GDN  = 30;
+    static constexpr int N_ATTN = 11; // 10 trunk + MTP blk.40
+    float *d_conv_states[N_GDN]{};
+    float *d_ssm_states[N_GDN]{};
+    float *d_tmp_conv = nullptr; // 1-layer reusable verify scratch (96 KiB)
+    float *d_tmp_ssm  = nullptr; // 1-layer reusable verify scratch (2 MiB)
+
+    // Tiny 0-copy GDN verify tape (~10 MiB total across 30 layers!)
+    float *d_tape_qkvz[N_GDN]{};
+    float *d_tape_qkv_conv[N_GDN]{};
+    float *d_tape_ba[N_GDN]{};
+    GdnCommitLayerDesc *d_gdn_commit_descs = nullptr;
+
+    // PLE conv history + per-step verify checkpoints (exact rollback for partial accept!)
+    float *d_ple_hist = nullptr;
+    float *d_ple_ckpt = nullptr;
+    float *d_ple_hist_step[Q4_MAX_VERIFY_T]{};
+    int    last_verify_T = 0;
+    float *d_ple_emb = nullptr, *d_ple_key = nullptr, *d_ple_val = nullptr;
+    float *d_ple_gated = nullptr, *d_ple_norm_conv = nullptr;
+
+    // Elastic VMM KV caches (10 trunk + MTP)
+    VmmBuffer vmm_k[N_ATTN], vmm_v[N_ATTN];
+    float *d_ix_pooled[N_ATTN]{};
+    float *d_ix_raw_tail[N_ATTN]{};
+    float *d_ix_q = nullptr, *d_ix_scores = nullptr;
+    int   *d_ix_ids = nullptr;
+
+    // Shared GPU scratch buffers sized for Q4_MAX_VERIFY_T = 4
+    float *d_emb = nullptr;
+    float *d_res_hc = nullptr;      // [T * 8192]
+    float *d_mtp_res_hc = nullptr;  // [8192]
+    float *d_mtp_eh_in = nullptr;   // [4 * 4096]
+    float *d_cur = nullptr;         // [T * 2048]
+    float *d_block_out = nullptr;   // [T * 2048]
+    float *d_xn = nullptr;          // [T * 8192]
+    float *d_lo_inj = nullptr;      // [T * 512]
+    float *d_lo_packed = nullptr;   // [T * 256]
+    float *d_hc_gate = nullptr;     // [T * 8192]
+    float *d_inject = nullptr;      // [T * 16]
+    float *d_qfull = nullptr, *d_kcur = nullptr, *d_vcur = nullptr;
+    float *d_q = nullptr, *d_gate = nullptr, *d_attn_pre = nullptr;
+    float *d_qkvz = nullptr, *d_ba = nullptr, *d_qkv_conv = nullptr, *d_out_v = nullptr;
+    float *d_r_logits = nullptr;
+    int   *d_top_idx = nullptr;
+    float *d_top_w = nullptr;
+    float *d_sg = nullptr, *d_su = nullptr, *d_sd = nullptr, *d_sdot = nullptr;
+    float *d_miss_buf = nullptr;
+    float *d_logits = nullptr, *d_blk_val = nullptr, *d_blk_val2 = nullptr, *d_margin = nullptr;
+    int   *d_blk_idx = nullptr, *d_best_tok = nullptr;
+    float *h_margin = nullptr;
+
+    DenseQ81Block *d_xq8 = nullptr;
+    MoeQ81Block   *d_moe_xq8 = nullptr;
+    MoeQ81Block   *d_moe_aq8 = nullptr;
+    float         *d_moe_act = nullptr;
+    const uint8_t **d_gu_ptrs = nullptr;
+    const uint8_t **d_dn_ptrs = nullptr;
+    uint32_t      *d_tok_mask = nullptr;
+    float         *d_tok_w = nullptr;
+
+    // Pinned host buffers
+    float   *h_emb = nullptr, *h_ple_emb = nullptr, *h_cur = nullptr, *h_miss_out = nullptr;
+    int     *h_top_idx = nullptr, *h_argmax = nullptr;
+    float   *h_top_w = nullptr;
+    const uint8_t **h_gu_ptrs = nullptr, **h_dn_ptrs = nullptr;
+    uint32_t *h_tok_mask = nullptr;
+    float    *h_tok_w = nullptr;
+    int32_t *tok_hist = nullptr;
+
+    // Per-phase profiler accumulators (active only when cfg.prof)
+    double prof_ple_ms = 0, prof_rw_ms = 0, prof_cpu_ms = 0, prof_gpu_sub_ms = 0, prof_commit_ms = 0;
+    double prof_gpu_pre_ms = 0, prof_gpu_moe_ms = 0, prof_gpu_head_ms = 0;
+    cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr, ev_t2 = nullptr, ev_t3 = nullptr;
+    int    prof_calls = 0;
+    // Single packed H2D dispatch struct (cuts 4 H2D memcpy calls/layer -> 1!)
+    struct HitDispatch {
+        const uint8_t *gu_ptrs[Q4_MAX_VERIFY_T * Q4_K_USED];
+        const uint8_t *dn_ptrs[Q4_MAX_VERIFY_T * Q4_K_USED];
+        uint32_t       tok_mask[Q4_MAX_VERIFY_T * Q4_K_USED];
+        float          tok_w[Q4_MAX_VERIFY_T * Q4_K_USED * Q4_MAX_VERIFY_T];
+    };
+    HitDispatch *h_disp = nullptr;
+    uint8_t     *d_disp = nullptr;
+    // Persistent pinned PLE background thread (core 15, zero interference with CpuMissPool!)
+    std::thread             ple_thr;
+    std::mutex              ple_mtx;
+    std::condition_variable ple_cv, ple_done_cv;
+    bool                    ple_quit = false, ple_busy = false;
+    const int32_t          *ple_req_toks = nullptr;
+    int                     ple_req_pos0 = 0, ple_req_T = 0;
+
+    void start_ple_thread() {
+        ple_thr = std::thread([this]() {
+            cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(15, &cs);
+            pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+            for (;;) {
+                const int32_t *toks = nullptr; int p0 = 0, T = 0;
+                {
+                    std::unique_lock<std::mutex> lk(ple_mtx);
+                    ple_cv.wait(lk, [&]{ return ple_quit || ple_busy; });
+                    if (ple_quit) return;
+                    toks = ple_req_toks; p0 = ple_req_pos0; T = ple_req_T;
+                }
+    for (int t = 0; t < T; ++t) {
+                    compute_ple_host(toks[t], p0 + t, h_ple_emb + t * Q4_PLE_DIM);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(ple_mtx);
+                    ple_busy = false;
+                }
+                ple_done_cv.notify_one();
+            }
+        });
+    }
+    void stop_ple_thread() {
+        if (!ple_thr.joinable()) return;
+        { std::lock_guard<std::mutex> lk(ple_mtx); ple_quit = true; }
+        ple_cv.notify_one();
+        ple_thr.join();
+    }
+    void kick_ple(const int32_t *toks, int pos0, int T) {
+        { std::lock_guard<std::mutex> lk(ple_mtx); ple_req_toks = toks; ple_req_pos0 = pos0; ple_req_T = T; ple_busy = true; }
+        ple_cv.notify_one();
+    }
+    void wait_ple() {
+        std::unique_lock<std::mutex> lk(ple_mtx);
+        ple_done_cv.wait(lk, [&]{ return !ple_busy; });
+    }
+
+    int    pending_draft[Q4_MAX_VERIFY_T - 1]{-1, -1, -1};
+    int pending_n = 0;
+    int pending_pos = -1;
+
+    DevTensor find_t(const char *name, bool required = true) {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            if (required) fprintf(stderr, "[leanlab] MISSING tensor: %s\n", name);
+            return DevTensor{};
+        }
+        return it->second;
+    }
+
+    void ensure_kv_pos(int max_pos) {
+        size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
+        size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
+        size_t need_k = (size_t)(max_pos + 16) * kv_k_row;
+        size_t need_v = (size_t)(max_pos + 16) * kv_v_row;
+        for (int i = 0; i < N_ATTN; ++i) {
+            vmm_k[i].ensure_committed(need_k);
+            vmm_v[i].ensure_committed(need_v);
+        }
+    }
+
+    void compute_ple_host(int32_t tok, int pos, float *out_emb) {
+        int64_t ctx[Q4_PLE_NGRAM];
+        ctx[0] = tok;
+        bool cut = false;
+        for (int s = 1; s < Q4_PLE_NGRAM; ++s) {
+            int p = pos - s;
+            int32_t t = (cut || p < 0) ? -1 : tok_hist[p];
+            if (t < 0 || t == Q4_PLE_EOS) { cut = true; t = Q4_PLE_EOS; }
+            ctx[s] = t;
+        }
+        const uint8_t *ple_base = f_ple.ptr + dense_hdr.ple_embd_gguf_off;
+        for (int n = 2; n <= Q4_PLE_NGRAM; ++n) {
+            uint64_t mixed = (uint64_t)ctx[0] * dense_hdr.ple_multipliers[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctx[j] * dense_hdr.ple_multipliers[j];
+            int base_h = (n - 2) * (Q4_PLE_N_HEADS / 2);
+            for (int g = 0; g < Q4_PLE_N_HEADS / 2; ++g) {
+                int hi = base_h + g;
+                uint64_t row = (mixed % dense_hdr.ple_head_vocab_sizes[hi]) + dense_hdr.ple_head_offsets[hi];
+                host_dequant_row(ple_base, dense_hdr.ple_embd_qtype, Q4_PLE_HEAD_DIM, (int64_t)row,
+                                 out_emb + hi * Q4_PLE_HEAD_DIM);
+            }
+        }
+    }
+};
+
+LeanLabEngine::LeanLabEngine() : impl_(new Impl()) {}
+LeanLabEngine::~LeanLabEngine() { shutdown(); delete impl_; }
+
+bool LeanLabEngine::init(const EngineConfig &cfg) {
+    shutdown();
+    impl_->cfg = cfg;
+    Impl &d = *impl_;
+    if (d.cfg.spec_depth > Q4_MAX_VERIFY_T - 1) d.cfg.spec_depth = Q4_MAX_VERIFY_T - 1;
+    if (d.cfg.spec_depth < 0) d.cfg.spec_depth = 0;
+
+    std::string p_dense = cfg.pack_dir + "/dense.q4p";
+    std::string p_expg  = cfg.pack_dir + "/experts_gpu.q4p";
+    std::string p_expc  = cfg.pack_dir + "/experts_cpu.q4p";
+
+    if (!d.f_dense.open_ro(p_dense.c_str())) return false;
+    if (!d.f_expg.open_ro(p_expg.c_str(), true, false)) return false;
+    if (!d.f_shard1.open_ro(cfg.shard1_gguf.c_str())) return false;
+    if (!d.f_ple.open_ro(cfg.ple_gguf.c_str(), cfg.ple_ram, cfg.ple_ram)) return false;
+
+    memcpy(&d.dense_hdr, d.f_dense.ptr, sizeof(DenseHeader));
+    if (d.dense_hdr.magic != Q4P_MAGIC_DENSE || d.dense_hdr.version != Q4P_VERSION) {
+        fprintf(stderr, "[leanlab] Invalid dense.q4p magic/version\n");
+        return false;
+    }
+    memcpy(&d.expg_hdr, d.f_expg.ptr, sizeof(ExpertsGPUHeader));
+    if (d.expg_hdr.magic != Q4P_MAGIC_EXPG || d.expg_hdr.version != Q4P_VERSION) {
+        fprintf(stderr, "[leanlab] Invalid experts_gpu.q4p magic/version\n");
+        return false;
+    }
+
+    if (!d.cpu_pool.init(p_expc.c_str(), cfg.n_threads)) {
+        fprintf(stderr, "[leanlab] CpuMissPool init failed\n");
+        return false;
+    }
+
+    cudaStreamCreate(&d.stream);
+    cudaStreamCreate(&d.copy_stream);
+    cudaEventCreateWithFlags(&d.ev_router, cudaEventDisableTiming);
+    cudaEventCreate(&d.ev_t0);
+    cudaEventCreate(&d.ev_t1);
+    cudaEventCreate(&d.ev_t2);
+    cudaEventCreate(&d.ev_t3);
+    cudaMallocHost(&d.h_disp, sizeof(Impl::HitDispatch));
+    cudaMalloc(&d.d_disp, sizeof(Impl::HitDispatch));
+    if (cudaHostAlloc(&d.h_mb, sizeof(Impl::VerifyMailbox), cudaHostAllocMapped) == cudaSuccess) {
+        memset(d.h_mb, 0, sizeof(Impl::VerifyMailbox));
+        cudaHostGetDevicePointer(&d.d_mb, d.h_mb, 0);
+    } else {
+        fprintf(stderr, "[leanlab] cudaHostAllocMapped failed; doorbell disabled\n");
+        d.h_mb = nullptr; d.d_mb = nullptr;
+    }
+
+    // Upload entire dense.q4p payload in one contiguous VRAM slab (native Q8_0 HC, NO BF16 bloat!)
+    d.dense_bytes = (size_t)(d.dense_hdr.total_bytes - d.dense_hdr.data_offset);
+    if (cudaMalloc(&d.d_dense_slab, d.dense_bytes) != cudaSuccess) {
+        fprintf(stderr, "[leanlab] dense cudaMalloc(%zu MiB) failed\n", d.dense_bytes >> 20);
+        return false;
+    }
+    cudaMemcpy(d.d_dense_slab, d.f_dense.ptr + d.dense_hdr.data_offset, d.dense_bytes, cudaMemcpyHostToDevice);
+    fprintf(stderr, "[leanlab] dense.q4p loaded: %.1f MiB VRAM (native Q8_0 HC, %u tensors)\n",
+            (double)d.dense_bytes / (1024.0 * 1024.0), d.dense_hdr.n_tensors);
+
+    const TensorDesc *td = (const TensorDesc *)(d.f_dense.ptr + sizeof(DenseHeader));
+    for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) {
+        DevTensor dt{};
+        dt.dev = d.d_dense_slab + td[i].offset;
+        dt.qtype = td[i].qtype;
+        dt.in_dim = (int)td[i].dims[0];
+        dt.out_dim = (td[i].ndims > 1) ? (int)td[i].dims[1] : 1;
+        d.tensors[td[i].name] = dt;
+    }
+
+    d.out_hc_norm = d.find_t("output_hc_norm.weight");
+    d.out_hc_down = d.find_t("output_hc_down.weight");
+    d.out_hc_up   = d.find_t("output_hc_up.weight");
+    d.out_weight  = d.find_t("output.weight");
+
+    int gdn_i = 0, attn_i = 0;
+    char nm[128];
+    for (int il = 0; il < Q4_TOTAL_LAYERS; ++il) {
+        LayerWeights &L = d.layers[il];
+        L.is_attn = q4_is_attn(il);
+        L.is_ple  = (il == Q4_PLE_LAYER);
+        auto T = [&](const char *suf, bool req = true) {
+            snprintf(nm, sizeof(nm), "blk.%d.%s", il, suf);
+            return d.find_t(nm, req);
+        };
+        L.hc_attn_norm = T("hc_attn_norm.weight");
+        L.hc_attn_down = T("hc_attn_down_inject.weight");
+        L.hc_attn_up   = T("hc_attn_up.weight");
+        L.hc_ffn_norm  = T("hc_ffn_norm.weight");
+        L.hc_ffn_down  = T("hc_ffn_down_inject.weight");
+        L.hc_ffn_up    = T("hc_ffn_up.weight");
+        if (L.is_ple) {
+            L.ple_key    = T("ple_key.weight");
+            L.ple_value  = T("ple_value.weight");
+            L.ple_norm_k = T("ple_norm_key.weight");
+            L.ple_norm_q = T("ple_norm_query.weight");
+            L.ple_norm_c = T("ple_norm_conv.weight");
+            L.ple_conv1d = T("ple_conv1d.weight");
+        }
+        if (L.is_attn) {
+            L.attn_idx    = attn_i++;
+            L.attn_q      = T("attn_q.weight");
+            L.attn_k      = T("attn_k.weight");
+            L.attn_v      = T("attn_v.weight");
+            L.attn_output = T("attn_output.weight");
+            L.attn_q_norm = T("attn_q_norm.weight");
+            L.attn_k_norm = T("attn_k_norm.weight");
+            L.ix_q_proj   = T("indexer.q_proj.weight", false);
+            L.ix_k_proj   = T("indexer.k_proj.weight", false);
+            L.ix_q_norm   = T("indexer.q_norm.weight", false);
+            L.ix_k_norm   = T("indexer.k_norm.weight", false);
+        } else {
+            L.gdn_idx        = gdn_i++;
+            L.attn_qkv_gate  = T("attn_qkv_gate.weight");
+            L.ssm_beta_alpha = T("ssm_beta_alpha.weight");
+            L.ssm_conv1d     = T("ssm_conv1d.weight");
+            L.ssm_a          = T("ssm_a");
+            L.ssm_dt_bias    = T("ssm_dt.bias");
+            L.ssm_norm       = T("ssm_norm.weight");
+            L.ssm_out        = T("ssm_out.weight");
+        }
+        L.ffn_gate_inp       = T("ffn_gate_inp.weight");
+        L.ffn_gate_inp_shexp = T("ffn_gate_inp_shexp.weight");
+        L.ffn_gate_shexp     = T("ffn_gate_shexp.weight");
+        L.ffn_up_shexp       = T("ffn_up_shexp.weight");
+        L.ffn_down_shexp     = T("ffn_down_shexp.weight");
+        if (il == Q4_MTP_LAYER) {
+            L.nextn_enorm        = T("nextn.enorm.weight");
+            L.nextn_hnorm        = T("nextn.hnorm.weight");
+            L.nextn_eh_proj      = T("nextn.eh_proj.weight");
+            L.nextn_hc_head_norm = T("nextn.hc_head_norm.weight");
+            L.nextn_hc_head_down = T("nextn.hc_head_down.weight");
+            L.nextn_hc_head_up   = T("nextn.hc_head_up.weight");
+        }
+    }
+
+    // Persistent GDN state + 0-copy verify scratch + tiny tape
+    size_t conv_bytes = (size_t)(Q4_SSM_CONV_K - 1) * Q4_SSM_CONV_CH * sizeof(float);
+    size_t ssm_bytes  = (size_t)Q4_SSM_NV * Q4_SSM_HD * Q4_SSM_HD * sizeof(float);
+    GdnCommitLayerDesc h_descs[Impl::N_GDN]{};
+    int gi_desc = 0;
+    for (int i = 0; i < Impl::N_GDN; ++i) {
+        cudaMalloc(&d.d_conv_states[i], conv_bytes);
+        cudaMalloc(&d.d_ssm_states[i],  ssm_bytes);
+        cudaMalloc(&d.d_tape_qkvz[i],     (size_t)Q4_MAX_VERIFY_T * 12288 * sizeof(float));
+        cudaMalloc(&d.d_tape_qkv_conv[i], (size_t)Q4_MAX_VERIFY_T * Q4_SSM_CONV_CH * sizeof(float));
+        cudaMalloc(&d.d_tape_ba[i],       (size_t)Q4_MAX_VERIFY_T * 64 * sizeof(float));
+    }
+    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+        const LayerWeights &L = d.layers[il];
+        if (!L.is_attn) {
+            int gi = L.gdn_idx;
+            h_descs[gi_desc].d_qkv_raw      = d.d_tape_qkvz[gi];
+            h_descs[gi_desc].d_qkv_conv     = d.d_tape_qkv_conv[gi];
+            h_descs[gi_desc].d_ba           = d.d_tape_ba[gi];
+            h_descs[gi_desc].d_a            = (const float *)L.ssm_a.dev;
+            h_descs[gi_desc].d_dt_bias      = (const float *)L.ssm_dt_bias.dev;
+            h_descs[gi_desc].d_conv_state   = d.d_conv_states[gi];
+            h_descs[gi_desc].d_ssm_state    = d.d_ssm_states[gi];
+            h_descs[gi_desc].qkv_raw_stride = 12288;
+            gi_desc++;
+        }
+    }
+    cudaMalloc(&d.d_gdn_commit_descs, (size_t)Impl::N_GDN * sizeof(GdnCommitLayerDesc));
+    cudaMemcpy(d.d_gdn_commit_descs, h_descs, (size_t)Impl::N_GDN * sizeof(GdnCommitLayerDesc), cudaMemcpyHostToDevice);
+    cudaMalloc(&d.d_tmp_conv, conv_bytes);
+    cudaMalloc(&d.d_tmp_ssm,  ssm_bytes);
+
+    // PLE buffers
+    size_t ple_hist_bytes = (size_t)Q4_PLE_HIST * Q4_HC_DIM * sizeof(float);
+    cudaMalloc(&d.d_ple_hist, ple_hist_bytes);
+    cudaMalloc(&d.d_ple_ckpt, ple_hist_bytes);
+    for (int t = 0; t < Q4_MAX_VERIFY_T; ++t) cudaMalloc(&d.d_ple_hist_step[t], ple_hist_bytes);
+    cudaMalloc(&d.d_ple_emb,  (size_t)Q4_MAX_VERIFY_T * Q4_PLE_DIM * sizeof(float));
+    cudaMalloc(&d.d_ple_key,  (size_t)Q4_MAX_VERIFY_T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_ple_val,  (size_t)Q4_MAX_VERIFY_T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_ple_gated, (size_t)Q4_MAX_VERIFY_T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_ple_norm_conv, (size_t)Q4_MAX_VERIFY_T * Q4_HC_DIM * sizeof(float));
+
+    // Elastic VMM KV caches
+    size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
+    size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
+    int max_blks = (cfg.max_ctx + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK;
+    for (int i = 0; i < Impl::N_ATTN; ++i) {
+        d.vmm_k[i].reserve((size_t)cfg.max_ctx * kv_k_row);
+        d.vmm_v[i].reserve((size_t)cfg.max_ctx * kv_v_row);
+        cudaMalloc(&d.d_ix_pooled[i], (size_t)max_blks * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
+        cudaMalloc(&d.d_ix_raw_tail[i], (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float));
+    }
+    d.ensure_kv_pos(std::min(cfg.max_ctx, 2048));
+    size_t ix_scores_elems = std::max((size_t)Q4_MAX_VERIFY_T * max_blks, (size_t)Q4_MAX_VERIFY_T * Q4_IDX_DIM);
+    cudaMalloc(&d.d_ix_q, (size_t)Q4_MAX_VERIFY_T * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
+    cudaMalloc(&d.d_ix_scores, ix_scores_elems * sizeof(float));
+    cudaMalloc(&d.d_ix_ids, (size_t)Q4_MAX_VERIFY_T * Q4_QSA_ID_STRIDE * sizeof(int));
+
+    // Shared scratch buffers for T <= 4
+    const int T = Q4_MAX_VERIFY_T;
+    cudaMalloc(&d.d_emb, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_res_hc, (size_t)T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_mtp_res_hc, (size_t)Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_mtp_eh_in, (size_t)Q4_HC * 2 * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_cur, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_block_out, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_xn, (size_t)T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_lo_inj, (size_t)T * 512 * sizeof(float));
+    cudaMalloc(&d.d_lo_packed, (size_t)T * Q4_HC_LOWRANK * sizeof(float));
+    cudaMalloc(&d.d_hc_gate, (size_t)T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_inject, (size_t)T * 16 * sizeof(float));
+    cudaMalloc(&d.d_qfull, (size_t)T * Q4_N_HEADS * Q4_HEAD_DIM * 2 * sizeof(float));
+    cudaMalloc(&d.d_kcur, (size_t)T * Q4_KV_DIM * sizeof(float));
+    cudaMalloc(&d.d_vcur, (size_t)T * Q4_KV_DIM * sizeof(float));
+    cudaMalloc(&d.d_q, (size_t)T * Q4_N_HEADS * Q4_HEAD_DIM * sizeof(float));
+    cudaMalloc(&d.d_gate, (size_t)T * Q4_N_HEADS * Q4_HEAD_DIM * sizeof(float));
+    cudaMalloc(&d.d_attn_pre, (size_t)T * Q4_N_HEADS * Q4_HEAD_DIM * sizeof(float));
+    cudaMalloc(&d.d_qkvz, (size_t)T * 12288 * sizeof(float));
+    cudaMalloc(&d.d_ba, (size_t)T * 64 * sizeof(float));
+    cudaMalloc(&d.d_qkv_conv, (size_t)T * Q4_SSM_CONV_CH * sizeof(float));
+    cudaMalloc(&d.d_out_v, (size_t)T * Q4_SSM_Z_DIM * sizeof(float));
+    cudaMalloc(&d.d_r_logits, (size_t)T * Q4_N_EXPERTS * sizeof(float));
+    cudaMalloc(&d.d_top_idx, (size_t)T * Q4_K_USED * sizeof(int));
+    cudaMalloc(&d.d_top_w, (size_t)T * Q4_K_USED * sizeof(float));
+    cudaMalloc(&d.d_sg, (size_t)T * Q4_INTER * sizeof(float));
+    cudaMalloc(&d.d_su, (size_t)T * Q4_INTER * sizeof(float));
+    cudaMalloc(&d.d_sd, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_sdot, (size_t)T * 4 * sizeof(float));
+    cudaMalloc(&d.d_miss_buf, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_logits, (size_t)T * Q4_VOCAB * sizeof(float));
+    cudaMalloc(&d.d_blk_val, (size_t)T * 256 * sizeof(float));
+    cudaMalloc(&d.d_blk_val2, (size_t)T * 256 * sizeof(float));
+    cudaMalloc(&d.d_margin, (size_t)T * sizeof(float));
+    cudaMalloc(&d.d_blk_idx, (size_t)T * 256 * sizeof(int));
+    cudaMalloc(&d.d_best_tok, (size_t)T * sizeof(int));
+    cudaMallocHost(&d.h_margin, (size_t)T * sizeof(float));
+
+    cudaMalloc(&d.d_xq8, (size_t)T * (Q4_HC_DIM / 32) * sizeof(DenseQ81Block));
+    int max_uniq = T * Q4_K_USED;
+    cudaMalloc(&d.d_moe_xq8, (size_t)T * (Q4_N_EMBD / 32) * sizeof(MoeQ81Block));
+    cudaMalloc(&d.d_moe_act, (size_t)max_uniq * T * Q4_INTER * sizeof(float));
+    cudaMalloc(&d.d_moe_aq8, (size_t)max_uniq * T * (Q4_INTER / 32) * sizeof(MoeQ81Block));
+    cudaMalloc(&d.d_gu_ptrs, (size_t)max_uniq * sizeof(void *));
+    cudaMalloc(&d.d_dn_ptrs, (size_t)max_uniq * sizeof(void *));
+    cudaMalloc(&d.d_tok_mask, (size_t)max_uniq * sizeof(uint32_t));
+    cudaMalloc(&d.d_tok_w, (size_t)max_uniq * T * sizeof(float));
+
+    cudaMallocHost(&d.h_emb, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMallocHost(&d.h_ple_emb, (size_t)T * Q4_PLE_DIM * sizeof(float));
+    cudaMallocHost(&d.h_cur, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMallocHost(&d.h_miss_out, (size_t)T * Q4_N_EMBD * sizeof(float));
+    cudaMallocHost(&d.h_top_idx, (size_t)T * Q4_K_USED * sizeof(int));
+    cudaMallocHost(&d.h_top_w, (size_t)T * Q4_K_USED * sizeof(float));
+    cudaMallocHost(&d.h_argmax, (size_t)T * sizeof(int));
+    cudaMallocHost(&d.h_gu_ptrs, (size_t)max_uniq * sizeof(void *));
+    cudaMallocHost(&d.h_dn_ptrs, (size_t)max_uniq * sizeof(void *));
+    cudaMallocHost(&d.h_tok_mask, (size_t)max_uniq * sizeof(uint32_t));
+    cudaMallocHost(&d.h_tok_w, (size_t)max_uniq * T * sizeof(float));
+    d.tok_hist = (int32_t *)calloc((size_t)cfg.max_ctx, sizeof(int32_t));
+
+    // Carve remaining VRAM minus reserve_mib into open_sized expert cache!
+    size_t free_b = vmm_query_free_vram();
+    size_t res_b  = (size_t)cfg.reserve_mib << 20;
+    size_t budget = (free_b > res_b) ? (free_b - res_b) : 0;
+    fprintf(stderr, "[leanlab] VRAM free before cache: %.1f MiB (reserve %d MiB -> budget %.1f MiB)\n",
+            (double)free_b / (1024.0 * 1024.0), cfg.reserve_mib, (double)budget / (1024.0 * 1024.0));
+    if (!d.cache.init(d.expg_hdr, d.f_expg.ptr, budget,
+                      cfg.profile_path.empty() ? nullptr : cfg.profile_path.c_str(),
+                      d.copy_stream)) {
+        return false;
+    }
+
+    reset();
+    d.start_ple_thread();
+    return true;
+}
+
+void LeanLabEngine::shutdown() {
+    if (!impl_) return;
+    Impl &d = *impl_;
+    d.stop_ple_thread();
+    if (d.stream) { cudaStreamSynchronize(d.stream); }
+    for (int t = 1; t <= Q4_MAX_VERIFY_T; ++t) {
+        if (d.g_verify[t]) { cudaGraphExecDestroy(d.g_verify[t]); d.g_verify[t] = nullptr; }
+        d.g_verify_warm[t] = false;
+        d.g_verify_fail[t] = false;
+    }
+    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+        for (int t = 0; t <= Q4_MAX_VERIFY_T; ++t) {
+            if (d.g_pre[il][t])   { cudaGraphExecDestroy(d.g_pre[il][t]);   d.g_pre[il][t] = nullptr; }
+            if (d.g_shexp[il][t]) { cudaGraphExecDestroy(d.g_shexp[il][t]); d.g_shexp[il][t] = nullptr; }
+            d.g_pre_warm[il][t] = d.g_shexp_warm[il][t] = false;
+            d.g_pre_fail[il][t] = d.g_shexp_fail[il][t] = false;
+        }
+    }
+    if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
+    if (d.copy_stream) { cudaStreamSynchronize(d.copy_stream); cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
+    if (d.ev_router) { cudaEventDestroy(d.ev_router); d.ev_router = nullptr; }
+    if (d.ev_t0) { cudaEventDestroy(d.ev_t0); d.ev_t0 = nullptr; }
+    if (d.ev_t1) { cudaEventDestroy(d.ev_t1); d.ev_t1 = nullptr; }
+    if (d.ev_t2) { cudaEventDestroy(d.ev_t2); d.ev_t2 = nullptr; }
+    if (d.ev_t3) { cudaEventDestroy(d.ev_t3); d.ev_t3 = nullptr; }
+    if (d.h_disp) { cudaFreeHost(d.h_disp); d.h_disp = nullptr; }
+    if (d.d_disp) { cudaFree(d.d_disp); d.d_disp = nullptr; }
+    if (d.h_mb) { d.h_mb->abort_flag = 1; cudaFreeHost(d.h_mb); d.h_mb = nullptr; d.d_mb = nullptr; }
+    d.cache.shutdown();
+    d.cpu_pool.shutdown();
+    if (d.d_dense_slab) { cudaFree(d.d_dense_slab); d.d_dense_slab = nullptr; }
+    for (int i = 0; i < Impl::N_GDN; ++i) {
+        cudaFree(d.d_conv_states[i]); d.d_conv_states[i] = nullptr;
+        cudaFree(d.d_ssm_states[i]);  d.d_ssm_states[i] = nullptr;
+        cudaFree(d.d_tape_qkvz[i]);   d.d_tape_qkvz[i] = nullptr;
+        cudaFree(d.d_tape_qkv_conv[i]); d.d_tape_qkv_conv[i] = nullptr;
+        cudaFree(d.d_tape_ba[i]);     d.d_tape_ba[i] = nullptr;
+    }
+    cudaFree(d.d_gdn_commit_descs); d.d_gdn_commit_descs = nullptr;
+    cudaFree(d.d_tmp_conv); d.d_tmp_conv = nullptr;
+    cudaFree(d.d_tmp_ssm);  d.d_tmp_ssm = nullptr;
+    cudaFree(d.d_ple_hist); d.d_ple_hist = nullptr;
+    cudaFree(d.d_ple_ckpt); d.d_ple_ckpt = nullptr;
+    for (int t = 0; t < Q4_MAX_VERIFY_T; ++t) { cudaFree(d.d_ple_hist_step[t]); d.d_ple_hist_step[t] = nullptr; }
+    cudaFree(d.d_ple_emb); cudaFree(d.d_ple_key); cudaFree(d.d_ple_val);
+    cudaFree(d.d_ple_gated); cudaFree(d.d_ple_norm_conv);
+    for (int i = 0; i < Impl::N_ATTN; ++i) {
+        d.vmm_k[i].release(); d.vmm_v[i].release();
+        cudaFree(d.d_ix_pooled[i]); d.d_ix_pooled[i] = nullptr;
+        cudaFree(d.d_ix_raw_tail[i]); d.d_ix_raw_tail[i] = nullptr;
+    }
+    cudaFree(d.d_ix_q); cudaFree(d.d_ix_scores); cudaFree(d.d_ix_ids);
+    cudaFree(d.d_emb); cudaFree(d.d_res_hc); cudaFree(d.d_mtp_res_hc); cudaFree(d.d_mtp_eh_in);
+    cudaFree(d.d_cur); cudaFree(d.d_block_out); cudaFree(d.d_xn);
+    cudaFree(d.d_lo_inj); cudaFree(d.d_lo_packed); cudaFree(d.d_hc_gate); cudaFree(d.d_inject);
+    cudaFree(d.d_qfull); cudaFree(d.d_kcur); cudaFree(d.d_vcur);
+    cudaFree(d.d_q); cudaFree(d.d_gate); cudaFree(d.d_attn_pre);
+    cudaFree(d.d_qkvz); cudaFree(d.d_ba); cudaFree(d.d_qkv_conv); cudaFree(d.d_out_v);
+    cudaFree(d.d_r_logits); cudaFree(d.d_top_idx); cudaFree(d.d_top_w);
+    cudaFree(d.d_sg); cudaFree(d.d_su); cudaFree(d.d_sd); cudaFree(d.d_sdot);
+    cudaFree(d.d_miss_buf); cudaFree(d.d_logits); cudaFree(d.d_blk_val); cudaFree(d.d_blk_val2); cudaFree(d.d_margin); cudaFree(d.d_blk_idx); cudaFree(d.d_best_tok);
+    if (d.h_margin) { cudaFreeHost(d.h_margin); d.h_margin = nullptr; }
+    cudaFree(d.d_xq8); cudaFree(d.d_moe_xq8); cudaFree(d.d_moe_act); cudaFree(d.d_moe_aq8);
+    cudaFree(d.d_gu_ptrs); cudaFree(d.d_dn_ptrs); cudaFree(d.d_tok_mask); cudaFree(d.d_tok_w);
+    cudaFreeHost(d.h_emb); cudaFreeHost(d.h_ple_emb); cudaFreeHost(d.h_cur); cudaFreeHost(d.h_miss_out);
+    cudaFreeHost(d.h_top_idx); cudaFreeHost(d.h_top_w); cudaFreeHost(d.h_argmax);
+    cudaFreeHost(d.h_gu_ptrs); cudaFreeHost(d.h_dn_ptrs); cudaFreeHost(d.h_tok_mask); cudaFreeHost(d.h_tok_w);
+    free(d.tok_hist); d.tok_hist = nullptr;
+    d.tensors.clear();
+    d.f_dense.close(); d.f_expg.close(); d.f_shard1.close(); d.f_ple.close();
+}
+
+void LeanLabEngine::reset() {
+    Impl &d = *impl_;
+    size_t conv_bytes = (size_t)(Q4_SSM_CONV_K - 1) * Q4_SSM_CONV_CH * sizeof(float);
+    size_t ssm_bytes  = (size_t)Q4_SSM_NV * Q4_SSM_HD * Q4_SSM_HD * sizeof(float);
+    for (int i = 0; i < Impl::N_GDN; ++i) {
+        cudaMemsetAsync(d.d_conv_states[i], 0, conv_bytes, d.stream);
+        cudaMemsetAsync(d.d_ssm_states[i],  0, ssm_bytes,  d.stream);
+    }
+    cudaMemsetAsync(d.d_ple_hist, 0, (size_t)Q4_PLE_HIST * Q4_HC_DIM * sizeof(float), d.stream);
+    for (int i = 0; i < Impl::N_ATTN; ++i) {
+        int max_blks = (d.cfg.max_ctx + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK;
+        cudaMemsetAsync(d.d_ix_pooled[i], 0, (size_t)max_blks * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float), d.stream);
+        cudaMemsetAsync(d.d_ix_raw_tail[i], 0, (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float), d.stream);
+    }
+    cudaStreamSynchronize(d.stream);
+    if (d.tok_hist) memset(d.tok_hist, 0, (size_t)d.cfg.max_ctx * sizeof(int32_t));
+    d.pending_n = 0;
+    d.pending_pos = -1;
+}
+
+bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
+                                   int32_t *argmax_out, float *logits_out,
+                                   const LayerHooks *hooks) {
+    if (T < 1 || T > Q4_MAX_VERIFY_T || pos0 + T >= impl_->cfg.max_ctx) return false;
+    Impl &d = *impl_;
+    d.ensure_kv_pos(pos0 + T);
+    // Guarantee any async expert admissions queued in the previous tick are visible on d.stream
+    if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
+
+    // Phase 1.5: Whole-model verify CUDA Graph + mapped zero-copy doorbell
+    if (d.cfg.use_graph && d.cfg.use_doorbell && d.h_mb && d.d_mb && !logits_out && !hooks && !d.g_verify_fail[T]) {
+        if (!d.g_verify_warm[T]) {
+            d.g_verify_warm[T] = true; // warm up lazy smem attrs / kernels eagerly once
+        } else {
+            if (!d.g_verify[T]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    auto *dm = d.d_mb;
+                    dense_hc_init(dm->emb, d.d_res_hc, T, d.stream);
+                    dense_ple_save_ckpt(d.d_ple_hist, d.d_ple_ckpt, d.stream);
+                    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+                        const LayerWeights &L = d.layers[il];
+                        const int tag = il + 1;
+                        if (L.is_ple) {
+                            dense_quant_q8_1(dm->ple_emb, d.d_xq8, Q4_PLE_DIM, T, d.stream);
+                            dense_gemv(L.ple_key,   dm->ple_emb, d.d_xq8, d.d_ple_key, T, d.stream);
+                            dense_gemv(L.ple_value, dm->ple_emb, d.d_xq8, d.d_ple_val, T, d.stream);
+                            if (T == 1) {
+                                dense_ple_norm_gate_conv(d.d_ple_key, d.d_ple_val, d.d_res_hc,
+                                                         (const float *)L.ple_norm_k.dev,
+                                                         (const float *)L.ple_norm_q.dev,
+                                                         (const float *)L.ple_norm_c.dev,
+                                                         L.ple_conv1d.dev, L.ple_conv1d.qtype,
+                                                         d.d_ple_gated, d.d_ple_norm_conv,
+                                                         d.d_ple_hist, d.d_res_hc, 1, d.stream);
+                            } else {
+                                for (int t = 0; t < T; ++t) {
+                                    dense_ple_norm_gate_conv(d.d_ple_key + (size_t)t * Q4_HC_DIM,
+                                                             d.d_ple_val + (size_t)t * Q4_N_EMBD,
+                                                             d.d_res_hc  + (size_t)t * Q4_HC_DIM,
+                                                             (const float *)L.ple_norm_k.dev,
+                                                             (const float *)L.ple_norm_q.dev,
+                                                             (const float *)L.ple_norm_c.dev,
+                                                             L.ple_conv1d.dev, L.ple_conv1d.qtype,
+                                                             d.d_ple_gated     + (size_t)t * Q4_HC_DIM,
+                                                             d.d_ple_norm_conv + (size_t)t * Q4_HC_DIM,
+                                                             d.d_ple_hist,
+                                                             d.d_res_hc        + (size_t)t * Q4_HC_DIM,
+                                                             1, d.stream);
+                                    dense_ple_save_ckpt(d.d_ple_hist, d.d_ple_hist_step[t], d.stream);
+                                }
+                            }
+                        }
+                        if (L.is_attn) {
+                            dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                         d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                            dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                            dense_gemv(L.attn_q, d.d_cur, d.d_xq8, d.d_qfull, T, d.stream);
+                            dense_gemv(L.attn_k, d.d_cur, d.d_xq8, d.d_kcur,  T, d.stream);
+                            dense_gemv(L.attn_v, d.d_cur, d.d_xq8, d.d_vcur,  T, d.stream);
+                            attn_prep_rope_kv_devpos(d.d_qfull, d.d_kcur, d.d_vcur,
+                                                     (const float *)L.attn_q_norm.dev, (const float *)L.attn_k_norm.dev,
+                                                     d.d_q, d.d_gate,
+                                                     d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                                                     d.cfg.kv_mode, (const int *)&dm->pos0, T, il, d.stream);
+                            qsa_indexer_and_attn_devpos(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
+                                                        (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
+                                                        d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                                                        d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
+                                                        d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                                                        d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
+                                                        (const int *)&dm->pos0, T, d.cfg.max_ctx, il, d.stream);
+                            dense_quant_q8_1(d.d_attn_pre, d.d_xq8, Q4_N_HEADS * Q4_HEAD_DIM, T, d.stream);
+                            dense_gemv(L.attn_output, d.d_attn_pre, d.d_xq8, d.d_block_out, T, d.stream);
+                            dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+                        } else {
+                            dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                         d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                            dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                            dense_gemv(L.attn_qkv_gate,  d.d_cur, d.d_xq8, d.d_qkvz, T, d.stream);
+                            dense_gemv(L.ssm_beta_alpha, d.d_cur, d.d_xq8, d.d_ba,   T, d.stream);
+                            gdn_verify_forward(L.gdn_idx, d.d_qkvz, d.d_ba,
+                                               (const float *)L.ssm_conv1d.dev,
+                                               (const float *)L.ssm_a.dev,
+                                               (const float *)L.ssm_dt_bias.dev,
+                                               (const float *)L.ssm_norm.dev,
+                                               d.d_conv_states[L.gdn_idx],
+                                               d.d_ssm_states[L.gdn_idx],
+                                               d.d_tmp_conv, d.d_tmp_ssm,
+                                               d.d_tape_qkv_conv[L.gdn_idx],
+                                               d.d_out_v, T, d.stream);
+                            cudaMemcpyAsync(d.d_tape_qkvz[L.gdn_idx], d.d_qkvz,
+                                            (size_t)T * 12288 * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
+                            cudaMemcpyAsync(d.d_tape_ba[L.gdn_idx], d.d_ba,
+                                            (size_t)T * 64 * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
+                            dense_quant_q8_1(d.d_out_v, d.d_xq8, Q4_SSM_Z_DIM, T, d.stream);
+                            dense_gemv(L.ssm_out, d.d_out_v, d.d_xq8, d.d_block_out, T, d.stream);
+                            dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+                        }
+                        dense_hc_mix(d.d_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                        dense_gemv(L.ffn_gate_inp, d.d_cur, d.d_xq8, d.d_r_logits, T, d.stream);
+                        dense_router_topk(d.d_r_logits, d.d_top_idx, d.d_top_w, T, d.stream);
+                        cudaMemcpyAsync(dm->top_idx, d.d_top_idx, (size_t)T * Q4_K_USED * sizeof(int),   cudaMemcpyDeviceToHost, d.stream);
+                        cudaMemcpyAsync(dm->top_w,   d.d_top_w,   (size_t)T * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+                        cudaMemcpyAsync(dm->cur,     d.d_cur,     (size_t)T * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+                        dense_ring_doorbell(&dm->ready_layer, tag, d.stream);
+
+                        dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
+                        dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
+                        dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
+                        dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
+                        dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
+                        dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
+                        dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+
+                        dense_wait_doorbell(&dm->hits_go, tag, &dm->abort_flag, d.stream);
+                        moe_launch_quant_q8_1(d.d_cur, d.d_moe_xq8, Q4_N_EMBD, T, d.stream);
+                        moe_launch_grouped_hits_devn(d.expg_hdr.layers[il],
+                                                     dm->gu_ptrs, dm->dn_ptrs, dm->tok_mask, dm->tok_w,
+                                                     d.d_moe_xq8, d.d_cur, d.d_moe_act, d.d_moe_aq8,
+                                                     d.d_block_out, &dm->n_uniq, T, d.stream, T * Q4_K_USED);
+                        dense_wait_doorbell(&dm->miss_go, tag, &dm->abort_flag, d.stream);
+                        dense_add_vec_if(d.d_block_out, dm->miss_out, &dm->n_miss, Q4_N_EMBD, T, d.stream);
+                        dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+                    }
+                    dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+                    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                    dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
+                    dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
+                    cudaMemcpyAsync(dm->argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+                    dense_ring_doorbell(&dm->done_flag, 1, d.stream);
+
+                    cudaError_t ee = cudaStreamEndCapture(d.stream, &graph);
+                    if (ee == cudaSuccess && graph && cudaGraphInstantiate(&d.g_verify[T], graph, 0) == cudaSuccess) {
+                        cudaGraphDestroy(graph);
+                    } else {
+                        if (graph) cudaGraphDestroy(graph);
+                        (void)cudaGetLastError();
+                        d.g_verify[T] = nullptr;
+                        d.g_verify_fail[T] = true;
+                        fprintf(stderr, "[leanlab] g_verify[%d] capture failed; using per-layer fallback\n", T);
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                    d.g_verify_fail[T] = true;
+                }
+            }
+
+            if (d.g_verify[T]) {
+                d.last_verify_T = T;
+                for (int t = 0; t < T; ++t) {
+                    d.tok_hist[pos0 + t] = tokens[t];
+                    host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                                     d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, tokens[t],
+                                     d.h_mb->emb + t * Q4_N_EMBD);
+                }
+                bool kicked_ple = (Q4_PLE_LAYER > 0 && d.layers[Q4_PLE_LAYER].is_ple);
+                if (kicked_ple) d.kick_ple(tokens, pos0, T);
+                d.h_mb->pos0        = pos0;
+                d.h_mb->abort_flag  = 0;
+                d.h_mb->ready_layer = 0;
+                d.h_mb->hits_go     = 0;
+                d.h_mb->miss_go     = 0;
+                d.h_mb->done_flag   = 0;
+                std::atomic_thread_fence(std::memory_order_release);
+                if (d.cfg.prof) d.prof_calls++;
+
+                cudaGraphLaunch(d.g_verify[T], d.stream);
+
+                auto spin_wait = [&](volatile int *flag, int val) -> bool {
+                    double ts0 = now_ms();
+                    while (*flag < val) {
+                        #if defined(__x86_64__)
+                        asm volatile("pause" ::: "memory");
+                        #endif
+                        if ((now_ms() - ts0) > 5000.0) {
+                            d.h_mb->abort_flag = 1;
+                            std::atomic_thread_fence(std::memory_order_release);
+                            fprintf(stderr, "[leanlab] Doorbell timeout (want %d got %d)\n", val, (int)*flag);
+                            return false;
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return true;
+                };
+
+                for (int il = 0; il < Q4_N_LAYERS; ++il) {
+                    const int tag = il + 1;
+                    double tr0 = d.cfg.prof ? now_ms() : 0.0;
+                    if (!spin_wait(&d.h_mb->ready_layer, tag)) { cudaStreamSynchronize(d.stream); return false; }
+                    if (d.cfg.prof) d.prof_rw_ms += (now_ms() - tr0);
+
+                    if (il == 0 && kicked_ple) {
+                        double tp0 = d.cfg.prof ? now_ms() : 0.0;
+                        d.wait_ple();
+                        memcpy(d.h_mb->ple_emb, d.h_ple_emb, (size_t)T * Q4_PLE_DIM * sizeof(float));
+                        if (d.cfg.prof) d.prof_ple_ms += (now_ms() - tp0);
+                    }
+
+                    int n_uniq_hits = 0, n_miss_total = 0;
+                    int miss_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
+                    float miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
+                    int hit_exp_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
+                    for (int t = 0; t < T; ++t) {
+                        for (int k = 0; k < Q4_K_USED; ++k) {
+                            int ex = d.h_mb->top_idx[t * Q4_K_USED + k];
+                            float w = d.h_mb->top_w[t * Q4_K_USED + k];
+                            int si = d.cache.lookup_slot(il, ex, true);
+                            if (si >= 0) {
+                                int found = -1;
+                                for (int u = 0; u < n_uniq_hits; ++u) {
+                                    if (hit_exp_ids[u] == ex) { found = u; break; }
+                                }
+                                if (found < 0) {
+                                    found = n_uniq_hits++;
+                                    hit_exp_ids[found] = ex;
+                                    d.h_mb->gu_ptrs[found] = d.cache.slot_gu(si);
+                                    d.h_mb->dn_ptrs[found] = d.cache.slot_dn(si, il);
+                                    d.h_mb->tok_mask[found] = 0;
+                                    for (int tt = 0; tt < T; ++tt) d.h_mb->tok_w[found * T + tt] = 0.0f;
+                                }
+                                d.h_mb->tok_mask[found] |= (1u << t);
+                                d.h_mb->tok_w[found * T + t] += w;
+                                miss_ids[t * Q4_K_USED + k] = -1;
+                                miss_w[t * Q4_K_USED + k] = 0.0f;
+                            } else {
+                                miss_ids[t * Q4_K_USED + k] = ex;
+                                miss_w[t * Q4_K_USED + k] = w;
+                                n_miss_total++;
+                            }
+                        }
+                    }
+                    d.h_mb->n_uniq = n_uniq_hits;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    d.h_mb->hits_go = tag;
+
+                    if (n_miss_total > 0) {
+                        double tc0 = d.cfg.prof ? now_ms() : 0.0;
+                        d.cpu_pool.eval_misses(il, d.h_mb->cur, T, miss_ids, miss_w, d.h_mb->miss_out);
+                        if (d.cfg.prof) d.prof_cpu_ms += (now_ms() - tc0);
+                        const int max_admit = (d.cfg.admit_max <= 0) ? 0 : ((T >= 2) ? d.cfg.admit_max : 1);
+                        if (max_admit > 0) {
+                            int uniq_miss_ex[Q4_MAX_VERIFY_T * Q4_K_USED];
+                            float uniq_miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
+                            int n_um = 0;
+                            for (int mk = 0; mk < T * Q4_K_USED; ++mk) {
+                                int ex = miss_ids[mk];
+                                if (ex < 0) continue;
+                                int f = -1;
+                                for (int u = 0; u < n_um; ++u) if (uniq_miss_ex[u] == ex) { f = u; break; }
+                                if (f < 0) { uniq_miss_ex[n_um] = ex; uniq_miss_w[n_um] = miss_w[mk]; n_um++; }
+                                else uniq_miss_w[f] += miss_w[mk];
+                            }
+                            for (int a = 0; a < max_admit && a < n_um; ++a) {
+                                int bu = -1; float bw = -1.0f;
+                                for (int u = 0; u < n_um; ++u) if (uniq_miss_ex[u] >= 0 && uniq_miss_w[u] > bw) { bw = uniq_miss_w[u]; bu = u; }
+                                if (bu < 0) break;
+                                int ex = uniq_miss_ex[bu]; uniq_miss_ex[bu] = -1;
+                                if (!d.cache.admit_async(il, ex, d.copy_stream)) break;
+                            }
+                        }
+                    }
+                    d.h_mb->n_miss = n_miss_total;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    d.h_mb->miss_go = tag;
+                }
+                if (!spin_wait(&d.h_mb->done_flag, 1)) { cudaStreamSynchronize(d.stream); return false; }
+                if (argmax_out) {
+                    for (int t = 0; t < T; ++t) argmax_out[t] = d.h_mb->argmax[t];
+                }
+                return true;
+            }
+        }
+    }
+
+    for (int t = 0; t < T; ++t) {
+        d.tok_hist[pos0 + t] = tokens[t];
+        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                         d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, tokens[t],
+                         d.h_emb + t * Q4_N_EMBD);
+    }
+    cudaMemcpyAsync(d.d_emb, d.h_emb, (size_t)T * Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
+    dense_hc_init(d.d_emb, d.d_res_hc, T, d.stream);
+
+    // Save tiny PLE conv history (~290 KiB) so verify can cleanly roll back if needed
+    d.last_verify_T = T;
+    dense_ple_save_ckpt(d.d_ple_hist, d.d_ple_ckpt, d.stream);
+
+    // Overlap PLE n-gram host gather with Layer 0 GPU compute on persistent core-15 thread!
+    bool kicked_ple = false;
+    if (Q4_PLE_LAYER > 0 && d.layers[Q4_PLE_LAYER].is_ple) {
+        d.kick_ple(tokens, pos0, T);
+        kicked_ple = true;
+    }
+
+    if (d.cfg.prof) d.prof_calls++;
+    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+        const LayerWeights &L = d.layers[il];
+
+        if (L.is_ple) {
+            double tp0 = d.cfg.prof ? now_ms() : 0.0;
+            if (kicked_ple) {
+                d.wait_ple();
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    d.compute_ple_host(tokens[t], pos0 + t, d.h_ple_emb + t * Q4_PLE_DIM);
+                }
+            }
+            if (d.cfg.prof) d.prof_ple_ms += (now_ms() - tp0);
+            cudaMemcpyAsync(d.d_ple_emb, d.h_ple_emb, (size_t)T * Q4_PLE_DIM * sizeof(float),
+                            cudaMemcpyHostToDevice, d.stream);
+            dense_quant_q8_1(d.d_ple_emb, d.d_xq8, Q4_PLE_DIM, T, d.stream);
+            dense_gemv(L.ple_key,   d.d_ple_emb, d.d_xq8, d.d_ple_key, T, d.stream);
+            dense_gemv(L.ple_value, d.d_ple_emb, d.d_xq8, d.d_ple_val, T, d.stream);
+            if (T == 1) {
+                dense_ple_norm_gate_conv(d.d_ple_key, d.d_ple_val, d.d_res_hc,
+                                         (const float *)L.ple_norm_k.dev,
+                                         (const float *)L.ple_norm_q.dev,
+                                         (const float *)L.ple_norm_c.dev,
+                                         L.ple_conv1d.dev, L.ple_conv1d.qtype,
+                                         d.d_ple_gated, d.d_ple_norm_conv,
+                                         d.d_ple_hist, d.d_res_hc, 1, d.stream);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    dense_ple_norm_gate_conv(d.d_ple_key + (size_t)t * Q4_HC_DIM,
+                                             d.d_ple_val + (size_t)t * Q4_N_EMBD,
+                                             d.d_res_hc  + (size_t)t * Q4_HC_DIM,
+                                             (const float *)L.ple_norm_k.dev,
+                                             (const float *)L.ple_norm_q.dev,
+                                             (const float *)L.ple_norm_c.dev,
+                                             L.ple_conv1d.dev, L.ple_conv1d.qtype,
+                                             d.d_ple_gated     + (size_t)t * Q4_HC_DIM,
+                                             d.d_ple_norm_conv + (size_t)t * Q4_HC_DIM,
+                                             d.d_ple_hist,
+                                             d.d_res_hc        + (size_t)t * Q4_HC_DIM,
+                                             1, d.stream);
+                    dense_ple_save_ckpt(d.d_ple_hist, d.d_ple_hist_step[t], d.stream);
+                }
+            }
+        }
+
+        if (d.cfg.prof && il == 10) cudaEventRecord(d.ev_t0, d.stream);
+        if (L.is_attn) {
+            dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                         d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+            dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+            dense_gemv(L.attn_q, d.d_cur, d.d_xq8, d.d_qfull, T, d.stream);
+            dense_gemv(L.attn_k, d.d_cur, d.d_xq8, d.d_kcur,  T, d.stream);
+            dense_gemv(L.attn_v, d.d_cur, d.d_xq8, d.d_vcur,  T, d.stream);
+            attn_prep_rope_kv(d.d_qfull, d.d_kcur, d.d_vcur,
+                              (const float *)L.attn_q_norm.dev, (const float *)L.attn_k_norm.dev,
+                              d.d_q, d.d_gate,
+                              d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                              d.cfg.kv_mode, pos0, T, il, d.stream);
+            qsa_indexer_and_attn(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
+                                 (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
+                                 d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                                 d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
+                                 d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                                 d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
+                                 pos0, T, d.cfg.max_ctx, il, d.stream);
+            dense_quant_q8_1(d.d_attn_pre, d.d_xq8, Q4_N_HEADS * Q4_HEAD_DIM, T, d.stream);
+            dense_gemv(L.attn_output, d.d_attn_pre, d.d_xq8, d.d_block_out, T, d.stream);
+            dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+
+            dense_hc_mix(d.d_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                         d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+            dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+            dense_gemv(L.ffn_gate_inp, d.d_cur, d.d_xq8, d.d_r_logits, T, d.stream);
+            dense_router_topk(d.d_r_logits, d.d_top_idx, d.d_top_w, T, d.stream);
+            cudaMemcpyAsync(d.h_top_idx, d.d_top_idx, (size_t)T * Q4_K_USED * sizeof(int),   cudaMemcpyDeviceToHost, d.stream);
+            cudaMemcpyAsync(d.h_top_w,   d.d_top_w,   (size_t)T * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+            cudaMemcpyAsync(d.h_cur,     d.d_cur,     (size_t)T * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+        } else {
+            auto run_pre_router = [&]() {
+                dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                dense_gemv(L.attn_qkv_gate,  d.d_cur, d.d_xq8, d.d_qkvz, T, d.stream);
+                dense_gemv(L.ssm_beta_alpha, d.d_cur, d.d_xq8, d.d_ba,   T, d.stream);
+                gdn_verify_forward(L.gdn_idx, d.d_qkvz, d.d_ba,
+                                   (const float *)L.ssm_conv1d.dev,
+                                   (const float *)L.ssm_a.dev,
+                                   (const float *)L.ssm_dt_bias.dev,
+                                   (const float *)L.ssm_norm.dev,
+                                   d.d_conv_states[L.gdn_idx],
+                                   d.d_ssm_states[L.gdn_idx],
+                                   d.d_tmp_conv, d.d_tmp_ssm,
+                                   d.d_tape_qkv_conv[L.gdn_idx],
+                                   d.d_out_v, T, d.stream);
+                cudaMemcpyAsync(d.d_tape_qkvz[L.gdn_idx], d.d_qkvz,
+                                (size_t)T * 12288 * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
+                cudaMemcpyAsync(d.d_tape_ba[L.gdn_idx], d.d_ba,
+                                (size_t)T * 64 * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
+                dense_quant_q8_1(d.d_out_v, d.d_xq8, Q4_SSM_Z_DIM, T, d.stream);
+                dense_gemv(L.ssm_out, d.d_out_v, d.d_xq8, d.d_block_out, T, d.stream);
+                dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+                dense_hc_mix(d.d_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                dense_gemv(L.ffn_gate_inp, d.d_cur, d.d_xq8, d.d_r_logits, T, d.stream);
+                dense_router_topk(d.d_r_logits, d.d_top_idx, d.d_top_w, T, d.stream);
+                cudaMemcpyAsync(d.h_top_idx, d.d_top_idx, (size_t)T * Q4_K_USED * sizeof(int),   cudaMemcpyDeviceToHost, d.stream);
+                cudaMemcpyAsync(d.h_top_w,   d.d_top_w,   (size_t)T * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+                cudaMemcpyAsync(d.h_cur,     d.d_cur,     (size_t)T * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+            };
+            d.launch_or_capture(d.g_pre[il][T], d.g_pre_warm[il][T], d.g_pre_fail[il][T], run_pre_router);
+        }
+        cudaEventRecord(d.ev_router, d.stream);
+        if (d.cfg.prof && il == 10) cudaEventRecord(d.ev_t1, d.stream);
+
+        auto run_shexp = [&]() {
+            dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
+            dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
+            dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
+            dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
+            dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
+            dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
+            dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+        };
+        d.launch_or_capture(d.g_shexp[il][T], d.g_shexp_warm[il][T], d.g_shexp_fail[il][T], run_shexp);
+
+        double tr0 = d.cfg.prof ? now_ms() : 0.0;
+        cudaEventSynchronize(d.ev_router);
+        if (d.cfg.prof) d.prof_rw_ms += (now_ms() - tr0);
+
+        int n_uniq_hits = 0;
+        int miss_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
+        float miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
+        int n_miss_total = 0;
+        int hit_exp_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
+
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < Q4_K_USED; ++k) {
+                int ex = d.h_top_idx[t * Q4_K_USED + k];
+                float w = d.h_top_w[t * Q4_K_USED + k];
+                int si = d.cache.lookup_slot(il, ex, true);
+                if (si >= 0) {
+                    int found = -1;
+                    for (int u = 0; u < n_uniq_hits; ++u) {
+                        if (hit_exp_ids[u] == ex) { found = u; break; }
+                    }
+                    if (found < 0) {
+                        found = n_uniq_hits++;
+                        hit_exp_ids[found] = ex;
+                        d.h_gu_ptrs[found] = d.cache.slot_gu(si);
+                        d.h_dn_ptrs[found] = d.cache.slot_dn(si, il);
+                        d.h_tok_mask[found] = 0;
+                        for (int tt = 0; tt < T; ++tt) d.h_tok_w[found * T + tt] = 0.0f;
+                    }
+                    d.h_tok_mask[found] |= (1u << t);
+                    d.h_tok_w[found * T + t] += w;
+                    miss_ids[t * Q4_K_USED + k] = -1;
+                    miss_w[t * Q4_K_USED + k] = 0.0f;
+                } else {
+                    miss_ids[t * Q4_K_USED + k] = ex;
+                    miss_w[t * Q4_K_USED + k] = w;
+                    n_miss_total++;
+                }
+            }
+        }
+
+        if (n_uniq_hits > 0) {
+            double tg0 = d.cfg.prof ? now_ms() : 0.0;
+            moe_launch_quant_q8_1(d.d_cur, d.d_moe_xq8, Q4_N_EMBD, T, d.stream);
+            // Single packed H2D copy for ptrs + mask + weights (160 -> 40 calls/step!)
+            constexpr size_t kMaxU = Q4_MAX_VERIFY_T * Q4_K_USED;
+            memcpy(d.h_disp->gu_ptrs,  d.h_gu_ptrs,  (size_t)n_uniq_hits * sizeof(void *));
+            memcpy(d.h_disp->dn_ptrs,  d.h_dn_ptrs,  (size_t)n_uniq_hits * sizeof(void *));
+            memcpy(d.h_disp->tok_mask, d.h_tok_mask, (size_t)n_uniq_hits * sizeof(uint32_t));
+            memcpy(d.h_disp->tok_w,    d.h_tok_w,    (size_t)n_uniq_hits * T * sizeof(float));
+            size_t disp_bytes = offsetof(Impl::HitDispatch, tok_w) + (size_t)n_uniq_hits * T * sizeof(float);
+            cudaMemcpyAsync(d.d_disp, d.h_disp, disp_bytes, cudaMemcpyHostToDevice, d.stream);
+            auto *dp = reinterpret_cast<const Impl::HitDispatch *>(d.d_disp);
+            (void)kMaxU;
+            moe_launch_grouped_hits(d.expg_hdr.layers[il],
+                                    dp->gu_ptrs, dp->dn_ptrs, dp->tok_mask, dp->tok_w,
+                                    d.d_moe_xq8, d.d_cur, d.d_moe_act, d.d_moe_aq8,
+                                    d.d_block_out, n_uniq_hits, T, d.stream);
+            if (d.cfg.prof) d.prof_gpu_sub_ms += (now_ms() - tg0);
+        }
+
+        if (n_miss_total > 0) {
+            double tc0 = d.cfg.prof ? now_ms() : 0.0;
+            // Optional Watch Your Norms hook (zero cost when hooks == nullptr)
+            d.cpu_pool.eval_misses(il, d.h_cur, T, miss_ids, miss_w, d.h_miss_out);
+            if (d.cfg.prof) d.prof_cpu_ms += (now_ms() - tc0);
+            cudaMemcpyAsync(d.d_miss_buf, d.h_miss_out, (size_t)T * Q4_N_EMBD * sizeof(float),
+                            cudaMemcpyHostToDevice, d.stream);
+            dense_add_vec(d.d_block_out, d.d_miss_buf, Q4_N_EMBD, T, d.stream);
+            // Deduplicate misses per layer and admit up to 2 (T >= 2) or 1 (T == 1)
+            // highest-weight unique misses asynchronously via copy_stream
+            const int max_admit = (d.cfg.admit_max <= 0) ? 0 : ((T >= 2) ? d.cfg.admit_max : 1);
+            int uniq_miss_ex[Q4_MAX_VERIFY_T * Q4_K_USED];
+            float uniq_miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
+            int n_uniq_miss = 0;
+            for (int mk = 0; mk < T * Q4_K_USED; ++mk) {
+                int ex = miss_ids[mk];
+                if (ex < 0) continue;
+                int found = -1;
+                for (int u = 0; u < n_uniq_miss; ++u) {
+                    if (uniq_miss_ex[u] == ex) { found = u; break; }
+                }
+                if (found < 0) {
+                    uniq_miss_ex[n_uniq_miss] = ex;
+                    uniq_miss_w[n_uniq_miss] = miss_w[mk];
+                    n_uniq_miss++;
+                } else {
+                    uniq_miss_w[found] += miss_w[mk];
+                }
+            }
+            for (int a = 0; a < max_admit && a < n_uniq_miss; ++a) {
+                int best_u = -1;
+                float best_w = -1.0f;
+                for (int u = 0; u < n_uniq_miss; ++u) {
+                    if (uniq_miss_ex[u] >= 0 && uniq_miss_w[u] > best_w) {
+                        best_w = uniq_miss_w[u];
+                        best_u = u;
+                    }
+                }
+                if (best_u < 0) break;
+                int ex = uniq_miss_ex[best_u];
+                uniq_miss_ex[best_u] = -1;
+                if (!d.cache.admit_async(il, ex, d.copy_stream)) break;
+            }
+        }
+
+        dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
+        if (d.cfg.prof && il == 10) cudaEventRecord(d.ev_t2, d.stream);
+        if (hooks && hooks->on_post_layer) {
+            hooks->on_post_layer(il, d.d_res_hc, T, d.stream, hooks->user_ctx);
+        }
+    }
+
+    // Output HC mix + output.weight (Q6_K) + argmax
+    if (d.cfg.prof) cudaEventRecord(d.ev_t3, d.stream);
+    dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+    dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
+    if (logits_out) {
+        cudaMemcpyAsync(logits_out, d.d_logits, (size_t)T * Q4_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+    }
+    dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
+    cudaMemcpyAsync(d.h_argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+    cudaStreamSynchronize(d.stream);
+    if (d.cfg.prof) {
+        float ms1 = 0, ms2 = 0;
+        cudaEventElapsedTime(&ms1, d.ev_t0, d.ev_t1);
+        cudaEventElapsedTime(&ms2, d.ev_t1, d.ev_t2);
+        d.prof_gpu_pre_ms += (double)ms1 * 40.0;
+        d.prof_gpu_moe_ms += (double)ms2 * 40.0;
+        if (d.ev_t3) {
+            // reuse ev_t0? wait we'll skip head event overhead unless needed
+        }
+    }
+    if (argmax_out) {
+        for (int t = 0; t < T; ++t) argmax_out[t] = d.h_argmax[t];
+    }
+    return true;
+}
+
+void LeanLabEngine::commit_verify(int n_accept, int pos0, const int32_t *tokens) {
+    Impl &d = *impl_;
+    if (n_accept <= 0) return;
+    for (int t = 0; t < n_accept; ++t) d.tok_hist[pos0 + t] = tokens[t];
+    // Single fused launch replays ONLY the n_accept tokens into ALL 30 persistent GDN states!
+    gdn_commit_all(d.d_gdn_commit_descs, Impl::N_GDN, n_accept, d.stream);
+    // Exact PLE conv history rollback on partial speculative accept
+    if (d.last_verify_T > 1 && n_accept < d.last_verify_T) {
+        dense_ple_save_ckpt(d.d_ple_hist_step[n_accept - 1], d.d_ple_hist, d.stream);
+    }
+    d.cache.finish_tick(d.copy_stream);
+    cudaStreamSynchronize(d.stream);
+}
+
+int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
+                             int32_t *draft_out, int max_depth, float *p1_out) {
+    Impl &d = *impl_;
+    if (!d.cfg.use_mtp || max_depth <= 0) return 0;
+    const LayerWeights &L = d.layers[Q4_MTP_LAYER];
+    int n_draft = 0;
+    int32_t cur_tok = last_token;
+    int cur_pos = pos;
+    d.ensure_kv_pos(cur_pos + max_depth + 2);
+    if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
+    int hnorm_full = (L.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
+
+    DevTensor head_w = d.out_weight;
+    int draft_vocab = (d.cfg.mtp_vocab > 0 && d.cfg.mtp_vocab < Q4_VOCAB) ? d.cfg.mtp_vocab : Q4_VOCAB;
+    head_w.out_dim = draft_vocab;
+
+    const float *prev_res_ptr = d.d_res_hc + (size_t)res_idx * Q4_HC_DIM;
+    for (int step = 0; step < max_depth; ++step) {
+        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                         d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, cur_tok, d.h_emb);
+        cudaMemcpyAsync(d.d_emb, d.h_emb, (size_t)Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
+        dense_mtp_build_eh(d.d_emb, (const float *)L.nextn_enorm.dev,
+                           prev_res_ptr,
+                           (const float *)L.nextn_hnorm.dev, hnorm_full, d.d_mtp_eh_in, d.stream);
+        dense_quant_q8_1(d.d_mtp_eh_in, d.d_xq8, 2 * Q4_N_EMBD, Q4_HC, d.stream);
+        dense_gemv(L.nextn_eh_proj, d.d_mtp_eh_in, d.d_xq8, d.d_mtp_res_hc, Q4_HC, d.stream);
+
+        dense_hc_mix(d.d_mtp_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, 1, d.stream, d.d_xq8);
+        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, 1, d.stream);
+        dense_gemv(L.attn_q, d.d_cur, d.d_xq8, d.d_qfull, 1, d.stream);
+        dense_gemv(L.attn_k, d.d_cur, d.d_xq8, d.d_kcur,  1, d.stream);
+        dense_gemv(L.attn_v, d.d_cur, d.d_xq8, d.d_vcur,  1, d.stream);
+        attn_prep_rope_kv(d.d_qfull, d.d_kcur, d.d_vcur,
+                          (const float *)L.attn_q_norm.dev, (const float *)L.attn_k_norm.dev,
+                          d.d_q, d.d_gate,
+                          d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                          d.cfg.kv_mode, cur_pos, 1, Q4_MTP_LAYER, d.stream);
+        qsa_indexer_and_attn(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
+                             (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
+                             d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                             d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
+                             d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
+                             d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
+                             cur_pos, 1, d.cfg.max_ctx, Q4_MTP_LAYER, d.stream);
+        dense_quant_q8_1(d.d_attn_pre, d.d_xq8, Q4_N_HEADS * Q4_HEAD_DIM, 1, d.stream);
+        dense_gemv(L.attn_output, d.d_attn_pre, d.d_xq8, d.d_block_out, 1, d.stream);
+        dense_hc_combine(d.d_mtp_res_hc, d.d_block_out, d.d_inject, 1, d.stream);
+
+        dense_hc_mix(d.d_mtp_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, 1, d.stream, d.d_xq8);
+        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, 1, d.stream);
+        dense_gemv(L.ffn_gate_inp, d.d_cur, d.d_xq8, d.d_r_logits, 1, d.stream);
+        dense_router_topk(d.d_r_logits, d.d_top_idx, d.d_top_w, 1, d.stream);
+        cudaMemcpyAsync(d.h_top_idx, d.d_top_idx, Q4_K_USED * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+        cudaMemcpyAsync(d.h_top_w,   d.d_top_w,   Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+        cudaMemcpyAsync(d.h_cur,     d.d_cur,     Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+        cudaEventRecord(d.ev_router, d.stream);
+
+        dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, 1, d.stream);
+        dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, 1, d.stream);
+        dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, 1, d.stream);
+        dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, 1, d.stream);
+        dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, 1, d.stream);
+        dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, 1, d.stream);
+        dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, 1, d.stream);
+        cudaEventSynchronize(d.ev_router);
+
+        int miss_ids[Q4_K_USED]; float miss_w[Q4_K_USED]; int n_miss = 0, n_hits = 0;
+        for (int k = 0; k < Q4_K_USED; ++k) {
+            int ex = d.h_top_idx[k]; float w = d.h_top_w[k];
+            int si = d.cache.lookup_slot(Q4_MTP_LAYER, ex, true);
+            if (si >= 0) {
+                d.h_gu_ptrs[n_hits] = d.cache.slot_gu(si);
+                d.h_dn_ptrs[n_hits] = d.cache.slot_dn(si, Q4_MTP_LAYER);
+                d.h_tok_mask[n_hits] = 1u;
+                d.h_tok_w[n_hits] = w;
+                n_hits++;
+                miss_ids[k] = -1; miss_w[k] = 0.0f;
+            } else {
+                miss_ids[k] = ex; miss_w[k] = w; n_miss++;
+            }
+        }
+        if (n_hits > 0) {
+            moe_launch_quant_q8_1(d.d_cur, d.d_moe_xq8, Q4_N_EMBD, 1, d.stream);
+            cudaMemcpyAsync(d.d_gu_ptrs, d.h_gu_ptrs, (size_t)n_hits * sizeof(void *), cudaMemcpyHostToDevice, d.stream);
+            cudaMemcpyAsync(d.d_dn_ptrs, d.h_dn_ptrs, (size_t)n_hits * sizeof(void *), cudaMemcpyHostToDevice, d.stream);
+            cudaMemcpyAsync(d.d_tok_mask, d.h_tok_mask, (size_t)n_hits * sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream);
+            cudaMemcpyAsync(d.d_tok_w, d.h_tok_w, (size_t)n_hits * sizeof(float), cudaMemcpyHostToDevice, d.stream);
+            moe_launch_grouped_hits(d.expg_hdr.layers[Q4_MTP_LAYER],
+                                    d.d_gu_ptrs, d.d_dn_ptrs, d.d_tok_mask, d.d_tok_w,
+                                    d.d_moe_xq8, d.d_cur, d.d_moe_act, d.d_moe_aq8,
+                                    d.d_block_out, n_hits, 1, d.stream);
+        }
+        if (n_miss > 0) {
+            d.cpu_pool.eval_misses(Q4_MTP_LAYER, d.h_cur, 1, miss_ids, miss_w, d.h_miss_out);
+            cudaMemcpyAsync(d.d_miss_buf, d.h_miss_out, (size_t)Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
+            dense_add_vec(d.d_block_out, d.d_miss_buf, Q4_N_EMBD, 1, d.stream);
+        }
+        dense_hc_combine(d.d_mtp_res_hc, d.d_block_out, d.d_inject, 1, d.stream);
+        dense_hc_mix(d.d_mtp_res_hc, L.nextn_hc_head_norm, L.nextn_hc_head_down, L.nextn_hc_head_up,
+                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, 1, d.stream, d.d_xq8);
+        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, 1, d.stream);
+        dense_gemv(head_w, d.d_cur, d.d_xq8, d.d_logits, 1, d.stream);
+        float margin = 999.0f;
+        if (d.cfg.mtp_margin_tau > 0.0f) {
+            dense_argmax_margin(d.d_logits, d.d_blk_val, d.d_blk_val2, d.d_blk_idx, d.d_best_tok, d.d_margin, 1, draft_vocab, d.stream);
+            cudaMemcpyAsync(d.h_margin, d.d_margin, sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+        } else {
+            dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, 1, draft_vocab, d.stream);
+        }
+        cudaMemcpyAsync(d.h_argmax, d.d_best_tok, sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+        cudaStreamSynchronize(d.stream);
+        cur_tok = d.h_argmax[0];
+        draft_out[n_draft++] = cur_tok;
+        cur_pos++;
+        prev_res_ptr = d.d_mtp_res_hc;
+        if (d.cfg.mtp_margin_tau > 0.0f) {
+            margin = d.h_margin[0];
+            if (margin < d.cfg.mtp_margin_tau) break;
+        }
+    }
+    if (p1_out) *p1_out = 1.0f;
+    return n_draft;
+}
+
+int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, StepStats *st) {
+    Impl &d = *impl_;
+    if (!d.cfg.use_mtp || d.pending_n <= 0 || d.pending_pos != pos) {
+        int32_t am[1] = {0};
+        double t0 = d.cfg.prof ? now_ms() : 0.0;
+        forward_verify(&curr_token, 1, pos, am, nullptr, nullptr);
+        double t1 = d.cfg.prof ? now_ms() : 0.0;
+        commit_verify(1, pos, &curr_token);
+        double t2 = d.cfg.prof ? now_ms() : 0.0;
+        emitted_out[0] = am[0];
+        if (d.cfg.use_mtp) {
+            d.pending_n = mtp_draft(am[0], pos, 0, d.pending_draft, d.cfg.spec_depth, nullptr);
+            d.pending_pos = pos + 1;
+        }
+        double t3 = d.cfg.prof ? now_ms() : 0.0;
+        if (st) { st->tokens_emitted = 1; st->ms_verify += (t1-t0); st->ms_commit += (t2-t1); st->ms_draft += (t3-t2); }
+        return 1;
+    }
+
+    int T = 1 + d.pending_n;
+    int32_t toks[Q4_MAX_VERIFY_T];
+    int32_t am[Q4_MAX_VERIFY_T];
+    toks[0] = curr_token;
+    for (int i = 0; i < d.pending_n; ++i) toks[i + 1] = d.pending_draft[i];
+
+    double t0 = d.cfg.prof ? now_ms() : 0.0;
+    forward_verify(toks, T, pos, am, nullptr, nullptr);
+    double t1 = d.cfg.prof ? now_ms() : 0.0;
+
+    int verified_drafted = d.pending_n;
+    int acc = 0;
+    while (acc < verified_drafted && am[acc] == d.pending_draft[acc]) acc++;
+    commit_verify(1 + acc, pos, toks);
+    double t2 = d.cfg.prof ? now_ms() : 0.0;
+
+    for (int i = 0; i <= acc; ++i) emitted_out[i] = am[i];
+    if (d.cfg.use_mtp) {
+        d.pending_n = mtp_draft(am[acc], pos + acc, acc, d.pending_draft, d.cfg.spec_depth, nullptr);
+        d.pending_pos = pos + acc + 1;
+    }
+    double t3 = d.cfg.prof ? now_ms() : 0.0;
+    if (st) {
+        st->tokens_emitted = 1 + acc;
+        st->drafted += verified_drafted;
+        st->accepted += acc;
+        st->ms_verify += (t1-t0);
+        st->ms_commit += (t2-t1);
+        st->ms_draft += (t3-t2);
+        st->ms_router_wait = d.prof_rw_ms;
+        st->ms_cpu_miss    = d.prof_cpu_ms;
+        st->ms_ple_host    = d.prof_ple_ms;
+        st->ms_gpu_hits    = d.prof_gpu_moe_ms;
+        st->ms_attn_gdn    = d.prof_gpu_pre_ms;
+    }
+    return 1 + acc;
+}
+
+int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
+    Impl &d = *impl_;
+    const LayerWeights &ML = d.layers[Q4_MTP_LAYER];
+    int hnorm_full = (ML.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
+    int off = 0;
+    int32_t last_am = 0;
+    while (off < n) {
+        int T = std::min(Q4_MAX_VERIFY_T, n - off);
+        int32_t am[Q4_MAX_VERIFY_T];
+        forward_verify(tokens + off, T, pos0 + off, am, nullptr, nullptr);
+        commit_verify(T, pos0 + off, tokens + off);
+        // Warm MTP blk.40 KV cache on prompt tokens (fixes blindness on prompt 0..n-1!)
+        if (d.cfg.use_mtp) {
+            for (int t = 0; t < T; ++t) {
+                int p = pos0 + off + t;
+                int32_t next_tok = (off + t + 1 < n) ? tokens[off + t + 1] : am[T - 1];
+                if (off + t + 1 >= n) break; // final token is warmed by first mtp_draft
+                d.ensure_kv_pos(p + 2);
+                host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                                 d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok, d.h_emb);
+                cudaMemcpyAsync(d.d_emb, d.h_emb, (size_t)Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
+                dense_mtp_build_eh(d.d_emb, (const float *)ML.nextn_enorm.dev,
+                                   d.d_res_hc + (size_t)t * Q4_HC_DIM,
+                                   (const float *)ML.nextn_hnorm.dev, hnorm_full, d.d_mtp_eh_in, d.stream);
+                dense_quant_q8_1(d.d_mtp_eh_in, d.d_xq8, 2 * Q4_N_EMBD, Q4_HC, d.stream);
+                dense_gemv(ML.nextn_eh_proj, d.d_mtp_eh_in, d.d_xq8, d.d_mtp_res_hc, Q4_HC, d.stream);
+                dense_hc_mix(d.d_mtp_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
+                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, 1, d.stream, d.d_xq8);
+                dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, 1, d.stream);
+                dense_gemv(ML.attn_k, d.d_cur, d.d_xq8, d.d_kcur, 1, d.stream);
+                dense_gemv(ML.attn_v, d.d_cur, d.d_xq8, d.d_vcur, 1, d.stream);
+                dense_gemv(ML.attn_q, d.d_cur, d.d_xq8, d.d_qfull, 1, d.stream);
+                attn_prep_rope_kv(d.d_qfull, d.d_kcur, d.d_vcur,
+                                  (const float *)ML.attn_q_norm.dev, (const float *)ML.attn_k_norm.dev,
+                                  d.d_q, d.d_gate,
+                                  d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
+                                  d.cfg.kv_mode, p, 1, Q4_MTP_LAYER, d.stream);
+                qsa_indexer_and_attn(ML.attn_idx, d.d_cur, ML.ix_q_proj, ML.ix_k_proj,
+                                     (const float *)ML.ix_q_norm.dev, (const float *)ML.ix_k_norm.dev,
+                                     d.d_ix_pooled[ML.attn_idx], d.d_ix_raw_tail[ML.attn_idx],
+                                     d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
+                                     d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
+                                     d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
+                                     p, 1, d.cfg.max_ctx, Q4_MTP_LAYER, d.stream);
+            }
+            cudaStreamSynchronize(d.stream);
+        }
+        last_am = am[T - 1];
+        off += T;
+    }
+    return last_am;
+}
+
+int LeanLabEngine::cache_slots() const { return impl_->cache.total_slots(); }
+uint64_t LeanLabEngine::cache_hits() const { return impl_->cache.hits(); }
+uint64_t LeanLabEngine::cache_misses() const { return impl_->cache.misses(); }
+void LeanLabEngine::reset_stats() {
+    impl_->cache.reset_stats();
+    impl_->prof_ple_ms = impl_->prof_rw_ms = impl_->prof_cpu_ms = impl_->prof_gpu_sub_ms = impl_->prof_commit_ms = 0.0;
+    impl_->prof_gpu_pre_ms = impl_->prof_gpu_moe_ms = impl_->prof_gpu_head_ms = 0.0;
+    impl_->prof_calls = 0;
+}
+double LeanLabEngine::cache_hit_rate() const {
+    uint64_t h = impl_->cache.hits(), m = impl_->cache.misses();
+    return (h + m) ? (100.0 * (double)h / (double)(h + m)) : 0.0;
+}
+
+} // namespace leanlab
