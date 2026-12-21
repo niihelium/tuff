@@ -28,10 +28,11 @@ void ExpertCache::shutdown() {
         d_mtp_dn_table_ = nullptr;
     }
     mtp_pinned_ = false;
-    if (d_arena_) {
-        cudaFree(d_arena_);
-        d_arena_ = nullptr;
-    }
+    vmm_arena_.release();
+    d_arena_ = nullptr;
+    mtp_bytes_ = 0;
+    active_slots_ = 0;
+    min_active_slots_ = 0;
     for (int i = 0; i < STAGE_SLOTS; ++i) {
         if (stage_ev_[i]) { cudaEventDestroy(static_cast<cudaEvent_t>(stage_ev_[i])); stage_ev_[i] = nullptr; }
         if (h_stage_[i])  { cudaFreeHost(h_stage_[i]); h_stage_[i] = nullptr; }
@@ -61,11 +62,16 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     std::fill_n(map_, Q4_TOTAL_LAYERS * Q4_N_EXPERTS, -1);
 
     if (budget_bytes_ < (64ULL << 20)) return false;
-    if (cudaMalloc(&d_arena_, budget_bytes_) != cudaSuccess) {
-        fprintf(stderr, "[leanlab cache] cudaMalloc(%zu MiB) failed\n", budget_bytes_ >> 20);
+    const size_t chunk = 2ULL << 20;
+    budget_bytes_ = (budget_bytes_ / chunk) * chunk;
+    if (!vmm_arena_.reserve(budget_bytes_) || !vmm_arena_.ensure_committed(budget_bytes_)) {
+        fprintf(stderr, "[leanlab cache] VMM reserve/commit(%zu MiB) failed\n", budget_bytes_ >> 20);
+        vmm_arena_.release();
         d_arena_ = nullptr;
         return false;
     }
+    d_arena_ = vmm_arena_.ptr();
+    budget_bytes_ = vmm_arena_.committed_bytes();
     cudaEvent_t ev = nullptr;
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
         ev_admit_ = ev;
@@ -167,6 +173,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 for (int e = 0; e < Q4_N_EXPERTS; ++e) {
                     Slot s{};
                     s.layer = Q4_MTP_LAYER;
+                    s.owner_layer = Q4_MTP_LAYER;
                     s.expert_id = e;
                     s.offset = cursor;
                     s.bytes = (uint32_t)mtp_sb;
@@ -189,6 +196,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 cudaMemcpyAsync(d_mtp_dn_table_, h_mtp_dn, table_bytes, cudaMemcpyHostToDevice, st);
                 next_free[Q4_MTP_LAYER] = layer_slots_[Q4_MTP_LAYER].size();
                 mtp_bytes = cursor;
+                mtp_bytes_ = cursor;
+                min_active_slots_ = Q4_N_EXPERTS;
                 mtp_pinned_ = true;
             }
         }
@@ -215,13 +224,20 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         }
     }
 
-    // Reserve slots per layer tightly aligned to 128B (zero wasted worst-case padding!)
+    // Reserve slots round-robin by rank k across layers so shrinking tail 2 MiB VMM slabs
+    // to feed elastic KV growth trims ~1-2 coldest slots evenly from every layer!
+    int max_k = 0;
     for (int l = 0; l < n_alloc_layers; ++l) {
-        size_t sb = hdr.layers[l].slot_bytes;
-        for (int k = 0; k < target_slots[l]; ++k) {
-            if (cursor + sb > budget_bytes_) break;
+        if (target_slots[l] > max_k) max_k = target_slots[l];
+    }
+    for (int k = 0; k < max_k; ++k) {
+        for (int l = 0; l < n_alloc_layers; ++l) {
+            if (k >= target_slots[l]) continue;
+            size_t sb = hdr.layers[l].slot_bytes;
+            if (sb == 0 || cursor + sb > budget_bytes_) continue;
             Slot s{};
             s.layer = -1;
+            s.owner_layer = l;
             s.expert_id = -1;
             s.offset = cursor;
             s.bytes = (uint32_t)sb;
@@ -234,6 +250,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         }
     }
     used_bytes_ = cursor;
+    active_slots_ = (int)slots_.size();
 
     // Pre-populate remaining slots using ranked profile first, then sequential 0..N-1
     for (auto &pr : ranked) {
@@ -380,8 +397,95 @@ void ExpertCache::finish_tick(void *copy_stream) {
     }
     tick_++;
     if ((tick_ & 63ULL) == 0) {
-        for (auto &s : slots_) s.freq >>= 1;
+        for (int i = 0; i < active_slots_; ++i) slots_[i].freq >>= 1;
     }
+}
+
+size_t ExpertCache::release_tail_bytes(size_t need_bytes, void *compute_stream, void *copy_stream) {
+    const size_t chunk = vmm_arena_.granularity();
+    const size_t cur = vmm_arena_.committed_bytes();
+    if (need_bytes == 0 || chunk == 0 || cur == 0 || !d_arena_) return 0;
+
+    // Preserve pinned MTP layer plus a minimum working floor so decode keeps running cleanly.
+    const size_t floor_raw = std::max<size_t>(mtp_bytes_, 256ULL << 20);
+    const size_t min_keep = ((floor_raw + chunk - 1) / chunk) * chunk;
+    if (cur <= min_keep) return 0;
+
+    const size_t max_give = cur - min_keep;
+    size_t give = ((need_bytes + chunk - 1) / chunk) * chunk;
+    if (give > max_give) give = max_give;
+    const size_t target = cur - give;
+
+    // Ensure no kernel or async admit DMA reads/writes any tail slot being unmapped.
+    if (compute_stream) cudaStreamSynchronize(static_cast<cudaStream_t>(compute_stream));
+    if (copy_stream)    cudaStreamSynchronize(static_cast<cudaStream_t>(copy_stream));
+    admit_queued_ = false;
+    admit_event_recorded_ = false;
+    for (int i = 0; i < STAGE_SLOTS; ++i) stage_armed_[i] = false;
+
+    const int before_slots = active_slots_;
+    while (active_slots_ > min_active_slots_) {
+        const int si = active_slots_ - 1;
+        Slot &s = slots_[si];
+        if (s.offset + s.bytes <= target) break;
+        if (s.layer >= 0 && s.expert_id >= 0) {
+            map_[s.layer * Q4_N_EXPERTS + s.expert_id] = -1;
+            s.layer = -1;
+            s.expert_id = -1;
+            s.freq = 0;
+            s.last_tick = 0;
+        }
+        auto &ls = layer_slots_[s.owner_layer];
+        if (!ls.empty() && ls.back() == si) {
+            ls.pop_back();
+        } else {
+            auto it = std::find(ls.begin(), ls.end(), si);
+            if (it != ls.end()) ls.erase(it);
+        }
+        active_slots_--;
+    }
+
+    (void)vmm_arena_.shrink_to(target);
+    const size_t freed = cur - vmm_arena_.committed_bytes();
+    if (freed > 0) {
+        fprintf(stderr, "[leanlab cache] elastic yield: -%.1f MiB to KV (slots %d -> %d, cache %.1f MiB)\n",
+                (double)freed / (1024.0 * 1024.0), before_slots, active_slots_,
+                (double)vmm_arena_.committed_bytes() / (1024.0 * 1024.0));
+    }
+    return freed;
+}
+
+size_t ExpertCache::reclaim_tail_bytes(void *compute_stream, void *copy_stream, size_t reserve_bytes) {
+    const size_t chunk = vmm_arena_.granularity();
+    const size_t cur = vmm_arena_.committed_bytes();
+    const size_t resv = vmm_arena_.reserved_bytes();
+    if (chunk == 0 || cur >= resv || !d_arena_) return 0;
+
+    const size_t free_b = vmm_query_free_vram();
+    if (free_b <= reserve_bytes + chunk) return 0;
+    size_t grow = ((free_b - reserve_bytes) / chunk) * chunk;
+    if (cur + grow > resv) grow = resv - cur;
+    if (grow == 0) return 0;
+
+    if (compute_stream) cudaStreamSynchronize(static_cast<cudaStream_t>(compute_stream));
+    if (copy_stream)    cudaStreamSynchronize(static_cast<cudaStream_t>(copy_stream));
+
+    const int before_slots = active_slots_;
+    (void)vmm_arena_.ensure_committed(cur + grow);
+    const size_t now = vmm_arena_.committed_bytes();
+    while (active_slots_ < (int)slots_.size()) {
+        const Slot &s = slots_[active_slots_];
+        if (s.offset + s.bytes > now) break;
+        layer_slots_[s.owner_layer].push_back(active_slots_);
+        active_slots_++;
+    }
+    const size_t gained = now - cur;
+    if (gained > 0) {
+        fprintf(stderr, "[leanlab cache] elastic reclaim: +%.1f MiB from KV (slots %d -> %d, cache %.1f MiB)\n",
+                (double)gained / (1024.0 * 1024.0), before_slots, active_slots_,
+                (double)now / (1024.0 * 1024.0));
+    }
+    return gained;
 }
 
 void ExpertCache::wait_admits(void *compute_stream) {

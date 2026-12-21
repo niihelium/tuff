@@ -291,7 +291,8 @@ struct LeanLabEngine::Impl {
 
     // Elastic VMM KV caches (10 trunk + MTP)
     VmmBuffer vmm_k[N_ATTN], vmm_v[N_ATTN];
-    float *d_ix_pooled[N_ATTN]{};
+    VmmBuffer vmm_ix_pooled[N_ATTN];
+    float *ix_pooled_ptr(int i) const { return reinterpret_cast<float *>(vmm_ix_pooled[i].ptr()); }
     float *d_ix_raw_tail[N_ATTN]{};
     float *d_ix_q = nullptr, *d_ix_scores = nullptr;
     int   *d_ix_ids = nullptr;
@@ -421,15 +422,75 @@ struct LeanLabEngine::Impl {
         return it->second;
     }
 
-    void ensure_kv_pos(int max_pos) {
-        size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
-        size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
-        size_t need_k = (size_t)(max_pos + 16) * kv_k_row;
-        size_t need_v = (size_t)(max_pos + 16) * kv_v_row;
+    bool ensure_kv_pos(int max_pos) {
+        if (max_pos < 0) return true;
+        const size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
+        const size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
+        const size_t ix_blk_bytes = (size_t)Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float);
+        const size_t need_k = (size_t)(max_pos + 16) * kv_k_row;
+        const size_t need_v = (size_t)(max_pos + 16) * kv_v_row;
+        const size_t need_ix = (size_t)((max_pos + 16 + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK) * ix_blk_bytes;
+
+        // Fast path: check if all VMM arenas already cover need_k / need_v / need_ix (zero driver calls!).
+        size_t missing_total = 0;
         for (int i = 0; i < N_ATTN; ++i) {
-            vmm_k[i].ensure_committed(need_k);
-            vmm_v[i].ensure_committed(need_v);
+            auto check_one = [&](const VmmBuffer &buf, size_t need, const char *tag) -> bool {
+                const size_t c = buf.granularity();
+                if (c == 0) return false;
+                if (need > buf.committed_bytes()) {
+                    size_t tgt = ((need + c - 1) / c) * c;
+                    if (tgt > buf.reserved_bytes()) {
+                        fprintf(stderr, "[leanlab] %s[%d] request %zu exceeds reserved %zu (max_ctx=%d)\n",
+                                tag, i, tgt, buf.reserved_bytes(), cfg.max_ctx);
+                        last_cuda_err = cudaErrorMemoryAllocation;
+                        return false;
+                    }
+                    missing_total += (tgt - buf.committed_bytes());
+                }
+                return true;
+            };
+            if (!check_one(vmm_k[i], need_k, "KV K") ||
+                !check_one(vmm_v[i], need_v, "KV V") ||
+                !check_one(vmm_ix_pooled[i], need_ix, "IX_POOLED")) {
+                return false;
+            }
         }
+        if (missing_total == 0) return true;
+
+        // Proactive elastic borrowing: if free VRAM cannot cover growth + 96 MiB safety floor,
+        // yield cold tail 2 MiB slabs from the VMM-backed ExpertCache BEFORE calling cuMemCreate!
+        const size_t safety_floor = 96ULL << 20;
+        size_t free_b = vmm_query_free_vram();
+        if (cache.total_slots() > 0 && free_b < missing_total + safety_floor) {
+            const size_t deficit = (missing_total + safety_floor - free_b) + (4ULL << 20);
+            cache.release_tail_bytes(deficit, stream, copy_stream);
+        }
+
+        auto commit_one = [&](VmmBuffer &buf, size_t need, const char *tag, int i, bool zero_new) -> bool {
+            const size_t prev = buf.committed_bytes();
+            if (!buf.ensure_committed(need)) {
+                size_t retry = (buf.granularity() > 0 ? buf.granularity() : (2ULL << 20)) * 4;
+                if (cache.release_tail_bytes(retry, stream, copy_stream) == 0 ||
+                    !buf.ensure_committed(need)) {
+                    fprintf(stderr, "[leanlab] FATAL %s[%d] OOM at pos=%d (max_ctx=%d)\n", tag, i, max_pos, cfg.max_ctx);
+                    last_cuda_err = cudaErrorMemoryAllocation;
+                    return false;
+                }
+            }
+            if (zero_new && buf.committed_bytes() > prev) {
+                cudaMemsetAsync(buf.ptr() + prev, 0, buf.committed_bytes() - prev, stream);
+            }
+            return true;
+        };
+
+        for (int i = 0; i < N_ATTN; ++i) {
+            if (!commit_one(vmm_k[i], need_k, "KV K", i, false) ||
+                !commit_one(vmm_v[i], need_v, "KV V", i, false) ||
+                !commit_one(vmm_ix_pooled[i], need_ix, "IX_POOLED", i, true)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void compute_ple_host(int32_t tok, int pos, float *out_emb) {
@@ -658,10 +719,11 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     for (int i = 0; i < Impl::N_ATTN; ++i) {
         d.vmm_k[i].reserve((size_t)cfg.max_ctx * kv_k_row);
         d.vmm_v[i].reserve((size_t)cfg.max_ctx * kv_v_row);
-        cudaMalloc(&d.d_ix_pooled[i], (size_t)max_blks * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
+        d.vmm_ix_pooled[i].reserve((size_t)(max_blks + 16) * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
         cudaMalloc(&d.d_ix_raw_tail[i], (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float));
     }
-    d.ensure_kv_pos(std::min(cfg.max_ctx, 2048));
+    const int init_pos = std::max(1, std::min(cfg.max_ctx, cfg.init_ctx > 0 ? cfg.init_ctx : 2048));
+    if (!d.ensure_kv_pos(init_pos)) return false;
     size_t ix_scores_elems = std::max((size_t)Q4_MAX_VERIFY_T * max_blks, (size_t)Q4_MAX_VERIFY_T * Q4_IDX_DIM);
     cudaMalloc(&d.d_ix_q, (size_t)Q4_MAX_VERIFY_T * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
     cudaMalloc(&d.d_ix_scores, ix_scores_elems * sizeof(float));
@@ -818,7 +880,7 @@ void LeanLabEngine::shutdown() {
     cudaFree(d.d_ple_gated); cudaFree(d.d_ple_norm_conv);
     for (int i = 0; i < Impl::N_ATTN; ++i) {
         d.vmm_k[i].release(); d.vmm_v[i].release();
-        cudaFree(d.d_ix_pooled[i]); d.d_ix_pooled[i] = nullptr;
+        d.vmm_ix_pooled[i].release();
         cudaFree(d.d_ix_raw_tail[i]); d.d_ix_raw_tail[i] = nullptr;
     }
     cudaFree(d.d_ix_q); cudaFree(d.d_ix_scores); cudaFree(d.d_ix_ids);
@@ -853,11 +915,33 @@ void LeanLabEngine::reset() {
     }
     cudaMemsetAsync(d.d_ple_hist, 0, (size_t)Q4_PLE_HIST * Q4_HC_DIM * sizeof(float), d.stream);
     for (int i = 0; i < Impl::N_ATTN; ++i) {
-        int max_blks = (d.cfg.max_ctx + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK;
-        cudaMemsetAsync(d.d_ix_pooled[i], 0, (size_t)max_blks * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float), d.stream);
+        if (d.vmm_ix_pooled[i].committed_bytes() > 0) {
+            cudaMemsetAsync(d.vmm_ix_pooled[i].ptr(), 0, d.vmm_ix_pooled[i].committed_bytes(), d.stream);
+        }
         cudaMemsetAsync(d.d_ix_raw_tail[i], 0, (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float), d.stream);
     }
     cudaStreamSynchronize(d.stream);
+    // Elastic KV + indexer shrink on reset: release upper slabs and return VRAM back to ExpertCache!
+    const int init_pos = std::max(1, std::min(d.cfg.max_ctx, d.cfg.init_ctx > 0 ? d.cfg.init_ctx : 2048));
+    const size_t init_k = (size_t)(init_pos + 16) * q4_k_row_bytes(d.cfg.kv_mode);
+    const size_t init_v = (size_t)(init_pos + 16) * q4_v_row_bytes(d.cfg.kv_mode);
+    const size_t init_ix = (size_t)((init_pos + 16 + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK) * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float);
+    bool shrank_kv = false;
+    for (int i = 0; i < Impl::N_ATTN; ++i) {
+        const size_t prev_k = d.vmm_k[i].committed_bytes();
+        const size_t prev_v = d.vmm_v[i].committed_bytes();
+        const size_t prev_ix = d.vmm_ix_pooled[i].committed_bytes();
+        (void)d.vmm_k[i].shrink_to(init_k);
+        (void)d.vmm_v[i].shrink_to(init_v);
+        (void)d.vmm_ix_pooled[i].shrink_to(init_ix);
+        if (d.vmm_k[i].committed_bytes() < prev_k || d.vmm_v[i].committed_bytes() < prev_v ||
+            d.vmm_ix_pooled[i].committed_bytes() < prev_ix) {
+            shrank_kv = true;
+        }
+    }
+    if (shrank_kv) {
+        d.cache.reclaim_tail_bytes(d.stream, d.copy_stream, (size_t)d.cfg.reserve_mib << 20);
+    }
     if (d.tok_hist) memset(d.tok_hist, 0, (size_t)d.cfg.max_ctx * sizeof(int32_t));
     d.suffix_drafter.reset();
     d.policy.reset();
@@ -883,7 +967,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                    const LayerHooks *hooks) {
     if (T < 1 || T > Q4_MAX_VERIFY_T || pos0 + T >= impl_->cfg.max_ctx) return false;
     Impl &d = *impl_;
-    d.ensure_kv_pos(pos0 + T);
+    if (!d.ensure_kv_pos(pos0 + T)) return false;
     // Guarantee any async expert admissions queued in the previous tick are visible on d.stream
     if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
 
@@ -951,7 +1035,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                                      d.cfg.kv_mode, (const int *)&dm->pos0, T, il, d.stream);
                             qsa_indexer_and_attn_devpos(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
                                                         (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
-                                                        d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                                                        d.ix_pooled_ptr(L.attn_idx), d.d_ix_raw_tail[L.attn_idx],
                                                         d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
                                                         d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
                                                         d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
@@ -1335,7 +1419,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                               d.cfg.kv_mode, pos0, T, il, d.stream);
             qsa_indexer_and_attn(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
                                  (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
-                                 d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                                 d.ix_pooled_ptr(L.attn_idx), d.d_ix_raw_tail[L.attn_idx],
                                  d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
                                  d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
                                  d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
@@ -1562,7 +1646,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
     int n_draft = 0;
     int32_t cur_tok = last_token;
     int cur_pos = pos;
-    d.ensure_kv_pos(cur_pos + max_depth + 2);
+    if (!d.ensure_kv_pos(cur_pos + max_depth + 2)) return 0;
     if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
     int hnorm_full = (L.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
 
@@ -1600,7 +1684,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
                                      d.cfg.kv_mode, (const int *)&dm_ptr->mtp_pos, 1, Q4_MTP_LAYER, d.stream);
             qsa_indexer_and_attn_devpos(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
                                         (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
-                                        d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                                        d.ix_pooled_ptr(L.attn_idx), d.d_ix_raw_tail[L.attn_idx],
                                         d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
                                         d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
                                         d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
@@ -1737,7 +1821,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
                           d.cfg.kv_mode, cur_pos, 1, Q4_MTP_LAYER, d.stream);
         qsa_indexer_and_attn(L.attn_idx, d.d_cur, L.ix_q_proj, L.ix_k_proj,
                              (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
-                             d.d_ix_pooled[L.attn_idx], d.d_ix_raw_tail[L.attn_idx],
+                             d.ix_pooled_ptr(L.attn_idx), d.d_ix_raw_tail[L.attn_idx],
                              d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
                              d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
                              d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
@@ -1973,7 +2057,10 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     while (off < n) {
         int T = std::min(Q4_MAX_VERIFY_T, n - off);
         int32_t am[Q4_MAX_VERIFY_T];
-        forward_verify(tokens + off, T, pos0 + off, am, nullptr, nullptr);
+        if (!forward_verify(tokens + off, T, pos0 + off, am, nullptr, nullptr)) {
+            d.check_cuda("prefill_forward");
+            return last_am;
+        }
         commit_verify(T, pos0 + off, tokens + off);
         // Warm MTP blk.40 KV cache on prompt tokens (fixes blindness on prompt 0..n-1!)
         if (d.cfg.use_mtp) {
@@ -1981,7 +2068,10 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                 int p = pos0 + off + t;
                 int32_t next_tok = (off + t + 1 < n) ? tokens[off + t + 1] : am[T - 1];
                 if (off + t + 1 >= n) break; // final token is warmed by first mtp_draft
-                d.ensure_kv_pos(p + 2);
+                if (!d.ensure_kv_pos(p + 2)) {
+                    d.check_cuda("prefill_kv_oom");
+                    return last_am;
+                }
                 host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
                                  d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok, d.h_emb);
                 cudaMemcpyAsync(d.d_emb, d.h_emb, (size_t)Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
@@ -2003,7 +2093,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                                   d.cfg.kv_mode, p, 1, Q4_MTP_LAYER, d.stream);
                 qsa_indexer_and_attn(ML.attn_idx, d.d_cur, ML.ix_q_proj, ML.ix_k_proj,
                                      (const float *)ML.ix_q_norm.dev, (const float *)ML.ix_k_norm.dev,
-                                     d.d_ix_pooled[ML.attn_idx], d.d_ix_raw_tail[ML.attn_idx],
+                                     d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
                                      d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
                                      d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
                                      d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,

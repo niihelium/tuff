@@ -1,5 +1,6 @@
 #pragma once
 #include "pack_format.h"
+#include "vmm_arena.cuh"
 #include <cstdint>
 #include <vector>
 
@@ -36,30 +37,46 @@ public:
     bool admit_async(int layer, int expert_id, void *copy_stream);
     void finish_tick(void *copy_stream = nullptr);
 
-    int total_slots() const { return (int)slots_.size(); }
+    // Elastic VMM arbitration with KV cache:
+    // Release at least `need_bytes` from the tail of the expert cache back to CUDA free VRAM.
+    // Round-robin slot layout ensures every layer loses ~1-2 coldest tail slots evenly.
+    // Returns bytes physically freed (0 if already at floor).
+    size_t release_tail_bytes(size_t need_bytes, void *compute_stream, void *copy_stream);
+    // Re-grow tail back into available free VRAM (leaving `reserve_bytes` free).
+    // Returns bytes physically reclaimed.
+    size_t reclaim_tail_bytes(void *compute_stream, void *copy_stream, size_t reserve_bytes);
+
+    int total_slots() const { return active_slots_; }
+    int max_slots() const { return (int)slots_.size(); }
     bool mtp_pinned() const { return mtp_pinned_; }
     const uint8_t *const *mtp_gu_table_dev() const { return d_mtp_gu_table_; }
     const uint8_t *const *mtp_dn_table_dev() const { return d_mtp_dn_table_; }
-    size_t used_bytes() const { return used_bytes_; }
+    size_t used_bytes() const { return vmm_arena_.committed_bytes(); }
+    size_t reserved_bytes() const { return vmm_arena_.reserved_bytes(); }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     void reset_stats() { hits_ = 0; misses_ = 0; }
 
 private:
     struct Slot {
-        int32_t  layer     = -1;
-        int32_t  expert_id = -1;
-        uint64_t offset    = 0;     // byte offset in d_arena_
-        uint32_t bytes     = 0;
-        uint32_t freq      = 0;
-        uint64_t last_tick = 0;
+        int32_t  layer       = -1;
+        int32_t  owner_layer = -1; // permanent owning layer (even when empty/evicted)
+        int32_t  expert_id   = -1;
+        uint64_t offset      = 0;  // byte offset in d_arena_
+        uint32_t bytes       = 0;
+        uint32_t freq        = 0;
+        uint64_t last_tick   = 0;
     };
 
     const ExpertsGPUHeader *hdr_ = nullptr;
     const uint8_t *host_base_ = nullptr;
+    VmmBuffer vmm_arena_;
     uint8_t *d_arena_ = nullptr;
     size_t budget_bytes_ = 0;
     size_t used_bytes_ = 0;
+    size_t mtp_bytes_ = 0;
+    int    active_slots_ = 0;
+    int    min_active_slots_ = 0;
 
     // map_[layer * 256 + expert_id] -> slot index or -1
     int32_t map_[Q4_TOTAL_LAYERS * Q4_N_EXPERTS];

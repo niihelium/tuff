@@ -70,6 +70,10 @@ std::string json_quote(const std::string &s) {
     return out;
 }
 
+std::string openai_error_json(const std::string &msg, const char *type = "server_error") {
+    return "{\"error\":{\"message\":" + json_quote(msg) + ",\"type\":" + json_quote(type) + "}}";
+}
+
 bool send_all(int fd, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -431,14 +435,14 @@ void handle_client(int fd, ServerState &st) {
     }
 
     if (req.method != "POST") {
-        send_http(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
+        send_http(fd, 404, "Not Found", "application/json", openai_error_json("not found", "invalid_request_error"));
         return;
     }
 
     qj_val *root = qj_parse(req.body.data(), req.body.size());
     if (!root || root->type != QJ_OBJ) {
         if (root) qj_free(root);
-        send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid JSON body\"}");
+        send_http(fd, 400, "Bad Request", "application/json", openai_error_json("invalid JSON body", "invalid_request_error"));
         return;
     }
 
@@ -474,14 +478,14 @@ void handle_client(int fd, ServerState &st) {
         const qj_val *msgs_v = qj_get(root, "messages");
         if (!msgs_v || msgs_v->type != QJ_ARR) {
             qj_free(root);
-            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"missing messages array\"}");
+            send_http(fd, 400, "Bad Request", "application/json", openai_error_json("missing messages array", "invalid_request_error"));
             return;
         }
         q35_msgs msgs{};
         char err[512] = {0};
         if (q35_messages_from_json(msgs_v, &msgs, err, sizeof(err)) != 0) {
             qj_free(root);
-            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":" + json_quote(err) + "}");
+            send_http(fd, 400, "Bad Request", "application/json", openai_error_json(err, "invalid_request_error"));
             return;
         }
         const qj_val *tools = qj_get(root, "tools");
@@ -490,14 +494,14 @@ void handle_client(int fd, ServerState &st) {
         if (q35_qwen4_opts_from_request(root, st.default_kwargs, &opts, err, sizeof(err)) != 0) {
             q35_messages_free(&msgs);
             qj_free(root);
-            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":" + json_quote(err) + "}");
+            send_http(fd, 400, "Bad Request", "application/json", openai_error_json(err, "invalid_request_error"));
             return;
         }
         char *rendered = q35_render_chat_ex(&msgs, tools, &opts, Q35_TEMPLATE_QWEN4, err, sizeof(err));
         q35_messages_free(&msgs);
         if (!rendered) {
             qj_free(root);
-            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":" + json_quote(err) + "}");
+            send_http(fd, 400, "Bad Request", "application/json", openai_error_json(err, "invalid_request_error"));
             return;
         }
         if (req.path == "/apply-template") {
@@ -546,7 +550,7 @@ void handle_client(int fd, ServerState &st) {
                 send_sse_event(fd, chunk);
             });
             if (r.cuda_error) {
-                send_sse_event(fd, "{\"error\":" + json_quote(r.error_msg) + "}");
+                send_sse_event(fd, openai_error_json(r.error_msg));
                 send_all(fd, "data: [DONE]\n\n", 14);
                 qj_free(root);
                 return;
@@ -601,7 +605,7 @@ void handle_client(int fd, ServerState &st) {
         GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [](const char *){});
         if (r.cuda_error) {
             qj_free(root);
-            send_http(fd, 500, "Internal Server Error", "application/json", "{\"error\":" + json_quote(r.error_msg) + "}");
+            send_http(fd, 500, "Internal Server Error", "application/json", openai_error_json(r.error_msg));
             return;
         }
         q35_out parsed{};
@@ -661,6 +665,12 @@ void handle_client(int fd, ServerState &st) {
                     ",\"choices\":[{\"index\":0,\"text\":" + json_quote(piece) + ",\"finish_reason\":null}]}";
                 send_sse_event(fd, chunk);
             });
+            if (r.cuda_error) {
+                send_sse_event(fd, openai_error_json(r.error_msg));
+                send_all(fd, "data: [DONE]\n\n", 14);
+                qj_free(root);
+                return;
+            }
             std::string end_chunk = "{\"id\":" + json_quote(req_id) +
                 ",\"object\":\"text_completion\",\"model\":" + json_quote(st.model_id) +
                 ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" + json_quote(r.finish_reason) + "}]," +
@@ -673,7 +683,7 @@ void handle_client(int fd, ServerState &st) {
         GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [](const char *){});
         if (r.cuda_error) {
             qj_free(root);
-            send_http(fd, 500, "Internal Server Error", "application/json", "{\"error\":" + json_quote(r.error_msg) + "}");
+            send_http(fd, 500, "Internal Server Error", "application/json", openai_error_json(r.error_msg));
             return;
         }
         std::string body = "{\"id\":" + json_quote(req_id) +
@@ -689,7 +699,7 @@ void handle_client(int fd, ServerState &st) {
     }
 
     qj_free(root);
-    send_http(fd, 404, "Not Found", "application/json", "{\"error\":\"unknown endpoint\"}");
+    send_http(fd, 404, "Not Found", "application/json", openai_error_json("unknown endpoint", "invalid_request_error"));
 }
 
 } // namespace
@@ -715,7 +725,8 @@ int main(int argc, char **argv) {
                    "  --profile <bin>            expert profile (STRP)\n"
                    "  --host <addr>              bind address (default: 127.0.0.1)\n"
                    "  --port <n>                 listen port (default: 8080)\n"
-                   "  -c, --ctx-size, --max-seq  max context (default: 32768)\n"
+                   "  -c, --ctx-size, --max-seq  max elastic context (default: 32768)\n"
+                   "  --init-ctx <n>             initial physical KV/indexer commit (default: 2048)\n"
                    "  --max-gen <n>              max completion tokens (default: 4096)\n"
                    "  --kv, --kv-quant <m>       int8 | k8v4 (default: int8)\n"
                    "  --spec <n>                 MTP depth 0..3 (default: 3)\n"
@@ -741,6 +752,7 @@ int main(int argc, char **argv) {
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
         else if ((a == "-c" || a == "--ctx-size" || a == "--max-seq") && i + 1 < argc) st.cfg.max_ctx = atoi(argv[++i]);
+        else if (a == "--init-ctx" && i + 1 < argc) st.cfg.init_ctx = atoi(argv[++i]);
         else if (a == "--max-gen" && i + 1 < argc) st.max_gen_cap = atoi(argv[++i]);
         else if ((a == "--kv" || a == "--kv-quant") && i + 1 < argc) {
             std::string kv = argv[++i];
@@ -780,8 +792,8 @@ int main(int argc, char **argv) {
     }
     if (st.tok->eos_id >= 0) st.eos_id = st.tok->eos_id;
 
-    fprintf(stderr, "[tuff-server] Initializing tuff v2 engine (ctx=%d, kv=%s, spec=%d, lookup=%d)...\n",
-            st.cfg.max_ctx, st.cfg.kv_mode == leanlab::KV_K8V4 ? "k8v4" : "int8",
+    fprintf(stderr, "[tuff-server] Initializing tuff v2 engine (ctx=%d, init_ctx=%d, kv=%s, spec=%d, lookup=%d)...\n",
+            st.cfg.max_ctx, st.cfg.init_ctx, st.cfg.kv_mode == leanlab::KV_K8V4 ? "k8v4" : "int8",
             st.cfg.use_mtp ? st.cfg.spec_depth : 0, st.cfg.use_lookup ? st.cfg.lookup_max_t : 0);
     if (!st.eng.init(st.cfg)) {
         fprintf(stderr, "[tuff-server] Engine init failed\n");

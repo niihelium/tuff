@@ -14,6 +14,7 @@ struct EngineConfig {
     std::string ple_gguf;           // original shard 2 ngram-Q8_0 (mmap read)
     std::string profile_path;       // optional expert-profile-real.bin
     int         max_ctx      = 8192;
+    int         init_ctx     = 2048; // Initial physical VMM commit (elastic growth up to max_ctx)
     KvMode      kv_mode      = KV_INT8;
     int         reserve_mib  = 256;
     int         n_threads    = 8;
