@@ -37,6 +37,11 @@ void dense_quant_q8_K(const float *d_x, DenseQ8KBlock *d_q8k, int in_dim, int T,
 // the output of dense_quant_q8_1(d_x, d_q8, W.in_dim, T, s).
 void dense_gemv(const DevTensor &W, const float *d_x, DenseQ81Block *d_q8, float *d_y, int T, cudaStream_t s);
 
+// Chunked-prefill dense GEMV: wider token tiles (weight read once per 32/64-token tile)
+// for Q8_0 / BF16 / F32; falls back to dense_gemv for tiny T or other qtypes.
+// Decode path (forward_verify / spec_step) remains on dense_gemv untouched.
+void dense_gemv_prefill(const DevTensor &W, const float *d_x, DenseQ81Block *d_q8, float *d_y, int T, cudaStream_t s);
+
 // HyperConnection init: replicate d_emb [T, Q4_N_EMBD] across Q4_HC streams -> d_res_hc [T, Q4_HC_DIM].
 void dense_hc_init(const float *d_emb, float *d_res_hc, int T, cudaStream_t s);
 
@@ -69,6 +74,39 @@ void dense_hc_mix(
     DenseQ81Block *d_xq8 = nullptr);
 
 void dense_hc_mix_prenorm(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8 = nullptr);
+
+// Prefill variants of HyperConnection mix using dense_gemv_prefill.
+void dense_hc_mix_prefill(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8 = nullptr);
+
+void dense_hc_mix_prenorm_prefill(
     const float *d_res_hc,
     const DevTensor &w_norm,
     const DevTensor &w_down_inj,

@@ -404,6 +404,102 @@ __global__ void k_gdn_state_update_ro_gmem(
     }
 }
 
+// Chunked-prefill GDN state update: column-split i-reduction (4 threads per value
+// column, 512 threads/block = 16 warps/head) with the full 128x128 state held in
+// registers across all T tokens; updates live state in place and writes out_v.
+template <int HD>
+__global__ __launch_bounds__(512, 1)
+void k_gdn_state_update_prefill(
+    const float * __restrict__ qkv_conv,
+    const float * __restrict__ qkvz,
+    const float * __restrict__ ba,
+    const float * __restrict__ ssm_a,
+    const float * __restrict__ dt_b,
+    const float * __restrict__ sn_w,
+    float * __restrict__ ssm_state,
+    float * __restrict__ out_v,
+    int T,
+    float eps
+) {
+    constexpr int NC = 4;
+    constexpr int SEG = HD / NC; // 32
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..511
+    const int j   = tid >> 2;    // 0..127 value column
+    const int c   = tid & 3;     // 0..3 i-segment
+    const int kh  = h % Q4_SSM_NK;
+
+    __shared__ float s_k[HD], s_q[HD], s_v[HD], s_oh[HD];
+    __shared__ float s_beta, s_decay;
+
+    float *state_col = ssm_state + static_cast<size_t>(h) * HD * HD;
+    const int i0 = c * SEG;
+    float S[SEG];
+    #pragma unroll
+    for (int l = 0; l < SEG; ++l) {
+        S[l] = state_col[(i0 + l) * HD + j];
+    }
+
+    for (int t = 0; t < T; ++t) {
+        const float *qc_t   = qkv_conv + static_cast<size_t>(t) * Q4_SSM_CONV_CH;
+        const float *qkvz_t = qkvz     + static_cast<size_t>(t) * GDN_QKVZ_STRIDE;
+        const float *ba_t   = ba       + static_cast<size_t>(t) * GDN_BA_STRIDE;
+        if (tid < HD) {
+            s_k[tid] = qc_t[GDN_KEY_DIM + kh * HD + tid];
+            s_q[tid] = qc_t[kh * HD + tid] * rsqrtf(static_cast<float>(HD));
+            s_v[tid] = qc_t[2 * GDN_KEY_DIM + h * HD + tid];
+        }
+        if (tid == 0) {
+            s_beta = g_sigmoid(ba_t[h]);
+            const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + dt_b[h]));
+            s_decay = expf(alpha_sp * ssm_a[h]);
+        }
+        __syncthreads();
+
+        const float decay = s_decay;
+        const float beta  = s_beta;
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < SEG; ++l) {
+            float sv = S[l] * decay;
+            S[l] = sv;
+            kv_mem += sv * s_k[i0 + l];
+        }
+        kv_mem += __shfl_xor_sync(0xffffffffu, kv_mem, 1);
+        kv_mem += __shfl_xor_sync(0xffffffffu, kv_mem, 2);
+
+        const float delta = beta * (s_v[j] - kv_mem);
+        float oh = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < SEG; ++l) {
+            const float sv = S[l] + s_k[i0 + l] * delta;
+            S[l] = sv;
+            oh += sv * s_q[i0 + l];
+        }
+        oh += __shfl_xor_sync(0xffffffffu, oh, 1);
+        oh += __shfl_xor_sync(0xffffffffu, oh, 2);
+
+        if (c == 0) s_oh[j] = oh * oh;
+        __syncthreads();
+        for (int off = HD / 2; off > 0; off >>= 1) {
+            if (tid < off) s_oh[tid] += s_oh[tid + off];
+            __syncthreads();
+        }
+        const float inv = rsqrtf(s_oh[0] * (1.0f / static_cast<float>(HD)) + eps);
+        if (c == 0) {
+            float *ov_t = out_v + static_cast<size_t>(t) * Q4_SSM_Z_DIM;
+            const float norm_v = oh * inv * sn_w[j];
+            ov_t[h * HD + j] = norm_v * g_sigmoid(qkvz_t[Q4_SSM_CONV_CH + h * HD + j]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int l = 0; l < SEG; ++l) {
+        state_col[(i0 + l) * HD + j] = S[l];
+    }
+}
+
 // Single-launch fused commit kernel: replays conv_state + ssm_state for `n_accept` tokens.
 // grid = dim3(Q4_SSM_NV, n_layers), block = Q4_SSM_HD (128).
 // Total threads per layer = 32 * 128 = 4096 -> each thread updates 2 conv channels (8192 total).
@@ -1114,7 +1210,6 @@ void gdn_verify_forward(
     cudaStream_t s
 ) {
     if (T <= 0) return;
-
     // 1. Read-only conv1d + SiLU -> d_qkv_conv_out (optional final state -> d_tmp_conv)
     k_gdn_conv1d_ro_batch<<<(Q4_SSM_CONV_CH + 255) / 256, 256, 0, s>>>(
         d_qkvz, d_conv_w, d_conv_state_ro, d_tmp_conv, d_qkv_conv_out, T);
@@ -1168,6 +1263,31 @@ void gdn_commit_one_layer(
 
     constexpr size_t smem_bytes = Q4_SSM_HD * Q4_SSM_HD * sizeof(float);
     k_gdn_commit_one<Q4_SSM_HD><<<Q4_SSM_NV, Q4_SSM_HD, smem_bytes, s>>>(desc, n_accept);
+}
+
+void gdn_prefill_forward(
+    int /*gdn_idx*/,
+    const float *d_qkvz,
+    const float *d_ba,
+    const float *d_conv_w,
+    const float *d_a,
+    const float *d_dt_bias,
+    const float *d_ssm_norm,
+    float *d_conv_state,
+    float *d_ssm_state,
+    float *d_qkv_conv_out,
+    float *d_out_v,
+    int T,
+    cudaStream_t s
+) {
+    if (T <= 0) return;
+    k_gdn_conv1d_ro_batch<<<(Q4_SSM_CONV_CH + 255) / 256, 256, 0, s>>>(
+        d_qkvz, d_conv_w, d_conv_state, d_conv_state, d_qkv_conv_out, T);
+    k_gdn_l2_norm_batch<<<dim3(2 * Q4_SSM_NK, T), Q4_SSM_HD, 0, s>>>(
+        d_qkv_conv_out, Q4_RMS_EPS);
+    k_gdn_state_update_prefill<Q4_SSM_HD><<<Q4_SSM_NV, 512, 0, s>>>(
+        d_qkv_conv_out, d_qkvz, d_ba, d_a, d_dt_bias, d_ssm_norm,
+        d_ssm_state, d_out_v, T, Q4_RMS_EPS);
 }
 
 void gdn_commit_all(

@@ -65,6 +65,7 @@ int main(int argc, char **argv) {
         else if (a == "--no-graph") cfg.use_graph = false;
         else if (a == "--no-doorbell") cfg.use_doorbell = false;
         else if (a == "--admit" && i + 1 < argc) cfg.admit_max = atoi(argv[++i]);
+        else if (a == "--pf-chunk" && i + 1 < argc) cfg.pf_chunk = atoi(argv[++i]);
         else if (a == "--ple-ram") cfg.ple_ram = true;
         else if (a == "--prof") cfg.prof = true;
         else if (a == "--kv" && i + 1 < argc) {

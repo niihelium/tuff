@@ -769,6 +769,172 @@ static void run_job_worker(JobCtx *c) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Chunked-prefill batch job: each unique missing expert is staged once per call
+// (pair list grouped by expert), reused across all nt assigned tokens.
+// Kept separate from the decode JobCtx/run_job_worker path above so the decode
+// path stays byte-for-byte identical.
+// -----------------------------------------------------------------------------
+constexpr int kPfMaxPairs = Q4_PF_MAX_CHUNK * Q4_K_USED;
+
+struct PrefillUniq {
+    int expert_id = -1;
+    int off = 0;
+    int nt = 0;
+};
+
+struct PrefillJobCtx {
+    const uint8_t         *layer_base = nullptr;
+    LayerExpDescCPU        desc{};
+    size_t                 gate_rb = 0;
+    size_t                 up_rb = 0;
+    size_t                 down_rb = 0;
+    int                    T = 0;
+    int                    n_uniq = 0;
+    int                    total_pairs = 0;
+    bool                   dn_need_q8k = false;
+    bool                   dn_need_q80 = false;
+    PrefillUniq            uniq[Q4_N_EXPERTS]{};
+    int                   *pair_tok = nullptr;  // [total_pairs]
+    float                 *pair_w = nullptr;    // [total_pairs]
+    const block_q8_K      *x_q8k = nullptr;
+    const Q80Act          *x_q80 = nullptr;
+    float                 *acts = nullptr;      // [kPfMaxPairs * Q4_INTER]
+    block_q8_K            *acts_q8k = nullptr;  // [kPfMaxPairs * (Q4_INTER / 256)]
+    Q80Act                *acts_q80 = nullptr;  // [kPfMaxPairs]
+    float                 *out_accum = nullptr; // [T * Q4_N_EMBD]
+    int                    gu_chunks_per_exp = 4;
+    int                    dn_chunks = 32;
+    std::atomic<int>       phase_gu{0};
+    std::atomic<int>       phase_dn{0};
+    std::atomic<int>       exp_gu_done[Q4_N_EXPERTS]{};
+    std::atomic<int>       exp_ready[Q4_N_EXPERTS]{};
+};
+
+static void run_prefill_worker(PrefillJobCtx *c) {
+    const int gu_chunks = c->gu_chunks_per_exp;
+    const int total_gu = c->n_uniq * gu_chunks;
+    const int gu_rows_per_chunk = (Q4_INTER + gu_chunks - 1) / gu_chunks;
+    constexpr int kGuPrefetchRows = 2;
+    constexpr int kDnPrefetchRows = 4;
+
+    // Phase A: Gate + Up + SiLU (weight rows read once, reused across all nt tokens)
+    for (;;) {
+        const int task = c->phase_gu.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total_gu) break;
+        const int u = task / gu_chunks;
+        const int ch = task % gu_chunks;
+        const int r0 = ch * gu_rows_per_chunk;
+        const int r1 = std::min(Q4_INTER, r0 + gu_rows_per_chunk);
+
+        const PrefillUniq &um = c->uniq[u];
+        const int nt = um.nt;
+        const uint8_t *exp_ptr = c->layer_base + static_cast<size_t>(um.expert_id) * c->desc.expert_stride;
+        const uint8_t *gw = exp_ptr;
+        const uint8_t *uw = exp_ptr + c->desc.gate_bytes;
+
+        for (int r = r0; r < r1; ++r) {
+            if (r + kGuPrefetchRows < r1) {
+                const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
+                prefetch_row_t0(gw + pr * c->gate_rb, c->gate_rb);
+                prefetch_row_t0(uw + pr * c->up_rb, c->up_rb);
+            }
+            const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
+            const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
+            for (int p0 = 0; p0 < nt; p0 += 4) {
+                const int nc = std::min(4, nt - p0);
+                const block_q8_K *yk[4];
+                const Q80Act *y0[4];
+                for (int p = 0; p < nc; ++p) {
+                    const int tok = c->pair_tok[um.off + p0 + p];
+                    yk[p] = c->x_q8k + tok * (Q4_N_EMBD / kQK_K);
+                    y0[p] = &c->x_q80[tok];
+                }
+                float g_out[4];
+                float u_out[4];
+                dot_row_dispatch(c->desc.gate_qtype, Q4_N_EMBD, g_row, yk, y0, nc, g_out);
+                dot_row_dispatch(c->desc.up_qtype, Q4_N_EMBD, u_row, yk, y0, nc, u_out);
+                for (int p = 0; p < nc; ++p) {
+                    c->acts[static_cast<size_t>(um.off + p0 + p) * Q4_INTER + r] =
+                        silu_f32(g_out[p]) * u_out[p];
+                }
+            }
+        }
+
+        if (c->exp_gu_done[u].fetch_add(1, std::memory_order_acq_rel) + 1 == gu_chunks) {
+            for (int p = 0; p < nt; ++p) {
+                const int pidx = um.off + p;
+                const float *ap = c->acts + static_cast<size_t>(pidx) * Q4_INTER;
+                if (c->dn_need_q8k) {
+                    quantize_row_q8_K(ap, c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K), Q4_INTER);
+                }
+                if (c->dn_need_q80) {
+                    quantize_row_q8_0(ap, &c->acts_q80[pidx], Q4_INTER);
+                }
+            }
+            c->exp_ready[u].store(1, std::memory_order_release);
+        }
+    }
+
+    // Phase B: Down + deterministic weighted accumulation into strictly disjoint row slices
+    const int dn_chunks = c->dn_chunks;
+    const int dn_rows_per_chunk = (Q4_N_EMBD + dn_chunks - 1) / dn_chunks;
+    const size_t dn_off = c->desc.gate_bytes + c->desc.up_bytes;
+
+    for (;;) {
+        const int ch = c->phase_dn.fetch_add(1, std::memory_order_relaxed);
+        if (ch >= dn_chunks) break;
+        const int r0 = ch * dn_rows_per_chunk;
+        const int r1 = std::min(Q4_N_EMBD, r0 + dn_rows_per_chunk);
+
+        for (int u = 0; u < c->n_uniq; ++u) {
+            while (c->exp_ready[u].load(std::memory_order_acquire) == 0) {
+                _mm_pause();
+            }
+            const PrefillUniq &um = c->uniq[u];
+            const int nt = um.nt;
+            const uint8_t *dw = c->layer_base
+                              + static_cast<size_t>(um.expert_id) * c->desc.expert_stride
+                              + dn_off;
+            if (u + 1 < c->n_uniq) {
+                const PrefillUniq &umn = c->uniq[u + 1];
+                const uint8_t *dwn = c->layer_base
+                                   + static_cast<size_t>(umn.expert_id) * c->desc.expert_stride
+                                   + dn_off;
+                for (int k = 0; k < kDnPrefetchRows && r0 + k < r1; ++k) {
+                    prefetch_row_t1(dwn + static_cast<size_t>(r0 + k) * c->down_rb, c->down_rb);
+                }
+            }
+
+            for (int r = r0; r < r1; ++r) {
+                if (r + kDnPrefetchRows < r1) {
+                    const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
+                    prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
+                }
+                const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
+                for (int p0 = 0; p0 < nt; p0 += 4) {
+                    const int nc = std::min(4, nt - p0);
+                    const block_q8_K *yk[4];
+                    const Q80Act *y0[4];
+                    for (int p = 0; p < nc; ++p) {
+                        const int pidx = um.off + p0 + p;
+                        yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K);
+                        y0[p] = &c->acts_q80[pidx];
+                    }
+                    float d_out[4];
+                    dot_row_dispatch(c->desc.down_qtype, Q4_INTER, d_row, yk, y0, nc, d_out);
+                    for (int p = 0; p < nc; ++p) {
+                        const int pidx = um.off + p0 + p;
+                        const int tok = c->pair_tok[pidx];
+                        c->out_accum[static_cast<size_t>(tok) * Q4_N_EMBD + r] +=
+                            c->pair_w[pidx] * d_out[p];
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 struct CpuMissPool::Impl {
@@ -790,6 +956,19 @@ struct CpuMissPool::Impl {
     alignas(64) block_q8_K acts_q8k[kMaxPairs * (Q4_INTER / kQK_K)]{};
     alignas(64) Q80Act     acts_q80[kMaxPairs]{};
     JobCtx job{};
+
+    // Lazily allocated host-only scratch for chunked prefill batch path
+    std::vector<block_q8_K> pf_x_q8k;
+    std::vector<Q80Act>     pf_x_q80;
+    std::vector<float>      pf_acts;
+    std::vector<block_q8_K> pf_acts_q8k;
+    std::vector<Q80Act>     pf_acts_q80;
+    std::vector<int>        pf_pair_tok;
+    std::vector<float>      pf_pair_w;
+    int                     pf_exp_slot[Q4_N_EXPERTS]{};
+    int                     pf_exp_fill[Q4_N_EXPERTS]{};
+    PrefillJobCtx           pf_job{};
+    std::atomic<int>        job_kind{0};
 
     void start(int nt) {
         n_threads = std::max(1, std::min(kMaxThreads, nt));
@@ -822,7 +1001,11 @@ struct CpuMissPool::Impl {
                     }
                     if (stop.load(std::memory_order_acquire) && cur == seen) break;
                     seen = cur;
-                    run_job_worker(active_job);
+                    if (job_kind.load(std::memory_order_acquire) == 0) {
+                        run_job_worker(active_job);
+                    } else {
+                        run_prefill_worker(&pf_job);
+                    }
                     if (workers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads - 1) {
                         std::lock_guard<std::mutex> lk(mu);
                         cv_done.notify_one();
@@ -832,9 +1015,11 @@ struct CpuMissPool::Impl {
         }
     }
 
-    void dispatch() {
+    void dispatch(bool prefill = false) {
+        job_kind.store(prefill ? 1 : 0, std::memory_order_release);
         if (n_threads == 1) {
-            run_job_worker(&job);
+            if (prefill) run_prefill_worker(&pf_job);
+            else         run_job_worker(&job);
             return;
         }
         active_job = &job;
@@ -844,7 +1029,8 @@ struct CpuMissPool::Impl {
             job_gen.fetch_add(1, std::memory_order_release);
             cv_work.notify_all();
         }
-        run_job_worker(&job);
+        if (prefill) run_prefill_worker(&pf_job);
+        else         run_job_worker(&job);
         for (int s = 0; s < 4000; ++s) {
             if (workers_done.load(std::memory_order_acquire) == n_threads - 1) return;
             _mm_pause();
@@ -979,6 +1165,138 @@ struct CpuMissPool::Impl {
 
         dispatch();
     }
+
+    void eval_batch(
+        const ExpertsCPUHeader &hdr,
+        uint8_t *base,
+        int layer,
+        const float *x_host,
+        const block_q8_K *x_q8k_pre,
+        int T,
+        const int *miss_ids,
+        const float *miss_w,
+        float *out_accum) {
+        if (!out_accum || T <= 0 || T > Q4_PF_MAX_CHUNK) return;
+        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        if (!base || (!x_host && !x_q8k_pre) || !miss_ids || !miss_w) return;
+        if (layer < 0 || layer >= static_cast<int>(hdr.n_layers)) return;
+
+        const LayerExpDescCPU &d = hdr.layers[layer];
+        const bool gu_need_q8k = (d.gate_qtype != QT_Q2_0 || d.up_qtype != QT_Q2_0);
+        const bool gu_need_q80 = (d.gate_qtype == QT_Q2_0 || d.up_qtype == QT_Q2_0);
+        if (gu_need_q80 && !x_host) {
+            std::fprintf(stderr,
+                         "CpuMissPool::eval_misses_batch layer %d requires FP32 x_host (QT_Q2_0)\n",
+                         layer);
+            return;
+        }
+
+        // Lazily size host scratch for the max supported prefill chunk.
+        const size_t maxT = static_cast<size_t>(Q4_PF_MAX_CHUNK);
+        const size_t maxPairs = static_cast<size_t>(kPfMaxPairs);
+        if (pf_x_q8k.size() < maxT * (Q4_N_EMBD / kQK_K))
+            pf_x_q8k.resize(maxT * (Q4_N_EMBD / kQK_K));
+        if (pf_x_q80.size() < maxT) pf_x_q80.resize(maxT);
+        if (pf_acts.size() < maxPairs * Q4_INTER) pf_acts.resize(maxPairs * Q4_INTER);
+        if (pf_acts_q8k.size() < maxPairs * (Q4_INTER / kQK_K))
+            pf_acts_q8k.resize(maxPairs * (Q4_INTER / kQK_K));
+        if (pf_acts_q80.size() < maxPairs) pf_acts_q80.resize(maxPairs);
+        if (pf_pair_tok.size() < maxPairs) pf_pair_tok.resize(maxPairs);
+        if (pf_pair_w.size() < maxPairs) pf_pair_w.resize(maxPairs);
+
+        for (int e = 0; e < Q4_N_EXPERTS; ++e) { pf_exp_slot[e] = -1; pf_exp_fill[e] = 0; }
+
+        PrefillJobCtx &j = pf_job;
+        j.n_uniq = 0;
+        j.total_pairs = 0;
+
+        // Pass 1: map unique missing experts (first-appearance order) and count pairs.
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < Q4_K_USED; ++k) {
+                const int eid = miss_ids[t * Q4_K_USED + k];
+                if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
+                int u = pf_exp_slot[eid];
+                if (u < 0) {
+                    u = j.n_uniq++;
+                    pf_exp_slot[eid] = u;
+                    j.uniq[u].expert_id = eid;
+                    j.uniq[u].nt = 0;
+                    j.uniq[u].off = 0;
+                }
+                j.uniq[u].nt++;
+            }
+        }
+        if (j.n_uniq == 0) return;
+
+        int total = 0;
+        for (int u = 0; u < j.n_uniq; ++u) {
+            j.uniq[u].off = total;
+            total += j.uniq[u].nt;
+        }
+        j.total_pairs = total;
+
+        // Pass 2: fill grouped (token, weight) pair lists.
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < Q4_K_USED; ++k) {
+                const int eid = miss_ids[t * Q4_K_USED + k];
+                if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
+                const int u = pf_exp_slot[eid];
+                const int idx = j.uniq[u].off + pf_exp_fill[eid]++;
+                pf_pair_tok[idx] = t;
+                pf_pair_w[idx] = miss_w[t * Q4_K_USED + k];
+            }
+        }
+        j.pair_tok = pf_pair_tok.data();
+        j.pair_w = pf_pair_w.data();
+
+        j.dn_need_q8k = (d.down_qtype != QT_Q2_0);
+        j.dn_need_q80 = (d.down_qtype == QT_Q2_0);
+
+        if (x_q8k_pre) {
+            j.x_q8k = x_q8k_pre;
+        } else {
+            if (gu_need_q8k) {
+                for (int t = 0; t < T; ++t) {
+                    quantize_row_q8_K(x_host + static_cast<size_t>(t) * Q4_N_EMBD,
+                                      pf_x_q8k.data() + static_cast<size_t>(t) * (Q4_N_EMBD / kQK_K),
+                                      Q4_N_EMBD);
+                }
+            }
+            j.x_q8k = pf_x_q8k.data();
+        }
+        if (gu_need_q80) {
+            for (int t = 0; t < T; ++t) {
+                quantize_row_q8_0(x_host + static_cast<size_t>(t) * Q4_N_EMBD,
+                                  &pf_x_q80[t], Q4_N_EMBD);
+            }
+        }
+        j.x_q80 = pf_x_q80.data();
+
+        j.layer_base = base + d.file_offset;
+        j.desc = d;
+        j.gate_rb = q4_ggml_row_bytes(d.gate_qtype, Q4_N_EMBD);
+        j.up_rb   = q4_ggml_row_bytes(d.up_qtype, Q4_N_EMBD);
+        j.down_rb = q4_ggml_row_bytes(d.down_qtype, Q4_INTER);
+        j.T = T;
+        j.acts = pf_acts.data();
+        j.acts_q8k = pf_acts_q8k.data();
+        j.acts_q80 = pf_acts_q80.data();
+        j.out_accum = out_accum;
+        const int target_gu = n_threads * 2;
+        int gch = (target_gu + j.n_uniq - 1) / j.n_uniq;
+        if (gch < 4) gch = 4;
+        if (gch > 16) gch = 16;
+        j.gu_chunks_per_exp = gch;
+        j.dn_chunks = std::max(n_threads * 2, 32);
+        j.phase_gu.store(0, std::memory_order_relaxed);
+        j.phase_dn.store(0, std::memory_order_relaxed);
+        for (int u = 0; u < j.n_uniq; ++u) {
+            j.exp_gu_done[u].store(0, std::memory_order_relaxed);
+            j.exp_ready[u].store(0, std::memory_order_relaxed);
+        }
+
+        dispatch(true);
+    }
 };
 
 CpuMissPool::CpuMissPool() = default;
@@ -1094,6 +1412,24 @@ void CpuMissPool::eval_misses_q8k(
     impl_->eval(hdr_, base_, layer, nullptr,
                 reinterpret_cast<const block_q8_K *>(x_q8k_host),
                 T, miss_ids, miss_w, out_accum);
+}
+
+void CpuMissPool::eval_misses_batch(
+    int layer,
+    const float *x_host,
+    const void *x_q8k_host,
+    int T,
+    const int *miss_ids,
+    const float *miss_w,
+    float *out_accum) {
+    if (!out_accum || T <= 0) return;
+    if (!impl_) {
+        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        return;
+    }
+    impl_->eval_batch(hdr_, base_, layer, x_host,
+                      reinterpret_cast<const block_q8_K *>(x_q8k_host),
+                      T, miss_ids, miss_w, out_accum);
 }
 
 } // namespace leanlab

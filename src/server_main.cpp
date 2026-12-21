@@ -820,6 +820,7 @@ int main(int argc, char **argv) {
                    "  --top-k <n>                default request top_k when omitted\n"
                    "  --presence-penalty <f>     default request presence_penalty when omitted\n"
                    "  --admit <n>                max expert admits/layer (default: 1; 0 = deterministic replay)\n"
+                   "  --pf-chunk <n>             prefill chunk size C (default: 256)\n"
                    "  --ple-ram                  hint madvise WILLNEED/HUGEPAGE on PLE\n"
                    "  --model-id <name>          model id reported by /v1/models\n"
                    "  --chat-template-kwargs <j> default Qwen4 template kwargs JSON\n",
@@ -853,6 +854,7 @@ int main(int argc, char **argv) {
         else if (a == "--top-k" && i + 1 < argc) { st.default_top_k_set = true; st.default_top_k = atoi(argv[++i]); }
         else if (a == "--presence-penalty" && i + 1 < argc) { st.default_presence_penalty_set = true; st.default_presence_penalty = (float)atof(argv[++i]); }
         else if (a == "--admit" && i + 1 < argc) st.cfg.admit_max = atoi(argv[++i]);
+        else if (a == "--pf-chunk" && i + 1 < argc) st.cfg.pf_chunk = atoi(argv[++i]);
         else if (a == "--ple-ram") st.cfg.ple_ram = true;
         else if (a == "--model-id" && i + 1 < argc) st.model_id = argv[++i];
         else if (a == "--chat-template-kwargs" && i + 1 < argc) st.default_kwargs_json = argv[++i];
