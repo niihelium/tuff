@@ -1127,17 +1127,6 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                             dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
                         }
                     }
-                    if (d.cfg.use_hc_fuse) {
-                        dense_hc_mix_prenorm(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
-                                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
-                    } else {
-                        dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
-                                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
-                    }
-                    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
-                    dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
-                    dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
-                    cudaMemcpyAsync(dm->argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
                     dense_ring_doorbell(&dm->done_flag, 1, d.stream);
 
                     cudaError_t ee = cudaStreamEndCapture(d.stream, &graph);
@@ -1331,7 +1320,19 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                 }
                 if (!spin_wait(&d.h_mb->done_flag, 1)) { cudaStreamSynchronize(d.stream); return false; }
                 if (argmax_out) {
-                    for (int t = 0; t < T; ++t) argmax_out[t] = d.h_mb->argmax[t];
+                    if (d.cfg.use_hc_fuse) {
+                        dense_hc_mix_prenorm(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+                    } else {
+                        dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+                    }
+                    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                    dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
+                    dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
+                    cudaMemcpyAsync(d.h_argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+                    cudaStreamSynchronize(d.stream);
+                    for (int t = 0; t < T; ++t) argmax_out[t] = d.h_argmax[t];
                 }
                 return true;
             }
@@ -1595,28 +1596,32 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
 
     // Output HC mix + output.weight (Q6_K) + argmax
     if (d.cfg.prof) cudaEventRecord(d.ev_t3, d.stream);
-    dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
-                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
-    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
-    dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
-    if (logits_out) {
-        cudaMemcpyAsync(logits_out, d.d_logits, (size_t)T * Q4_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
-    }
-    dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
-    cudaMemcpyAsync(d.h_argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
-    cudaStreamSynchronize(d.stream);
-    if (d.cfg.prof) {
-        float ms1 = 0, ms2 = 0;
-        cudaEventElapsedTime(&ms1, d.ev_t0, d.ev_t1);
-        cudaEventElapsedTime(&ms2, d.ev_t1, d.ev_t2);
-        d.prof_gpu_pre_ms += (double)ms1 * 40.0;
-        d.prof_gpu_moe_ms += (double)ms2 * 40.0;
-        if (d.ev_t3) {
-            // reuse ev_t0? wait we'll skip head event overhead unless needed
+    if (argmax_out || logits_out) {
+        dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                     d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+        dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
+        if (logits_out) {
+            cudaMemcpyAsync(logits_out, d.d_logits, (size_t)T * Q4_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
         }
-    }
-    if (argmax_out) {
-        for (int t = 0; t < T; ++t) argmax_out[t] = d.h_argmax[t];
+        dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
+        cudaMemcpyAsync(d.h_argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+        cudaStreamSynchronize(d.stream);
+        if (d.cfg.prof) {
+            float ms1 = 0, ms2 = 0;
+            cudaEventElapsedTime(&ms1, d.ev_t0, d.ev_t1);
+            cudaEventElapsedTime(&ms2, d.ev_t1, d.ev_t2);
+            d.prof_gpu_pre_ms += (double)ms1 * 40.0;
+            d.prof_gpu_moe_ms += (double)ms2 * 40.0;
+            if (d.ev_t3) {
+                // reuse ev_t0? wait we'll skip head event overhead unless needed
+            }
+        }
+        if (argmax_out) {
+            for (int t = 0; t < T; ++t) argmax_out[t] = d.h_argmax[t];
+        }
+    } else {
+        cudaStreamSynchronize(d.stream);
     }
     d.check_cuda("forward_verify");
     return d.last_cuda_err == cudaSuccess;
@@ -2057,7 +2062,8 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     while (off < n) {
         int T = std::min(Q4_MAX_VERIFY_T, n - off);
         int32_t am[Q4_MAX_VERIFY_T];
-        if (!forward_verify(tokens + off, T, pos0 + off, am, nullptr, nullptr)) {
+        int32_t *am_ptr = (off + T < n) ? nullptr : am;
+        if (!forward_verify(tokens + off, T, pos0 + off, am_ptr, nullptr, nullptr)) {
             d.check_cuda("prefill_forward");
             return last_am;
         }
