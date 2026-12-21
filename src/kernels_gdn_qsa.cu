@@ -1230,6 +1230,23 @@ void qsa_indexer_and_attn(
     }
 }
 
+void qsa_indexer_append_only(
+    const float *d_cur,
+    const DevTensor &w_ik,
+    const float *d_ikn,
+    float *d_ix_pooled,
+    float *d_ix_raw_tail,
+    float *d_ix_scores,
+    int pos0,
+    int T,
+    cudaStream_t s
+) {
+    if (T <= 0) return;
+    dense_gemv(w_ik, d_cur, nullptr, d_ix_scores, T, s);
+    k_qsa_indexer_append<<<1, Q4_IDX_DIM, 0, s>>>(
+        d_ix_scores, T, pos0, d_ikn, d_ix_raw_tail, d_ix_pooled, Q4_RMS_EPS, Q4_ROPE_BASE);
+}
+
 void qsa_indexer_and_attn_devpos(
     int /*attn_idx*/,
     const float *d_cur,

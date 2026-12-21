@@ -216,4 +216,18 @@ void qsa_indexer_and_attn_devpos(
     int layer_id,
     cudaStream_t s);
 
+// Append-only QSA indexer: projects raw keys and appends to block pool + raw tail.
+// Skips w_iq projection, Q norm+RoPE, block scoring, top-k, and attention.
+// Preserves d_ix_pooled and d_ix_raw_tail identically to qsa_indexer_and_attn.
+void qsa_indexer_append_only(
+    const float *d_cur,
+    const DevTensor &w_ik,
+    const float *d_ikn,
+    float *d_ix_pooled,
+    float *d_ix_raw_tail,
+    float *d_ix_scores,
+    int pos0,
+    int T,
+    cudaStream_t s);
+
 } // namespace leanlab

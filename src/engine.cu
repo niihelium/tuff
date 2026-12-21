@@ -2091,13 +2091,10 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                                   d.d_q, d.d_gate,
                                   d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
                                   d.cfg.kv_mode, p, 1, Q4_MTP_LAYER, d.stream);
-                qsa_indexer_and_attn(ML.attn_idx, d.d_cur, ML.ix_q_proj, ML.ix_k_proj,
-                                     (const float *)ML.ix_q_norm.dev, (const float *)ML.ix_k_norm.dev,
-                                     d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
-                                     d.d_ix_q, d.d_ix_scores, d.d_ix_ids,
-                                     d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
-                                     d.cfg.kv_mode, d.d_q, d.d_gate, d.d_attn_pre,
-                                     p, 1, d.cfg.max_ctx, Q4_MTP_LAYER, d.stream);
+                qsa_indexer_append_only(d.d_cur, ML.ix_k_proj,
+                                        (const float *)ML.ix_k_norm.dev,
+                                        d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
+                                        d.d_ix_scores, p, 1, d.stream);
             }
             cudaStreamSynchronize(d.stream);
         }
