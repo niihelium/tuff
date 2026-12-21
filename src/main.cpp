@@ -120,6 +120,11 @@ int main(int argc, char **argv) {
             auto t1 = std::chrono::steady_clock::now();
             double pf_s = std::chrono::duration<double>(t_pf - t0).count();
             double dec_s = std::chrono::duration<double>(t1 - t_pf).count();
+            if (eng.has_cuda_error()) {
+                fprintf(stderr, "[leanlab] Aborting suite due to CUDA error on %s: %s\n",
+                        it.first.c_str(), eng.last_cuda_error().c_str());
+                return 2;
+            }
             double dt = std::chrono::duration<double>(t1 - t0).count();
             double dec_tps = (double)(gen - 1) / dec_s;
             double acc_pct = st.drafted ? (100.0 * st.accepted / st.drafted) : 0.0;
@@ -186,5 +191,9 @@ int main(int argc, char **argv) {
     printf("tokens:");
     for (size_t i = 0; i < out_toks.size(); ++i) printf("%s%d", i ? "," : " ", out_toks[i]);
     printf("\n");
+    if (eng.has_cuda_error()) {
+        fprintf(stderr, "[leanlab] FATAL CUDA error during run: %s\n", eng.last_cuda_error().c_str());
+        return 2;
+    }
     return 0;
 }

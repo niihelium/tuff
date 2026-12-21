@@ -1,79 +1,57 @@
-# tuff
+# tuff (v2 — Qwen4-sm86)
 
-**A local inference engine for 8 GB Ampere GPUs.** tuff runs 35B-parameter mixture-of-experts models and small
-dense models on an NVIDIA RTX 30-series laptop or desktop GPU (`sm_86`): whatever every token touches stays in
-VRAM, the routed experts live in system RAM and are cached in VRAM one expert at a time, and a cache miss is
-computed on the CPU with the same arithmetic as the GPU, so the output never depends on what happens to be
-cached. One binary, one OpenAI-compatible server, every model behind the same interface.
+Complete rewrite based on [Strata](https://github.com/Niko1221/Strata) design ideas for single-box **Qwen4-35B-A3B (`GSQ-RCO Q3_K + ngram-Q8_0`)** inference on **RTX 3070 Laptop (`sm_86`, 8 GB)** + **Ryzen 9 5900HX (`znver3`, AVX2)**.
 
-- **Built for one GPU.** Kernels, launch shapes and memory plans are tuned for Ampere `sm_86` with 8 GB of VRAM;
-  there are no code paths for other architectures.
-- **Exact.** Speculative decoding is lossless (output equals plain decode token for token), every model has
-  byte-identical goldens, and every model is gated against llama.cpp ([verification](docs/verification.md)).
-- **Measured.** Every speed claim is a paired, order-balanced A/B on a machine in a verified power state
-  ([performance](docs/performance.md)).
+> `tuff v2` (formerly `LeanLab`) is now the default runtime at the repository root. The previous multi-model `tuff v1` engine (including LFM / Inkling-2 kernels) is archived under [`legacy/`](legacy/) for reference. Attribution details are in [`ATTRIBUTION.md`](ATTRIBUTION.md).
 
-## Models
+## Key Features
+- **Single-model `.q4p` bundle** (`tools/q4pack.py`):
+  - `dense.q4p` (`2.33 GiB`, keeps all 160 trunk `hc_*` projections in native `Q8_0` instead of `BF16` — saves ~302 MiB VRAM).
+  - `experts_gpu.q4p` (`12.47 GiB`, planar 128B-aligned SoA with interleaved `[gate_r, up_r]`, avg `1.22 MiB/slot`).
+  - `experts_cpu.q4p` (`12.19 GiB`, 64B-aligned raw GGML blocks for `MADV_HUGEPAGE` AVX2 streaming).
+- **`open_sized` GPU expert cache**: **3,854–4,018 variable-size slots** (`4.69–4.79 GiB` VRAM) with `STRP` profile seeding (`10,240` pairs), non-blocking pinned staging ring (`8 × 2 MiB`), hysteresis `miss_cnt >= 2`, and `ev_admit_` synchronization.
+- **`sm_86` kernels (0 spills)**:
+  - Planar `uint4 + lop3 + __dp4a` MoE kernels (`Q3_K` `357.7 GB/s` T=1, `Q2_K`, `Q2_0`, plus raw 16B `Q4_K`/`Q5_K`).
+  - `k_gemv_q8_0_q8_1_smem_t` (`325.5 GB/s`), `k_gemv_q6_K_q8_1_smem_t`, `k_gemv_q4_K_f32_smem_t`, and H9-fused HyperConnection kernels (`hc_combine_norm`, `hc_mix_prenorm`).
+  - **0-copy GDN speculative verify + single-launch `gdn_commit_all`**.
+  - **Elastic VMM KV cache** (`int8` & `k8v4` Signed-FWHT-256 with HayateQuant `NC`/`LS` scales) + QSA sparse attention.
+- **Whole-model verify CUDA Graph (`g_verify[T]`) + mapped zero-copy doorbell** with GPU→CPU `block_q8_K` D2H (`32 KiB → 9.1 KiB`).
+- **Zen 3 AVX2 CPU miss pool** (`src/cpu_miss_pool.cpp`) + dedicated pinned PLE n-gram thread on core 15.
+- **Adaptive `Dec7 MTP` + `SuffixDrafter` (`lookup=3`, `T<=12`)** (`src/draft_policy.cpp`, `src/suffix_drafter.cpp`, default `--mtp-margin 2.5`; opt-in `--pin-mtp`).
+- **OpenAI-compatible HTTP server (`tuff-server`)**: `/health`, `/v1/models`, `/props`, `/tokenize`, `/detokenize`, `/apply-template`, `/v1/completions`, `/v1/chat/completions` (SSE streaming, `tools`/`tool_calls`, `reasoning_content`, sampling fallback, exact GDN+QSA prefix KV reuse).
+- **Zero-overhead `src/hooks.h`** seam for research hooks.
 
-| Model | Type | GGUF | Decode, tok/s | Speculation | Page |
-|---|---|---|---|---|---|
-| Qwen3.6-35B-A3B | MoE, 35B / 3B active | `UD-Q4_K_S` | 74.9 | n-gram, MTP | [qwen36](docs/models/qwen36-35b-a3b.md) |
-| Qwen4-35B-A3B | MoE, 35B / 3B active | `UD-Q4_K_XL` | 24.3 | MTP | [qwen4](docs/models/qwen4-35b-a3b.md) |
-| Qwen3.5-0.8B | dense | `Q8_0` | 318.7 | — | [qwen35-dense](docs/models/qwen35-dense.md) |
-| Qwen3.5-2B | dense | `Q8_0` | 142.4 | — | [qwen35-dense](docs/models/qwen35-dense.md) |
-| LFM2.5-8B-A1B | MoE, 8B / 1B active | `Q4_K_M` | 228.3 | n-gram | [lfm25-moe](docs/models/lfm25-moe.md) |
-| LFM2.5-24B-A2B | MoE, 24B / 2B active | `Q4_K_M` | 45.4 | n-gram | [lfm25-moe](docs/models/lfm25-moe.md) |
-| Inkling 2 Mini | looped MoE | `UD-Q4_K_XL` | 38.5 | DSpark | [inkling2](docs/models/inkling2.md) |
-| LFM3-1.7B | dense | — | planned | — | [roadmap](docs/roadmap.md#planned-models) |
+## Layout
+- `src/` — `tuff_core` engine, CLI (`main.cpp`), HTTP server (`server_main.cpp`), standalone C server helpers (`src/srv/`).
+- `tests/` — prompt suites (`prompts_11_domain.txt`, etc.).
+- `tools/` — `q4pack.py` packer.
+- `legacy/` — archived `tuff v1` (LFM / Inkling-2 / old Qwen kernels).
 
-Decode speed: RTX 3070 Laptop (8 GB, 384 GB/s), Ryzen 9 5900HX, 64 GB DDR4-3200, greedy, default
-configuration, geometric mean over the seven-prompt corpus, measured 2026-12-08 with `scripts/bench.py`
-([reference machine](docs/performance.md#reference-machine)).
-
-## Requirements
-
-- Linux x86-64 with AVX2.
-- An NVIDIA Ampere GPU with compute capability 8.6 (RTX 30-series) and 8 GB of VRAM or more.
-- CUDA 12.4+, CMake 3.18+, GCC 13+ with OpenMP.
-- A llama.cpp checkout built with CUDA (tuff links `libllama` for the external drafter and the oracle tools).
-- System RAM for the experts: 32 GB for the 35B models, 64 GB recommended.
-
-## Quick start
-
+## Build
 ```bash
-git clone https://github.com/niihelium/tuff && cd tuff
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86 -DLLAMA_CPP_DIR=/path/to/llama.cpp
-cmake --build build -j
-
-build/tuff --model Qwen3.6-35B-A3B-UD-Q4_K_S.gguf --prompt "Explain the Casimir effect." -n 256
-build/tuff --model Qwen3.6-35B-A3B-UD-Q4_K_S.gguf --chat
-build/tuff-server --model Qwen3.6-35B-A3B-UD-Q4_K_S.gguf --port 8080      # OpenAI-compatible API
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
 ```
 
-On a laptop, set the `performance` power profile first; `scripts/check_power_state.sh` tells you what is
-throttling.
+## Run CLI & Server
+```bash
+# CLI benchmark
+./build/tuff --spec 3 --mtp-margin 2.5 --threads 16 --admit 1 \
+  -n 128 -c 8192 --prompts-file tests/prompts_11_domain.txt
 
-## Documentation
+# OpenAI-compatible HTTP server
+./build/tuff-server --port 8089 -c 32768 --spec 3
+```
 
-- **Use:** [building](docs/building.md), [running and the server](docs/running.md).
-- **Models:** [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md),
-  [dense Qwen3.5](docs/models/qwen35-dense.md), [LFM2.5 MoE](docs/models/lfm25-moe.md),
-  [Inkling 2 Mini](docs/models/inkling2.md).
-- **Internals:** [architecture](docs/architecture.md), [performance](docs/performance.md),
-  [verification](docs/verification.md).
-- **Project:** [roadmap and hypothesis ledger](docs/roadmap.md), [experiment log](docs/experiment-log.md),
-  [contributing](CONTRIBUTING.md).
+## Pack
+```bash
+python3 tools/q4pack.py \
+  --shard1 /path/to/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
+  --ple    /path/to/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --out    /path/to/leanlab_qwen4_q3k
+```
 
-## Credits
-
-tuff ports kernels and numerics from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT), the dense
-Qwen3.5 megakernel structure from [samuelreeder/qwen3.5-0.8b](https://github.com/samuelreeder/qwen3.5-0.8b) (MIT),
-and borrows ideas from [colibri](https://github.com/JustVugg/colibri), [Strata](https://github.com/Niko1221/Strata)
-and [Basalt](https://github.com/jesdga95/basalt). What came from where, file by file: [ATTRIBUTION.md](ATTRIBUTION.md).
-
-Models: [Qwen](https://huggingface.co/Qwen), [Liquid AI](https://huggingface.co/LiquidAI), Thinking Machines Lab
-(Inkling 2 Mini), and [Unsloth](https://huggingface.co/unsloth)'s GGUFs.
-
-## License
-
-[MIT](LICENSE). Ported code keeps its original license; see [ATTRIBUTION.md](ATTRIBUTION.md).
+## Benchmarks (RTX 3070 Laptop 8 GB, 11-domain suite, 128 tok)
+- **Phase 1.7 (`--no-lookup`)**: `21.243 s` total (`66.94 agg`, `pf=2.935 s`, `77.07 agg DEC`) vs Strata `17.045 s` (`82.60 agg`).
+- **Deterministic `--admit 0` 11-domain (`m=2.5`)**: `64.23 → 71.66 agg DEC` (`+11.6%`).
+- **Verbatim code-copy (`lookup + policy T<=12`)**: `72.79 → 128.72 tok/s` (`+77%`).

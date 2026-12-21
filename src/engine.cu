@@ -399,6 +399,15 @@ struct LeanLabEngine::Impl {
         ple_done_cv.wait(lk, [&]{ return !ple_busy; });
     }
 
+    cudaError_t last_cuda_err = cudaSuccess;
+    void check_cuda(const char *where) {
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess && last_cuda_err == cudaSuccess) {
+            last_cuda_err = err;
+            fprintf(stderr, "[leanlab] FATAL CUDA error at %s: %s\n", where, cudaGetErrorString(err));
+        }
+    }
+
     int    pending_draft[Q4_MAX_VERIFY_T - 1]{};
     int    pending_n = 0;
     int    pending_pos = -1;
@@ -459,6 +468,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     if (d.cfg.spec_depth < 0) d.cfg.spec_depth = 0;
     if (d.cfg.lookup_max_t > Q4_MAX_VERIFY_T) d.cfg.lookup_max_t = Q4_MAX_VERIFY_T;
     if (d.cfg.lookup_max_t < Q4_MTP_MAX_T) d.cfg.lookup_max_t = Q4_MTP_MAX_T;
+    d.last_cuda_err = cudaSuccess;
     d.policy.reset_stats();
     uint32_t sizes_mask = 0u;
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
@@ -857,6 +867,15 @@ void LeanLabEngine::reset() {
     d.pending_match_len = 0;
     d.pending_draft_ms = 0.0;
     d.last_mtp_pos = -1;
+}
+
+void LeanLabEngine::clear_pending() {
+    Impl &d = *impl_;
+    d.pending_n = 0;
+    d.pending_pos = -1;
+    d.pending_is_lookup = false;
+    d.pending_match_len = 0;
+    d.pending_draft_ms = 0.0;
 }
 
 bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
@@ -1515,7 +1534,8 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
     if (argmax_out) {
         for (int t = 0; t < T; ++t) argmax_out[t] = d.h_argmax[t];
     }
-    return true;
+    d.check_cuda("forward_verify");
+    return d.last_cuda_err == cudaSuccess;
 }
 
 void LeanLabEngine::commit_verify(int n_accept, int pos0, const int32_t *tokens) {
@@ -1531,6 +1551,7 @@ void LeanLabEngine::commit_verify(int n_accept, int pos0, const int32_t *tokens)
     }
     d.cache.finish_tick(d.copy_stream);
     cudaStreamSynchronize(d.stream);
+    d.check_cuda("commit_verify");
 }
 
 int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
@@ -1813,6 +1834,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
         }
     }
     if (p1_out) *p1_out = 1.0f;
+    d.check_cuda("mtp_draft");
     return n_draft;
 }
 
@@ -1992,6 +2014,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
         last_am = am[T - 1];
         off += T;
     }
+    d.check_cuda("prefill");
     return last_am;
 }
 
@@ -2000,6 +2023,10 @@ uint64_t LeanLabEngine::cache_hits() const { return impl_->cache.hits(); }
 uint64_t LeanLabEngine::cache_misses() const { return impl_->cache.misses(); }
 bool LeanLabEngine::mtp_pinned() const { return impl_->cache.mtp_pinned(); }
 std::string LeanLabEngine::policy_summary() const { return impl_->policy.summary(); }
+bool LeanLabEngine::has_cuda_error() const { return impl_->last_cuda_err != cudaSuccess; }
+std::string LeanLabEngine::last_cuda_error() const {
+    return impl_->last_cuda_err == cudaSuccess ? "" : cudaGetErrorString(impl_->last_cuda_err);
+}
 void LeanLabEngine::reset_stats() {
     impl_->cache.reset_stats();
     impl_->prof_ple_ms = impl_->prof_rw_ms = impl_->prof_cpu_ms = impl_->prof_gpu_sub_ms = impl_->prof_commit_ms = 0.0;

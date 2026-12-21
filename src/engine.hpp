@@ -65,6 +65,7 @@ public:
     bool init(const EngineConfig &cfg);
     void shutdown();
     void reset();
+    void clear_pending();
 
     // Exact forward verify for T tokens (1..4) starting at pos0.
     // Does NOT mutate persistent GDN state! Call commit_verify(n_accept, pos0) right after.
@@ -92,6 +93,8 @@ public:
     uint64_t cache_misses() const;
     bool mtp_pinned() const;
     std::string policy_summary() const;
+    bool has_cuda_error() const;
+    std::string last_cuda_error() const;
 
 private:
     struct Impl;
