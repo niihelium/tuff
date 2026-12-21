@@ -615,6 +615,82 @@ __global__ void k_attn_prep_rope_kv(
     }
 }
 
+// K/V-only variant of k_attn_prep_rope_kv (MTP warm-up). Writes K/V caches with the exact
+// same V/K normalization, RoPE, quantization and layout, but launches only the Q4_N_KV_HEADS
+// blocks (no q_full read, no q/gate write).
+template <KvMode MODE>
+__global__ void k_attn_prep_rope_kv_only(
+    const float * __restrict__ kcur,
+    const float * __restrict__ vcur,
+    const float * __restrict__ kn_w,
+    void * __restrict__ k_cache,
+    void * __restrict__ v_cache,
+    int pos0,
+    int layer_id,
+    float rope_base,
+    float eps
+) {
+    const int kvh = blockIdx.x; // 0..nkv-1
+    const int t   = blockIdx.y;
+    const int d   = threadIdx.x; // 0..255
+    const int pos = pos0 + t;
+
+    __shared__ float s_buf[Q4_HEAD_DIM];
+    __shared__ float s_ss[Q4_HEAD_DIM];
+
+    const float *vc = vcur + static_cast<size_t>(t) * Q4_KV_DIM + kvh * Q4_HEAD_DIM;
+    const float *kc = kcur + static_cast<size_t>(t) * Q4_KV_DIM + kvh * Q4_HEAD_DIM;
+
+    // 1. Write V (LS scale; Signed-FWHT-256 + int4 for KV_K8V4)
+    if (MODE == KV_K8V4) {
+        s_buf[d] = vc[d] * qsa_rademacher_sign(layer_id, d);
+        __syncthreads();
+        for (int stride = 1; stride < Q4_HEAD_DIM; stride <<= 1) {
+            const float partner = s_buf[d ^ stride];
+            const float val = (d & stride) ? (partner - s_buf[d]) : (s_buf[d] + partner);
+            __syncthreads();
+            s_buf[d] = val;
+            __syncthreads();
+        }
+        const float v_rot = s_buf[d] * INV_SQRT_256;
+        QsaBlkQ4 *v_row = reinterpret_cast<QsaBlkQ4 *>(v_cache)
+                        + static_cast<size_t>(pos) * QSA_KV_BLKS
+                        + kvh * QSA_BLK_PER_HEAD;
+        qsa_quant_q4_ls_warp(v_rot, d, v_row);
+        __syncthreads();
+    } else {
+        QsaBlkQ8 *v_row = reinterpret_cast<QsaBlkQ8 *>(v_cache)
+                        + static_cast<size_t>(pos) * QSA_KV_BLKS
+                        + kvh * QSA_BLK_PER_HEAD;
+        qsa_quant_q8_ls_warp(vc[d], d, v_row);
+    }
+
+    // 2. Write K (unrotated; RMSNorm + partial NeoX RoPE + q8_0 with NC scale)
+    const float x = kc[d];
+    s_buf[d] = x;
+    s_ss[d]  = x * x;
+    __syncthreads();
+    for (int off = Q4_HEAD_DIM / 2; off > 0; off >>= 1) {
+        if (d < off) s_ss[d] += s_ss[d + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(s_ss[0] * (1.0f / static_cast<float>(Q4_HEAD_DIM)) + eps);
+    s_buf[d] = x * inv * kn_w[d];
+    __syncthreads();
+    if (d < QSA_HALF_ROT) {
+        const float freq = static_cast<float>(pos) / powf(rope_base, (2.0f * d) / static_cast<float>(Q4_ROPE_DIM));
+        const float cs = cosf(freq), sn = sinf(freq);
+        const float x0 = s_buf[d], x1 = s_buf[d + QSA_HALF_ROT];
+        s_buf[d]                = x0 * cs - x1 * sn;
+        s_buf[d + QSA_HALF_ROT] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    QsaBlkQ8 *k_row = reinterpret_cast<QsaBlkQ8 *>(k_cache)
+                    + static_cast<size_t>(pos) * QSA_KV_BLKS
+                    + kvh * QSA_BLK_PER_HEAD;
+    qsa_quant_q8_nc_warp(s_buf[d], d, k_row);
+}
+
 // QSA indexer query RMSNorm + partial NeoX RoPE (in place).
 // grid = dim3(Q4_IDX_HEADS, T), block = Q4_IDX_DIM (128).
 __global__ void k_qsa_ix_q_norm_rope(
@@ -1136,6 +1212,29 @@ void attn_prep_rope_kv(
         k_attn_prep_rope_kv<KV_INT8><<<grid, Q4_HEAD_DIM, 0, s>>>(
             d_qfull, d_kcur, d_vcur, d_qn, d_kn, d_q, d_gate,
             d_k_cache, d_v_cache, pos0, layer_id, Q4_ROPE_BASE, Q4_RMS_EPS);
+    }
+}
+
+void attn_prep_rope_kv_only(
+    const float *d_kcur,
+    const float *d_vcur,
+    const float *d_kn,
+    void *d_k_cache,
+    void *d_v_cache,
+    KvMode mode,
+    int pos0,
+    int T,
+    int layer_id,
+    cudaStream_t s
+) {
+    if (T <= 0) return;
+    const dim3 grid(Q4_N_KV_HEADS, T);
+    if (mode == KV_K8V4) {
+        k_attn_prep_rope_kv_only<KV_K8V4><<<grid, Q4_HEAD_DIM, 0, s>>>(
+            d_kcur, d_vcur, d_kn, d_k_cache, d_v_cache, pos0, layer_id, Q4_ROPE_BASE, Q4_RMS_EPS);
+    } else {
+        k_attn_prep_rope_kv_only<KV_INT8><<<grid, Q4_HEAD_DIM, 0, s>>>(
+            d_kcur, d_vcur, d_kn, d_k_cache, d_v_cache, pos0, layer_id, Q4_ROPE_BASE, Q4_RMS_EPS);
     }
 }
 

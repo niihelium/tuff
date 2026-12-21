@@ -192,6 +192,19 @@ void dense_mtp_build_eh(
     float *d_eh_in,
     cudaStream_t s);
 
+// Batched variant for MTP warm-up: builds T rows.
+// d_tok_emb: [T, Q4_N_EMBD], d_res_hc: [T, Q4_HC_DIM],
+// d_eh_in: [T, Q4_HC, 2 * Q4_N_EMBD].
+void dense_mtp_build_eh_batch(
+    const float *d_tok_emb,
+    const float *d_enorm,
+    const float *d_res_hc,
+    const float *d_hnorm,
+    int hnorm_full_hc,
+    float *d_eh_in,
+    int T,
+    cudaStream_t s);
+
 // PLE norm-gate + dilated causal conv1d + residual add (matches qwen4_gpu.cu k_ple_norm_gate + k_ple_conv_add).
 // d_ple_key/d_res_hc/d_ple_gated/d_ple_norm_conv/d_res_hc_out: [T, Q4_HC_DIM] (d_res_hc_out may alias d_res_hc).
 // d_ple_val: [T, Q4_N_EMBD]. d_norm_k/d_norm_q/d_norm_c: [Q4_HC_DIM].

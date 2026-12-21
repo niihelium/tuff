@@ -143,6 +143,22 @@ void attn_prep_rope_kv(
     int layer_id,
     cudaStream_t s);
 
+// K/V-only variant of attn_prep_rope_kv for MTP warm-up: RMSNorm K + partial NeoX RoPE,
+// quantize, and write K/V cache at pos0..pos0+T-1 with identical math/cache layout, without
+// reading d_qfull or writing d_q/d_gate (skips Q GEMV and Q norm/RoPE entirely).
+// d_kcur, d_vcur: [T, Q4_KV_DIM]; d_kn: [Q4_HEAD_DIM].
+void attn_prep_rope_kv_only(
+    const float *d_kcur,
+    const float *d_vcur,
+    const float *d_kn,
+    void *d_k_cache,
+    void *d_v_cache,
+    KvMode mode,
+    int pos0,
+    int T,
+    int layer_id,
+    cudaStream_t s);
+
 // CUDA-graph-capturable variant of attn_prep_rope_kv: reads pos0 from device/mapped memory.
 void attn_prep_rope_kv_devpos(
     const float *d_qfull,
