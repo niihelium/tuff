@@ -1272,6 +1272,13 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         }
                     }
                     d.h_mb->n_uniq = n_uniq_hits;
+                    if (n_miss_total == 0) {
+                        // Zero CPU/PCIe misses: publish miss completion before hits_go so the
+                        // GPU's miss_go doorbell wait returns without polling/sleeping.
+                        d.h_mb->n_pcie = 0;
+                        d.h_mb->n_miss = 0;
+                        d.h_mb->miss_go = tag;
+                    }
                     std::atomic_thread_fence(std::memory_order_release);
                     d.h_mb->hits_go = tag;
 
@@ -1354,10 +1361,12 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                             }
                         }
                     }
-                    d.h_mb->n_pcie = n_pcie_dispatched;
-                    d.h_mb->n_miss = cpu_miss_total;
-                    std::atomic_thread_fence(std::memory_order_release);
-                    d.h_mb->miss_go = tag;
+                    if (n_miss_total > 0) {
+                        d.h_mb->n_pcie = n_pcie_dispatched;
+                        d.h_mb->n_miss = cpu_miss_total;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        d.h_mb->miss_go = tag;
+                    }
                 }
                 if (!spin_wait(&d.h_mb->done_flag, 1)) {
                     cudaStreamSynchronize(d.stream);
