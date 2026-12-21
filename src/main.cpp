@@ -34,11 +34,13 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--version" || a == "-V") { puts("tuff 2.1 (qwen4-sm86)"); return 0; }
         if (a == "--pack" && i + 1 < argc) cfg.pack_dir = argv[++i];
         else if (a == "--shard1" && i + 1 < argc) cfg.shard1_gguf = argv[++i];
         else if (a == "--ple-gguf" && i + 1 < argc) cfg.ple_gguf = argv[++i];
         else if (a == "--profile" && i + 1 < argc) cfg.profile_path = argv[++i];
         else if (a == "-c" && i + 1 < argc) cfg.max_ctx = atoi(argv[++i]);
+        else if (a == "--init-ctx" && i + 1 < argc) cfg.init_ctx = atoi(argv[++i]);
         else if (a == "-n" && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = atoi(argv[++i]);
         else if (a == "--reserve-mib" && i + 1 < argc) cfg.reserve_mib = atoi(argv[++i]);
