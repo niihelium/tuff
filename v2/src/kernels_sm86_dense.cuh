@@ -17,8 +17,19 @@ struct DenseQ81Block {
     int8_t qs[32];
 };
 
+struct alignas(4) DenseQ8KBlock {
+    float   d;
+    int8_t  qs[256];
+    int16_t bsums[16];
+};
+static_assert(sizeof(DenseQ8KBlock) == 292, "DenseQ8KBlock must be 292 bytes");
+
 // Quantize activation matrix d_x [T, in_dim] into DenseQ81Block [T, in_dim/32].
 void dense_quant_q8_1(const float *d_x, DenseQ81Block *d_q8, int in_dim, int T, cudaStream_t s);
+
+// Quantize activation matrix d_x [T, in_dim] into DenseQ8KBlock [T, in_dim/256].
+// Exact match to cpu_miss_pool.cpp::quantize_row_q8_K.
+void dense_quant_q8_K(const float *d_x, DenseQ8KBlock *d_q8k, int in_dim, int T, cudaStream_t s);
 
 // Batched dense GEMV (supports T = 1..4 with weight reuse; chunks larger T in slices of 4).
 // Handles QT_Q8_0, QT_Q6_K, QT_Q4_K, QT_Q5_K, QT_BF16, QT_F16, QT_F32.
@@ -57,12 +68,50 @@ void dense_hc_mix(
     cudaStream_t s,
     DenseQ81Block *d_xq8 = nullptr);
 
+void dense_hc_mix_prenorm(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8 = nullptr);
+
 // HyperConnection combine: d_res_hc[t,s,j] += d_block_out[t,j] * 2 * sigmoid(d_inject[t*Q4_HC + s]).
 void dense_hc_combine(
     float *d_res_hc,
     const float *d_block_out,
     const float *d_inject,
     int T,
+    cudaStream_t s);
+
+// Fused HyperConnection combine + RMSNorm (H9): updates d_res_hc in place and writes d_xn
+// in a single kernel launch (1 global read of d_res_hc instead of 2).
+void dense_hc_combine_norm(
+    float *d_res_hc,
+    const float *d_block_out,
+    const float *d_inject,
+    const DevTensor &w_norm,
+    float *d_xn,
+    int T,
+    cudaStream_t s);
+
+// Device-side MTP pointer gather for graphed blk.40.
+void dense_gather_mtp_ptrs(
+    const int *d_top_idx,             // [Q4_K_USED]
+    const uint8_t *const *d_gu_table, // [Q4_N_EXPERTS]
+    const uint8_t *const *d_dn_table, // [Q4_N_EXPERTS]
+    const uint8_t **d_gu_out,         // [Q4_K_USED]
+    const uint8_t **d_dn_out,         // [Q4_K_USED]
+    uint32_t *d_tok_mask_out,         // [Q4_K_USED]
+    int *d_n_uniq_out,                // [1]
     cudaStream_t s);
 
 // d_out[t*n + i] = silu(d_sg[t*n + i]) * d_su[t*n + i].
@@ -130,7 +179,7 @@ void dense_argmax_margin(
 
 // Mapped-memory system-scope doorbell signaling (1-block, 1-thread).
 void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s);
-void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s);
+void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s, int sleep_ns = 64);
 
 // MTP layer 40 input builder (matches qwen4_gpu.cu k_mtp_enorm_repeat + k_mtp_hnorm_concat).
 // d_eh_in: [Q4_HC, 2 * Q4_N_EMBD].

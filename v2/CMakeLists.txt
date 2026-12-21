@@ -19,6 +19,8 @@ add_library(leanlab_core STATIC
     src/vmm_arena.cu
     src/expert_cache.cpp
     src/cpu_miss_pool.cpp
+    src/suffix_drafter.cpp
+    src/draft_policy.cpp
     src/kernels_sm86_moe.cu
     src/kernels_sm86_dense.cu
     src/kernels_gdn_qsa.cu

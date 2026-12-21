@@ -18,10 +18,18 @@ struct EngineConfig {
     int         reserve_mib  = 256;
     int         n_threads    = 8;
     bool        use_mtp      = true;
-    int         spec_depth   = 3;   // up to Q4_MAX_VERIFY_T - 1 = 3 (verify T=4)
+    bool        pin_mtp      = false; // opt-in (--pin-mtp): pinning 432 MiB blk.40 loses 296 trunk slots on 8 GB VRAM (-1.6 tok/s)
+    bool        use_lookup   = true;  // Phase 1.7: O(1) 3/6-gram suffix lookup + adaptive DraftPolicy
+    int         lookup_min_match = 3;
+    int         lookup_max_t = Q4_MAX_VERIFY_T; // max verify window T for lookup (<= 12)
+    int         spec_depth   = Q4_MTP_MAX_T - 1; // MTP depth cap (verify T <= 4 for pure MTP)
     int         mtp_vocab    = 96000; // draft head cap (0 = full 248320; lossless because verify uses full)
     float       mtp_tau      = 0.25f;
-    float       mtp_margin_tau = 0.0f; // early-stop draft when top1-top2 logit margin < tau (0 = off)
+    float       mtp_margin_tau = 2.5f; // Phase 1.5/1.7 proven sweet spot (pass 0 for pure adaptive DraftPolicy)
+    bool        use_hc_fuse  = true;  // Phase 1.7: H9 fused hc_combine_norm + hc_mix_prenorm
+    bool        q8k_d2h      = true;  // Phase 1.7: D2H block_q8_K (9.1 KiB vs 32 KiB FP32) on 38/40 layers (+5.1 tok/s!)
+    int         doorbell_sleep_ns = 64; // Phase 1.7: __nanosleep(64) beats pure spin (+1.8 tok/s)
+    int         pcie_miss_min = 0;    // opt-in (--pcie-miss N): refuted on Gen3 x8 + shared DDR4-3200 (-7.3 tok/s)
     bool        use_graph    = true;
     bool        use_doorbell = true; // Phase 1.5 whole-model verify graph + mapped doorbell
     int         admit_max    = 1;
@@ -33,6 +41,10 @@ struct StepStats {
     int    tokens_emitted = 0;
     int    drafted        = 0;
     int    accepted       = 0;
+    int    lookup_steps   = 0;
+    int    lookup_drafted = 0;
+    int    lookup_accepted = 0;
+    int    mtp_steps      = 0;
     double ms_verify      = 0.0;
     double ms_draft       = 0.0;
     double ms_commit      = 0.0;
@@ -78,6 +90,8 @@ public:
     void reset_stats();
     uint64_t cache_hits() const;
     uint64_t cache_misses() const;
+    bool mtp_pinned() const;
+    std::string policy_summary() const;
 
 private:
     struct Impl;

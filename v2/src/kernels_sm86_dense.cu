@@ -124,6 +124,112 @@ __global__ void k_dense_quant_q8_1(
     if (lane == 0) dst->d = d;
 }
 
+__device__ __forceinline__ int d_nearest_int_q8k(float fval) {
+    if (isnan(fval)) return 0;
+    if (fval > 127.0f) return 127;
+    if (fval < -127.0f) return -127;
+    return static_cast<int>(lrintf(fval));
+}
+
+__device__ __forceinline__ void d_argamax_merge(
+    float &a_val, float &a_amax, int &a_idx,
+    float b_val, float b_amax, int b_idx
+) {
+    if (b_amax > a_amax || (b_amax == a_amax && b_idx < a_idx)) {
+        a_amax = b_amax;
+        a_val  = b_val;
+        a_idx  = b_idx;
+    }
+}
+
+__global__ void k_dense_quant_q8_K(
+    const float * __restrict__ x,
+    DenseQ8KBlock * __restrict__ out,
+    int in_dim,
+    int nb
+) {
+    const int b   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x; // 0..255
+    const float val = x[static_cast<size_t>(t) * in_dim + (b << 8) + tid];
+
+    // Exact deterministic tie-break matching CPU loop: `if (ax > amax) { amax = ax; max_v = x[j]; }`
+    float m_val  = val;
+    float m_amax = fabsf(val);
+    int   m_idx  = tid;
+    // Note: NaN yields ax > 0 == false on CPU, so ignore NaN candidates during reduction.
+    if (isnan(m_amax)) {
+        m_val  = 0.0f;
+        m_amax = 0.0f;
+        m_idx  = QK_K;
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float o_val  = __shfl_xor_sync(0xffffffffu, m_val,  mask);
+        const float o_amax = __shfl_xor_sync(0xffffffffu, m_amax, mask);
+        const int   o_idx  = __shfl_xor_sync(0xffffffffu, m_idx,  mask);
+        d_argamax_merge(m_val, m_amax, m_idx, o_val, o_amax, o_idx);
+    }
+
+    __shared__ float s_val[8];
+    __shared__ float s_amax[8];
+    __shared__ int   s_idx[8];
+    __shared__ float s_b_val;
+    __shared__ float s_b_amax;
+
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    if (lane == 0) {
+        s_val[wid]  = m_val;
+        s_amax[wid] = m_amax;
+        s_idx[wid]  = m_idx;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float w_val  = (lane < 8) ? s_val[lane]  : 0.0f;
+        float w_amax = (lane < 8) ? s_amax[lane] : 0.0f;
+        int   w_idx  = (lane < 8) ? s_idx[lane]  : QK_K;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            const float o_val  = __shfl_xor_sync(0xffffffffu, w_val,  mask);
+            const float o_amax = __shfl_xor_sync(0xffffffffu, w_amax, mask);
+            const int   o_idx  = __shfl_xor_sync(0xffffffffu, w_idx,  mask);
+            d_argamax_merge(w_val, w_amax, w_idx, o_val, o_amax, o_idx);
+        }
+        if (lane == 0) {
+            s_b_val  = w_val;
+            s_b_amax = w_amax;
+        }
+    }
+    __syncthreads();
+
+    DenseQ8KBlock *dst = out + static_cast<size_t>(t) * nb + b;
+    const float amax = s_b_amax;
+    if (amax == 0.0f) {
+        dst->qs[tid] = 0;
+        if (tid < 16) dst->bsums[tid] = 0;
+        if (tid == 0) dst->d = 0.0f;
+        return;
+    }
+
+    const float iscale = -127.0f / s_b_val;
+    int v = d_nearest_int_q8k(iscale * val);
+    v = (v < 127) ? v : 127;
+    dst->qs[tid] = static_cast<int8_t>(v);
+
+    int bsum = v;
+    #pragma unroll
+    for (int mask = 8; mask > 0; mask >>= 1) {
+        bsum += __shfl_xor_sync(0xffffffffu, bsum, mask);
+    }
+    if ((tid & 15) == 0) {
+        dst->bsums[tid >> 4] = static_cast<int16_t>(bsum);
+    }
+    if (tid == 0) {
+        dst->d = 1.0f / iscale;
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Batched GEMV kernels (weight reuse across T = 1..4)
 // ----------------------------------------------------------------------------
@@ -1110,6 +1216,123 @@ __global__ void k_dense_hc_combine(
     }
 }
 
+__global__ void k_dense_hc_combine_norm(
+    float * __restrict__ res_hc,
+    const float * __restrict__ block_out,
+    const float * __restrict__ inject,
+    const void * __restrict__ wn,
+    uint32_t wn_qtype,
+    float * __restrict__ xn,
+    float eps
+) {
+    constexpr int N4 = Q4_N_EMBD / 4; // 512 float4s per stream
+    static_assert(N4 == 512, "k_dense_hc_combine_norm expects Q4_N_EMBD == 2048");
+    const int s   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x; // 0..255
+
+    const float w = 2.0f * d_sigmoid(inject[static_cast<size_t>(t) * Q4_HC + s]);
+    const float4 *bo4 = reinterpret_cast<const float4 *>(block_out + static_cast<size_t>(t) * Q4_N_EMBD);
+    float4 *r4 = reinterpret_cast<float4 *>(res_hc + static_cast<size_t>(t) * Q4_HC_DIM + s * Q4_N_EMBD);
+    float4 *y4 = reinterpret_cast<float4 *>(xn + static_cast<size_t>(t) * Q4_HC_DIM + s * Q4_N_EMBD);
+
+    const float4 bo0 = bo4[tid];
+    const float4 bo1 = bo4[tid + 256];
+    float4 v0 = r4[tid];
+    float4 v1 = r4[tid + 256];
+
+    v0.x += bo0.x * w; v0.y += bo0.y * w; v0.z += bo0.z * w; v0.w += bo0.w * w;
+    v1.x += bo1.x * w; v1.y += bo1.y * w; v1.z += bo1.z * w; v1.w += bo1.w * w;
+
+    r4[tid]       = v0;
+    r4[tid + 256] = v1;
+
+    float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+             + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+
+    __shared__ float s_sum[8];
+    __shared__ float s_inv;
+    ss = d_warp_sum(ss);
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    if (lane == 0) s_sum[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float ws = (lane < 8) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            ws += __shfl_xor_sync(0xffffffffu, ws, mask);
+        }
+        if (lane == 0) s_inv = rsqrtf(ws * (1.0f / static_cast<float>(Q4_N_EMBD)) + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    const int wbase = s * Q4_N_EMBD;
+    if (wn_qtype == QT_BF16) {
+        const uint2 *w2 = reinterpret_cast<const uint2 *>(reinterpret_cast<const uint16_t *>(wn) + wbase);
+        const uint2 a0 = w2[tid];
+        const uint2 a1 = w2[tid + 256];
+        y4[tid] = make_float4(
+            v0.x * inv * d_bf16(static_cast<uint16_t>(a0.x & 0xffffu)),
+            v0.y * inv * d_bf16(static_cast<uint16_t>(a0.x >> 16)),
+            v0.z * inv * d_bf16(static_cast<uint16_t>(a0.y & 0xffffu)),
+            v0.w * inv * d_bf16(static_cast<uint16_t>(a0.y >> 16)));
+        y4[tid + 256] = make_float4(
+            v1.x * inv * d_bf16(static_cast<uint16_t>(a1.x & 0xffffu)),
+            v1.y * inv * d_bf16(static_cast<uint16_t>(a1.x >> 16)),
+            v1.z * inv * d_bf16(static_cast<uint16_t>(a1.y & 0xffffu)),
+            v1.w * inv * d_bf16(static_cast<uint16_t>(a1.y >> 16)));
+    } else if (wn_qtype == QT_F16) {
+        const uint2 *w2 = reinterpret_cast<const uint2 *>(reinterpret_cast<const uint16_t *>(wn) + wbase);
+        const uint2 a0 = w2[tid];
+        const uint2 a1 = w2[tid + 256];
+        y4[tid] = make_float4(
+            v0.x * inv * d_fp16(static_cast<uint16_t>(a0.x & 0xffffu)),
+            v0.y * inv * d_fp16(static_cast<uint16_t>(a0.x >> 16)),
+            v0.z * inv * d_fp16(static_cast<uint16_t>(a0.y & 0xffffu)),
+            v0.w * inv * d_fp16(static_cast<uint16_t>(a0.y >> 16)));
+        y4[tid + 256] = make_float4(
+            v1.x * inv * d_fp16(static_cast<uint16_t>(a1.x & 0xffffu)),
+            v1.y * inv * d_fp16(static_cast<uint16_t>(a1.x >> 16)),
+            v1.z * inv * d_fp16(static_cast<uint16_t>(a1.y & 0xffffu)),
+            v1.w * inv * d_fp16(static_cast<uint16_t>(a1.y >> 16)));
+    } else {
+        const float4 *w4 = reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(wn) + wbase);
+        const float4 a0 = w4[tid];
+        const float4 a1 = w4[tid + 256];
+        y4[tid] = make_float4(v0.x * inv * a0.x, v0.y * inv * a0.y, v0.z * inv * a0.z, v0.w * inv * a0.w);
+        y4[tid + 256] = make_float4(v1.x * inv * a1.x, v1.y * inv * a1.y, v1.z * inv * a1.z, v1.w * inv * a1.w);
+    }
+}
+
+__global__ void k_dense_gather_mtp_ptrs(
+    const int * __restrict__ top_idx,
+    const uint8_t *const * __restrict__ gu_table,
+    const uint8_t *const * __restrict__ dn_table,
+    const uint8_t ** __restrict__ gu_out,
+    const uint8_t ** __restrict__ dn_out,
+    uint32_t * __restrict__ tok_mask_out,
+    int * __restrict__ n_uniq_out
+) {
+    const int k = threadIdx.x;
+    if (k < Q4_K_USED) {
+        const int ex = top_idx[k];
+        if (ex >= 0 && ex < Q4_N_EXPERTS) {
+            gu_out[k]       = gu_table[ex];
+            dn_out[k]       = dn_table[ex];
+            tok_mask_out[k] = 1u;
+        } else {
+            gu_out[k]       = nullptr;
+            dn_out[k]       = nullptr;
+            tok_mask_out[k] = 0u;
+        }
+    }
+    if (k == 0) {
+        *n_uniq_out = Q4_K_USED;
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Shared expert, vector add, router, argmax
 // ----------------------------------------------------------------------------
@@ -1173,9 +1396,15 @@ __global__ void k_dense_ring_doorbell(volatile int *d_flag, int val) {
     *d_flag = val;
 }
 
-__global__ void k_dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort) {
+__global__ void k_dense_wait_doorbell_spin(volatile int *d_flag, int val, volatile int *d_abort) {
     while (*d_flag < val && (!d_abort || *d_abort == 0)) {
-        __nanosleep(64);
+    }
+    __threadfence_system();
+}
+
+__global__ void k_dense_wait_doorbell_sleep(volatile int *d_flag, int val, volatile int *d_abort, unsigned int sleep_ns) {
+    while (*d_flag < val && (!d_abort || *d_abort == 0)) {
+        __nanosleep(sleep_ns);
     }
     __threadfence_system();
 }
@@ -1640,6 +1869,13 @@ void dense_quant_q8_1(const float *d_x, DenseQ81Block *d_q8, int in_dim, int T, 
     k_dense_quant_q8_1<<<grid, block, 0, s>>>(d_x, d_q8, in_dim, nb);
 }
 
+void dense_quant_q8_K(const float *d_x, DenseQ8KBlock *d_q8k, int in_dim, int T, cudaStream_t s) {
+    if (!d_x || !d_q8k || T <= 0 || in_dim <= 0 || (in_dim & 255) != 0) return;
+    const int nb = in_dim >> 8;
+    const dim3 grid(nb, T);
+    k_dense_quant_q8_K<<<grid, 256, 0, s>>>(d_x, d_q8k, in_dim, nb);
+}
+
 void dense_gemv(
     const DevTensor &W,
     const float *d_x,
@@ -1674,9 +1910,7 @@ void dense_hc_init(const float *d_emb, float *d_res_hc, int T, cudaStream_t s) {
     k_dense_hc_init<<<grid, 256, 0, s>>>(d_emb, d_res_hc);
 }
 
-void dense_hc_mix(
-    const float *d_res_hc,
-    const DevTensor &w_norm,
+static void dense_hc_mix_after_norm(
     const DevTensor &w_down_inj,
     const DevTensor &w_up,
     float *d_xn,
@@ -1690,11 +1924,7 @@ void dense_hc_mix(
     cudaStream_t s,
     DenseQ81Block *d_xq8
 ) {
-    if (T <= 0) return;
     constexpr float inv_hc = 1.0f / static_cast<float>(Q4_HC);
-
-    k_dense_hc_norm<<<dim3(Q4_HC, T), 256, 0, s>>>(
-        d_res_hc, w_norm.dev, w_norm.qtype, d_xn, Q4_RMS_EPS);
 
     if (d_xq8 && (w_down_inj.qtype == QT_Q8_0 || w_down_inj.qtype == QT_Q6_K)) {
         dense_quant_q8_1(d_xn, d_xq8, Q4_HC_DIM, T, s);
@@ -1720,6 +1950,57 @@ void dense_hc_mix(
         d_xn, d_hc_gate, d_cur, inv_hc);
 }
 
+void dense_hc_mix(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8
+) {
+    if (T <= 0) return;
+
+    k_dense_hc_norm<<<dim3(Q4_HC, T), 256, 0, s>>>(
+        d_res_hc, w_norm.dev, w_norm.qtype, d_xn, Q4_RMS_EPS);
+
+    dense_hc_mix_after_norm(
+        w_down_inj, w_up, d_xn, d_lo_inj, d_lo_packed, d_hc_gate,
+        d_cur, d_inject, has_inject, T, s, d_xq8);
+}
+
+void dense_hc_mix_prenorm(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8
+) {
+    (void)d_res_hc;
+    (void)w_norm;
+    if (T <= 0) return;
+
+    dense_hc_mix_after_norm(
+        w_down_inj, w_up, d_xn, d_lo_inj, d_lo_packed, d_hc_gate,
+        d_cur, d_inject, has_inject, T, s, d_xq8);
+}
+
 void dense_hc_combine(
     float *d_res_hc,
     const float *d_block_out,
@@ -1731,6 +2012,36 @@ void dense_hc_combine(
     constexpr int N4 = Q4_N_EMBD / 4;
     k_dense_hc_combine<<<dim3((N4 + 63) / 64, T), 64, 0, s>>>(
         d_res_hc, d_block_out, d_inject);
+}
+
+void dense_hc_combine_norm(
+    float *d_res_hc,
+    const float *d_block_out,
+    const float *d_inject,
+    const DevTensor &w_norm,
+    float *d_xn,
+    int T,
+    cudaStream_t s
+) {
+    if (!d_res_hc || !d_block_out || !d_inject || !w_norm.dev || !d_xn || T <= 0) return;
+    k_dense_hc_combine_norm<<<dim3(Q4_HC, T), 256, 0, s>>>(
+        d_res_hc, d_block_out, d_inject, w_norm.dev, w_norm.qtype, d_xn, Q4_RMS_EPS);
+}
+
+void dense_gather_mtp_ptrs(
+    const int *d_top_idx,
+    const uint8_t *const *d_gu_table,
+    const uint8_t *const *d_dn_table,
+    const uint8_t **d_gu_out,
+    const uint8_t **d_dn_out,
+    uint32_t *d_tok_mask_out,
+    int *d_n_uniq_out,
+    cudaStream_t s
+) {
+    if (!d_top_idx || !d_gu_table || !d_dn_table || !d_gu_out || !d_dn_out ||
+        !d_tok_mask_out || !d_n_uniq_out) return;
+    k_dense_gather_mtp_ptrs<<<1, 32, 0, s>>>(
+        d_top_idx, d_gu_table, d_dn_table, d_gu_out, d_dn_out, d_tok_mask_out, d_n_uniq_out);
 }
 
 void dense_swiglu_shexp_set(
@@ -1826,9 +2137,13 @@ void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s) {
     k_dense_ring_doorbell<<<1, 1, 0, s>>>(d_flag, val);
 }
 
-void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s) {
+void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s, int sleep_ns) {
     if (!d_flag) return;
-    k_dense_wait_doorbell<<<1, 1, 0, s>>>(d_flag, val, d_abort);
+    if (sleep_ns <= 0) {
+        k_dense_wait_doorbell_spin<<<1, 1, 0, s>>>(d_flag, val, d_abort);
+    } else {
+        k_dense_wait_doorbell_sleep<<<1, 1, 0, s>>>(d_flag, val, d_abort, static_cast<unsigned int>(sleep_ns));
+    }
 }
 
 void dense_mtp_build_eh(

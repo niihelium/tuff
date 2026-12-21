@@ -29,7 +29,7 @@ namespace {
 constexpr int kQK2_0 = 64;
 constexpr int kQK8_0 = 32;
 constexpr int kQK_K  = 256;
-constexpr int kMaxPairs = Q4_MAX_VERIFY_T * Q4_K_USED; // 32
+constexpr int kMaxPairs = Q4_MAX_VERIFY_T * Q4_K_USED; // 96
 constexpr int kMaxThreads = 8;
 constexpr int kPhysCores[kMaxThreads] = {0, 2, 4, 6, 8, 10, 12, 14};
 
@@ -652,10 +652,15 @@ static void run_job_worker(JobCtx *c) {
         float g_out[Q4_MAX_VERIFY_T];
         float u_out[Q4_MAX_VERIFY_T];
         for (int r = r0; r < r1; ++r) {
-            dot_row_dispatch(c->desc.gate_qtype, Q4_N_EMBD, gw + static_cast<size_t>(r) * c->gate_rb,
-                             yk, y0, nt, g_out);
-            dot_row_dispatch(c->desc.up_qtype, Q4_N_EMBD, uw + static_cast<size_t>(r) * c->up_rb,
-                             yk, y0, nt, u_out);
+            const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
+            const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
+            for (int p0 = 0; p0 < nt; p0 += 4) {
+                const int nc = std::min(4, nt - p0);
+                dot_row_dispatch(c->desc.gate_qtype, Q4_N_EMBD, g_row,
+                                 yk + p0, y0 + p0, nc, g_out + p0);
+                dot_row_dispatch(c->desc.up_qtype, Q4_N_EMBD, u_row,
+                                 yk + p0, y0 + p0, nc, u_out + p0);
+            }
             for (int p = 0; p < nt; ++p) {
                 c->acts[static_cast<size_t>(um.off + p) * Q4_INTER + r] = silu_f32(g_out[p]) * u_out[p];
             }
@@ -707,8 +712,12 @@ static void run_job_worker(JobCtx *c) {
 
             float d_out[Q4_MAX_VERIFY_T];
             for (int r = r0; r < r1; ++r) {
-                dot_row_dispatch(c->desc.down_qtype, Q4_INTER, dw + static_cast<size_t>(r) * c->down_rb,
-                                 yk, y0, nt, d_out);
+                const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
+                for (int p0 = 0; p0 < nt; p0 += 4) {
+                    const int nc = std::min(4, nt - p0);
+                    dot_row_dispatch(c->desc.down_qtype, Q4_INTER, d_row,
+                                     yk + p0, y0 + p0, nc, d_out + p0);
+                }
                 for (int p = 0; p < nt; ++p) {
                     c->out_accum[static_cast<size_t>(um.tok[p]) * Q4_N_EMBD + r] += um.w[p] * d_out[p];
                 }
@@ -816,6 +825,117 @@ struct CpuMissPool::Impl {
         workers.clear();
         stop.store(false, std::memory_order_relaxed);
     }
+
+    void eval(
+        const ExpertsCPUHeader &hdr,
+        uint8_t *base,
+        int layer,
+        const float *x_host,
+        const block_q8_K *x_q8k_pre,
+        int T,
+        const int *miss_ids,
+        const float *miss_w,
+        float *out_accum) {
+        if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
+        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        if (!base || (!x_host && !x_q8k_pre) || !miss_ids || !miss_w) return;
+        if (layer < 0 || layer >= static_cast<int>(hdr.n_layers)) return;
+
+        const LayerExpDescCPU &d = hdr.layers[layer];
+        const bool gu_need_q8k = (d.gate_qtype != QT_Q2_0 || d.up_qtype != QT_Q2_0);
+        const bool gu_need_q80 = (d.gate_qtype == QT_Q2_0 || d.up_qtype == QT_Q2_0);
+        if (gu_need_q80 && !x_host) {
+            std::fprintf(stderr,
+                         "CpuMissPool::eval_misses_q8k layer %d requires Q80Act (QT_Q2_0); use eval_misses()\n",
+                         layer);
+            return;
+        }
+
+        job.n_uniq = 0;
+        int total_pairs = 0;
+
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < Q4_K_USED; ++k) {
+                const int eid = miss_ids[t * Q4_K_USED + k];
+                if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
+                const float w = miss_w[t * Q4_K_USED + k];
+
+                int found = -1;
+                for (int u = 0; u < job.n_uniq; ++u) {
+                    if (job.uniq[u].expert_id == eid) { found = u; break; }
+                }
+                if (found < 0) {
+                    UniqMiss &um = job.uniq[job.n_uniq++];
+                    um.expert_id = eid;
+                    um.nt = 1;
+                    um.tok[0] = t;
+                    um.w[0] = w;
+                } else {
+                    UniqMiss &um = job.uniq[found];
+                    int slot = -1;
+                    for (int p = 0; p < um.nt; ++p) {
+                        if (um.tok[p] == t) { slot = p; break; }
+                    }
+                    if (slot >= 0) {
+                        um.w[slot] += w;
+                    } else {
+                        um.tok[um.nt] = t;
+                        um.w[um.nt] = w;
+                        ++um.nt;
+                    }
+                }
+            }
+        }
+        if (job.n_uniq == 0) return;
+
+        for (int u = 0; u < job.n_uniq; ++u) {
+            job.uniq[u].off = total_pairs;
+            total_pairs += job.uniq[u].nt;
+        }
+
+        job.dn_need_q8k = (d.down_qtype != QT_Q2_0);
+        job.dn_need_q80 = (d.down_qtype == QT_Q2_0);
+
+        if (x_q8k_pre) {
+            job.x_q8k = x_q8k_pre;
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const float *xt = x_host + static_cast<size_t>(t) * Q4_N_EMBD;
+                if (gu_need_q8k) {
+                    quantize_row_q8_K(xt, x_q8k + t * (Q4_N_EMBD / kQK_K), Q4_N_EMBD);
+                }
+            }
+            job.x_q8k = x_q8k;
+        }
+        if (gu_need_q80) {
+            for (int t = 0; t < T; ++t) {
+                const float *xt = x_host + static_cast<size_t>(t) * Q4_N_EMBD;
+                quantize_row_q8_0(xt, &x_q80[t], Q4_N_EMBD);
+            }
+        }
+
+        job.layer_base = base + d.file_offset;
+        job.desc = d;
+        job.gate_rb = q4_ggml_row_bytes(d.gate_qtype, Q4_N_EMBD);
+        job.up_rb   = q4_ggml_row_bytes(d.up_qtype, Q4_N_EMBD);
+        job.down_rb = q4_ggml_row_bytes(d.down_qtype, Q4_INTER);
+        job.T = T;
+        job.x_q80 = x_q80;
+        job.acts = acts;
+        job.acts_q8k = acts_q8k;
+        job.acts_q80 = acts_q80;
+        job.out_accum = out_accum;
+        job.gu_chunks_per_exp = 4;
+        job.dn_chunks = std::max(n_threads, 16);
+        job.phase_gu.store(0, std::memory_order_relaxed);
+        job.phase_dn.store(0, std::memory_order_relaxed);
+        for (int u = 0; u < job.n_uniq; ++u) {
+            job.exp_gu_done[u].store(0, std::memory_order_relaxed);
+            job.exp_ready[u].store(0, std::memory_order_relaxed);
+        }
+
+        dispatch();
+    }
 };
 
 CpuMissPool::CpuMissPool() = default;
@@ -909,91 +1029,28 @@ void CpuMissPool::eval_misses(
     const float *miss_w,
     float *out_accum) {
     if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
-    std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
-    if (!base_ || !impl_ || !x_host || !miss_ids || !miss_w) return;
-    if (layer < 0 || layer >= static_cast<int>(hdr_.n_layers)) return;
-
-    JobCtx &job = impl_->job;
-    job.n_uniq = 0;
-    int total_pairs = 0;
-
-    for (int t = 0; t < T; ++t) {
-        for (int k = 0; k < Q4_K_USED; ++k) {
-            const int eid = miss_ids[t * Q4_K_USED + k];
-            if (eid < 0 || eid >= static_cast<int>(hdr_.n_experts)) continue;
-            const float w = miss_w[t * Q4_K_USED + k];
-
-            int found = -1;
-            for (int u = 0; u < job.n_uniq; ++u) {
-                if (job.uniq[u].expert_id == eid) { found = u; break; }
-            }
-            if (found < 0) {
-                UniqMiss &um = job.uniq[job.n_uniq++];
-                um.expert_id = eid;
-                um.nt = 1;
-                um.tok[0] = t;
-                um.w[0] = w;
-            } else {
-                UniqMiss &um = job.uniq[found];
-                int slot = -1;
-                for (int p = 0; p < um.nt; ++p) {
-                    if (um.tok[p] == t) { slot = p; break; }
-                }
-                if (slot >= 0) {
-                    um.w[slot] += w;
-                } else {
-                    um.tok[um.nt] = t;
-                    um.w[um.nt] = w;
-                    ++um.nt;
-                }
-            }
-        }
+    if (!impl_) {
+        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        return;
     }
-    if (job.n_uniq == 0) return;
+    impl_->eval(hdr_, base_, layer, x_host, nullptr, T, miss_ids, miss_w, out_accum);
+}
 
-    for (int u = 0; u < job.n_uniq; ++u) {
-        job.uniq[u].off = total_pairs;
-        total_pairs += job.uniq[u].nt;
+void CpuMissPool::eval_misses_q8k(
+    int layer,
+    const void *x_q8k_host,
+    int T,
+    const int *miss_ids,
+    const float *miss_w,
+    float *out_accum) {
+    if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
+    if (!impl_) {
+        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        return;
     }
-
-    const LayerExpDescCPU &d = hdr_.layers[layer];
-    const bool gu_need_q8k = (d.gate_qtype != QT_Q2_0 || d.up_qtype != QT_Q2_0);
-    const bool gu_need_q80 = (d.gate_qtype == QT_Q2_0 || d.up_qtype == QT_Q2_0);
-    job.dn_need_q8k = (d.down_qtype != QT_Q2_0);
-    job.dn_need_q80 = (d.down_qtype == QT_Q2_0);
-
-    for (int t = 0; t < T; ++t) {
-        const float *xt = x_host + static_cast<size_t>(t) * Q4_N_EMBD;
-        if (gu_need_q8k) {
-            quantize_row_q8_K(xt, impl_->x_q8k + t * (Q4_N_EMBD / kQK_K), Q4_N_EMBD);
-        }
-        if (gu_need_q80) {
-            quantize_row_q8_0(xt, &impl_->x_q80[t], Q4_N_EMBD);
-        }
-    }
-
-    job.layer_base = base_ + d.file_offset;
-    job.desc = d;
-    job.gate_rb = q4_ggml_row_bytes(d.gate_qtype, Q4_N_EMBD);
-    job.up_rb   = q4_ggml_row_bytes(d.up_qtype, Q4_N_EMBD);
-    job.down_rb = q4_ggml_row_bytes(d.down_qtype, Q4_INTER);
-    job.T = T;
-    job.x_q8k = impl_->x_q8k;
-    job.x_q80 = impl_->x_q80;
-    job.acts = impl_->acts;
-    job.acts_q8k = impl_->acts_q8k;
-    job.acts_q80 = impl_->acts_q80;
-    job.out_accum = out_accum;
-    job.gu_chunks_per_exp = 4;
-    job.dn_chunks = std::max(impl_->n_threads, 16);
-    job.phase_gu.store(0, std::memory_order_relaxed);
-    job.phase_dn.store(0, std::memory_order_relaxed);
-    for (int u = 0; u < job.n_uniq; ++u) {
-        job.exp_gu_done[u].store(0, std::memory_order_relaxed);
-        job.exp_ready[u].store(0, std::memory_order_relaxed);
-    }
-
-    impl_->dispatch();
+    impl_->eval(hdr_, base_, layer, nullptr,
+                reinterpret_cast<const block_q8_K *>(x_q8k_host),
+                T, miss_ids, miss_w, out_accum);
 }
 
 } // namespace leanlab

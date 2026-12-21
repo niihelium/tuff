@@ -44,6 +44,14 @@ int main(int argc, char **argv) {
         else if (a == "--reserve-mib" && i + 1 < argc) cfg.reserve_mib = atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
         else if (a == "--no-mtp") cfg.use_mtp = false;
+        else if (a == "--pin-mtp") cfg.pin_mtp = true;
+        else if (a == "--no-pin-mtp") cfg.pin_mtp = false;
+        else if (a == "--no-lookup") cfg.use_lookup = false;
+        else if (a == "--lookup-max-t" && i + 1 < argc) cfg.lookup_max_t = atoi(argv[++i]);
+        else if (a == "--no-hc-fuse") cfg.use_hc_fuse = false;
+        else if (a == "--no-q8k-d2h") cfg.q8k_d2h = false;
+        else if (a == "--doorbell-sleep" && i + 1 < argc) cfg.doorbell_sleep_ns = atoi(argv[++i]);
+        else if (a == "--pcie-miss" && i + 1 < argc) cfg.pcie_miss_min = atoi(argv[++i]);
         else if (a == "--spec" && i + 1 < argc) {
             cfg.spec_depth = atoi(argv[++i]);
             cfg.use_mtp = (cfg.spec_depth > 0);
@@ -115,13 +123,16 @@ int main(int argc, char **argv) {
             double dt = std::chrono::duration<double>(t1 - t0).count();
             double dec_tps = (double)(gen - 1) / dec_s;
             double acc_pct = st.drafted ? (100.0 * st.accepted / st.drafted) : 0.0;
-            printf("  %-28s : %3d tok | pf=%.3fs dec=%.3fs (%6.2f dec tok/s) | hit=%4.1f%% acc=%4.1f%% (%d/%d)\n",
-                   it.first.c_str(), gen, pf_s, dec_s, dec_tps, eng.cache_hit_rate(), acc_pct, st.accepted, st.drafted);
+            printf("  %-28s : %3d tok | pf=%.3fs dec=%.3fs (%6.2f dec tok/s) | hit=%4.1f%% acc=%4.1f%% (%d/%d) lk=%d/%d(%d)\n",
+                   it.first.c_str(), gen, pf_s, dec_s, dec_tps, eng.cache_hit_rate(), acc_pct, st.accepted, st.drafted,
+                   st.lookup_accepted, st.lookup_drafted, st.lookup_steps);
             tot_tok += gen; tot_s += dt; tot_pf_s += pf_s; tot_dec_s += dec_s; sum_tps += dec_tps;
         }
-        printf("\n[LEANLAB_SUITE] %d tok | total=%.3fs (%.2f agg) | pf=%.3fs | dec=%.3fs -> %.2f agg DEC tok/s (mean %.2f) | slots=%d\n",
+        printf("\n[LEANLAB_SUITE] %d tok | total=%.3fs (%.2f agg) | pf=%.3fs | dec=%.3fs -> %.2f agg DEC tok/s (mean %.2f) | slots=%d%s\n",
                tot_tok, tot_s, (double)tot_tok / tot_s, tot_pf_s, tot_dec_s,
-               (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots());
+               (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots(),
+               eng.mtp_pinned() ? " (mtp_pinned)" : "");
+        if (cfg.prof) printf("[policy] %s\n", eng.policy_summary().c_str());
         return 0;
     }
 
@@ -164,11 +175,13 @@ int main(int argc, char **argv) {
     printf("[leanlab] Decode: %d tok in %.3f s -> %.2f tok/s | hit=%.1f%% | slots=%d\n",
            timed_gen, dt, (double)timed_gen / dt, eng.cache_hit_rate(), eng.cache_slots());
     if (cfg.prof) {
-        printf("[leanlab] Prof: verify=%.1f ms commit=%.1f ms draft=%.1f ms (drafted=%d acc=%d)\n",
-               st.ms_verify, st.ms_commit, st.ms_draft, st.drafted, st.accepted);
+        printf("[leanlab] Prof: verify=%.1f ms commit=%.1f ms draft=%.1f ms (drafted=%d acc=%d lk=%d/%d(%d) mtp=%d)\n",
+               st.ms_verify, st.ms_commit, st.ms_draft, st.drafted, st.accepted,
+               st.lookup_accepted, st.lookup_drafted, st.lookup_steps, st.mtp_steps);
         printf("[leanlab] Breakdown: router_wait=%.1f ms cpu_miss=%.1f ms ple_host=%.1f ms | gpu_est: pre=%.1f ms moe=%.1f ms (hits=%llu misses=%llu)\n",
                st.ms_router_wait, st.ms_cpu_miss, st.ms_ple_host, st.ms_attn_gdn, st.ms_gpu_hits,
                (unsigned long long)eng.cache_hits(), (unsigned long long)eng.cache_misses());
+        printf("[policy] %s\n", eng.policy_summary().c_str());
     }
     printf("tokens:");
     for (size_t i = 0; i < out_toks.size(); ++i) printf("%s%d", i ? "," : " ", out_toks[i]);

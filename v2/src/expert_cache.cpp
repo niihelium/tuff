@@ -19,6 +19,15 @@ void ExpertCache::shutdown() {
         cudaEventDestroy(static_cast<cudaEvent_t>(ev_use_));
         ev_use_ = nullptr;
     }
+    if (d_mtp_gu_table_) {
+        cudaFree(d_mtp_gu_table_);
+        d_mtp_gu_table_ = nullptr;
+    }
+    if (d_mtp_dn_table_) {
+        cudaFree(d_mtp_dn_table_);
+        d_mtp_dn_table_ = nullptr;
+    }
+    mtp_pinned_ = false;
     if (d_arena_) {
         cudaFree(d_arena_);
         d_arena_ = nullptr;
@@ -43,7 +52,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                        const uint8_t *gpu_pack_base,
                        size_t budget_bytes,
                        const char *profile_path,
-                       void *copy_stream) {
+                       void *copy_stream,
+                       bool pin_mtp_layer) {
     shutdown();
     hdr_ = &hdr;
     host_base_ = gpu_pack_base;
@@ -120,27 +130,93 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         }
     }
 
-    // Always fill remaining layers uniformly so every layer gets proportional VRAM slots!
-    // First allocate exact per-layer open_sized slots from budget proportionally to (n_experts * slot_bytes),
-    // ensuring minimum 8 slots per trunk layer (0..39) and 4 slots for MTP (40) if budget permits.
+    // Optionally pin ALL 256 experts of MTP layer blk.40 (Q4_MTP_LAYER) permanently at the
+    // front of d_arena_, with GPU pointer tables for zero-round-trip CUDA Graph indexing.
+    cudaStream_t st = copy_stream ? (cudaStream_t)copy_stream : (cudaStream_t)0;
+    size_t cursor = 0;
+    size_t mtp_bytes = 0;
+    int preloaded = 0;
+    std::vector<size_t> next_free(Q4_TOTAL_LAYERS, 0);
+
+    if (pin_mtp_layer) {
+        const size_t mtp_sb = hdr.layers[Q4_MTP_LAYER].slot_bytes;
+        const size_t mtp_stride = (size_t)q4_align_up(mtp_sb, Q4P_ALIGN);
+        const size_t req_mtp_bytes = (size_t)Q4_N_EXPERTS * mtp_stride;
+        if (mtp_sb == 0) {
+            fprintf(stderr, "[leanlab cache] WARNING: cannot pin MTP layer %d (slot_bytes=0); falling back to unpinned proportional layout\n",
+                    Q4_MTP_LAYER);
+        } else if (budget_bytes_ < req_mtp_bytes) {
+            fprintf(stderr, "[leanlab cache] WARNING: budget %.1f MiB too small to pin all %d MTP layer %d experts (need %.1f MiB); falling back to unpinned proportional layout\n",
+                    (double)budget_bytes_ / (1024.0 * 1024.0), Q4_N_EXPERTS, Q4_MTP_LAYER,
+                    (double)req_mtp_bytes / (1024.0 * 1024.0));
+        } else {
+            const size_t table_bytes = (size_t)Q4_N_EXPERTS * sizeof(const uint8_t *);
+            cudaError_t e1 = cudaMalloc(reinterpret_cast<void **>(&d_mtp_gu_table_), table_bytes);
+            cudaError_t e2 = (e1 == cudaSuccess)
+                ? cudaMalloc(reinterpret_cast<void **>(&d_mtp_dn_table_), table_bytes)
+                : e1;
+            if (e1 != cudaSuccess || e2 != cudaSuccess) {
+                if (d_mtp_gu_table_) { cudaFree(d_mtp_gu_table_); d_mtp_gu_table_ = nullptr; }
+                if (d_mtp_dn_table_) { cudaFree(d_mtp_dn_table_); d_mtp_dn_table_ = nullptr; }
+                fprintf(stderr, "[leanlab cache] WARNING: failed to allocate MTP device pointer tables; falling back to unpinned proportional layout\n");
+            } else {
+                const uint8_t *h_mtp_gu[Q4_N_EXPERTS];
+                const uint8_t *h_mtp_dn[Q4_N_EXPERTS];
+                const size_t mtp_gu_sb = hdr.layers[Q4_MTP_LAYER].gu_slot_bytes;
+                const uint64_t mtp_file_off = hdr.layers[Q4_MTP_LAYER].file_offset;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) {
+                    Slot s{};
+                    s.layer = Q4_MTP_LAYER;
+                    s.expert_id = e;
+                    s.offset = cursor;
+                    s.bytes = (uint32_t)mtp_sb;
+                    s.freq = 4;
+                    s.last_tick = tick_;
+                    int si = (int)slots_.size();
+                    slots_.push_back(s);
+                    layer_slots_[Q4_MTP_LAYER].push_back(si);
+                    map_[Q4_MTP_LAYER * Q4_N_EXPERTS + e] = si;
+
+                    uint8_t *dst = d_arena_ + cursor;
+                    const uint8_t *src = host_base_ + mtp_file_off + (size_t)e * mtp_sb;
+                    cudaMemcpyAsync(dst, src, mtp_sb, cudaMemcpyHostToDevice, st);
+                    h_mtp_gu[e] = dst;
+                    h_mtp_dn[e] = dst + mtp_gu_sb;
+                    cursor += mtp_stride;
+                    preloaded++;
+                }
+                cudaMemcpyAsync(d_mtp_gu_table_, h_mtp_gu, table_bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(d_mtp_dn_table_, h_mtp_dn, table_bytes, cudaMemcpyHostToDevice, st);
+                next_free[Q4_MTP_LAYER] = layer_slots_[Q4_MTP_LAYER].size();
+                mtp_bytes = cursor;
+                mtp_pinned_ = true;
+            }
+        }
+    }
+
+    // Allocate remaining budget proportionally across trunk layers (0..Q4_N_LAYERS-1) when MTP is
+    // pinned, or across all layers (0..Q4_TOTAL_LAYERS-1) when unpinned.
+    const int n_alloc_layers = mtp_pinned_ ? Q4_N_LAYERS : Q4_TOTAL_LAYERS;
+    const size_t avail_bytes = mtp_pinned_ ? (budget_bytes_ - mtp_bytes) : budget_bytes_;
     uint64_t total_model_bytes = 0;
-    for (int l = 0; l < Q4_TOTAL_LAYERS; ++l) {
+    for (int l = 0; l < n_alloc_layers; ++l) {
         total_model_bytes += (uint64_t)Q4_N_EXPERTS * hdr.layers[l].slot_bytes;
     }
 
-    size_t cursor = 0;
     int target_slots[Q4_TOTAL_LAYERS] = {0};
-    for (int l = 0; l < Q4_TOTAL_LAYERS; ++l) {
-        double frac = (double)((uint64_t)Q4_N_EXPERTS * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
-        size_t l_budget = (size_t)(frac * (double)budget_bytes_);
-        int n = (int)(l_budget / hdr.layers[l].slot_bytes);
-        if (n > Q4_N_EXPERTS) n = Q4_N_EXPERTS;
-        target_slots[l] = n;
+    if (total_model_bytes > 0 && avail_bytes > 0) {
+        for (int l = 0; l < n_alloc_layers; ++l) {
+            if (hdr.layers[l].slot_bytes == 0) continue;
+            double frac = (double)((uint64_t)Q4_N_EXPERTS * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
+            size_t l_budget = (size_t)(frac * (double)avail_bytes);
+            int n = (int)(l_budget / hdr.layers[l].slot_bytes);
+            if (n > Q4_N_EXPERTS) n = Q4_N_EXPERTS;
+            target_slots[l] = n;
+        }
     }
 
     // Reserve slots per layer tightly aligned to 128B (zero wasted worst-case padding!)
-    cudaStream_t st = copy_stream ? (cudaStream_t)copy_stream : (cudaStream_t)0;
-    for (int l = 0; l < Q4_TOTAL_LAYERS; ++l) {
+    for (int l = 0; l < n_alloc_layers; ++l) {
         size_t sb = hdr.layers[l].slot_bytes;
         for (int k = 0; k < target_slots[l]; ++k) {
             if (cursor + sb > budget_bytes_) break;
@@ -159,11 +235,10 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     }
     used_bytes_ = cursor;
 
-    // Pre-populate slots using ranked profile first, then sequential 0..N-1
-    std::vector<size_t> next_free(Q4_TOTAL_LAYERS, 0);
-    int preloaded = 0;
+    // Pre-populate remaining slots using ranked profile first, then sequential 0..N-1
     for (auto &pr : ranked) {
         int l = pr.first, e = pr.second;
+        if (mtp_pinned_ && l == Q4_MTP_LAYER) continue;
         if (next_free[l] >= layer_slots_[l].size()) continue;
         if (map_[l * Q4_N_EXPERTS + e] >= 0) continue;
         int si = layer_slots_[l][next_free[l]++];
@@ -177,7 +252,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         cudaMemcpyAsync(d_arena_ + s.offset, src, s.bytes, cudaMemcpyHostToDevice, st);
         preloaded++;
     }
-    for (int l = 0; l < Q4_TOTAL_LAYERS; ++l) {
+    for (int l = 0; l < n_alloc_layers; ++l) {
         for (int e = 0; e < Q4_N_EXPERTS && next_free[l] < layer_slots_[l].size(); ++e) {
             if (map_[l * Q4_N_EXPERTS + e] >= 0) continue;
             int si = layer_slots_[l][next_free[l]++];
@@ -195,8 +270,15 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     cudaStreamSynchronize(st);
 
     double avg_mib = slots_.empty() ? 0.0 : ((double)used_bytes_ / (double)slots_.size()) / (1024.0 * 1024.0);
-    fprintf(stderr, "[leanlab cache] open_sized: %d slots (%.1f MiB VRAM, %.2f MiB/slot avg, %zu profile pairs, %d preloaded)\n",
-            (int)slots_.size(), (double)used_bytes_ / (1024.0 * 1024.0), avg_mib, ranked.size(), preloaded);
+    if (mtp_pinned_) {
+        int trunk_slots = (int)slots_.size() - Q4_N_EXPERTS;
+        fprintf(stderr, "[leanlab cache] open_sized: %d trunk slots + %d pinned MTP (%.1f MiB total, %.1f MiB MTP, %.2f MiB/slot avg, %zu profile pairs, %d preloaded)\n",
+                trunk_slots, Q4_N_EXPERTS, (double)used_bytes_ / (1024.0 * 1024.0),
+                (double)mtp_bytes / (1024.0 * 1024.0), avg_mib, ranked.size(), preloaded);
+    } else {
+        fprintf(stderr, "[leanlab cache] open_sized: %d slots (%.1f MiB VRAM, %.2f MiB/slot avg, %zu profile pairs, %d preloaded)\n",
+                (int)slots_.size(), (double)used_bytes_ / (1024.0 * 1024.0), avg_mib, ranked.size(), preloaded);
+    }
     return true;
 }
 
@@ -239,6 +321,7 @@ const uint8_t *ExpertCache::lookup_dn(int layer, int expert_id) {
 
 bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
     if (!d_arena_ || layer < 0 || layer >= Q4_TOTAL_LAYERS || expert_id < 0 || expert_id >= Q4_N_EXPERTS) return false;
+    if (mtp_pinned_ && layer == Q4_MTP_LAYER) return false;
     const int key = layer * Q4_N_EXPERTS + expert_id;
     if (map_[key] >= 0) return false;
     // Hysteresis gate: admit only experts missed >= 2 times (cuts 1-off PCIe churn!)

@@ -19,7 +19,8 @@ public:
               const uint8_t *gpu_pack_base,
               size_t budget_bytes,
               const char *profile_path = nullptr,
-              void *copy_stream = nullptr);
+              void *copy_stream = nullptr,
+              bool pin_mtp_layer = true);
     void shutdown();
 
     // Lookup (layer, expert_id): returns GPU base pointer of expert (GU at ptr, DN at ptr + gu_slot_bytes),
@@ -36,6 +37,9 @@ public:
     void finish_tick(void *copy_stream = nullptr);
 
     int total_slots() const { return (int)slots_.size(); }
+    bool mtp_pinned() const { return mtp_pinned_; }
+    const uint8_t *const *mtp_gu_table_dev() const { return d_mtp_gu_table_; }
+    const uint8_t *const *mtp_dn_table_dev() const { return d_mtp_dn_table_; }
     size_t used_bytes() const { return used_bytes_; }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
@@ -78,6 +82,10 @@ private:
     void    *ev_use_   = nullptr; // cudaEvent_t ensuring compute finished reading victim
     bool     admit_queued_ = false;
     bool     admit_event_recorded_ = false;
+
+    bool mtp_pinned_ = false;
+    const uint8_t **d_mtp_gu_table_ = nullptr; // [Q4_N_EXPERTS]
+    const uint8_t **d_mtp_dn_table_ = nullptr; // [Q4_N_EXPERTS]
 };
 
 } // namespace leanlab

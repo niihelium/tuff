@@ -16,14 +16,27 @@ public:
     const uint8_t *expert_ptr(int layer, int expert_id) const;
     const LayerExpDescCPU &layer_desc(int layer) const { return hdr_.layers[layer]; }
 
-    // Evaluate all CPU misses for one layer across verify window T (1..4).
+    // Evaluate all CPU misses for one layer across verify window T (1..Q4_MAX_VERIFY_T).
     // Deduplicates unique missing experts automatically, evaluates each missing expert
-    // ONCE across all tokens t in 0..T-1 that routed to it using 1xT=4 AVX2 (Q3_K, Q2_K, Q2_0, Q4_K, Q5_K),
+    // ONCE across all tokens t in 0..T-1 that routed to it using 1xT<=4 AVX2 chunks (Q3_K, Q2_K, Q2_0, Q4_K, Q5_K),
     // and writes summed output into out_accum[T * Q4_N_EMBD] (zeroed internally).
     void eval_misses(
         int layer,
         const float   *x_host,      // [T * Q4_N_EMBD]
-        int            T,           // 1..4
+        int            T,           // 1..Q4_MAX_VERIFY_T
+        const int     *miss_ids,    // [T * Q4_K_USED] (negative = hit/unused)
+        const float   *miss_w,      // [T * Q4_K_USED]
+        float         *out_accum    // [T * Q4_N_EMBD]
+    );
+
+    // Same as eval_misses, but takes pre-quantized Q8_K activations (DenseQ8KBlock, 292 B each)
+    // directly and skips quantize_row_q8_K completely.
+    // Note: if a layer requires Q80Act (i.e. QT_Q2_0 gate/up on L0/L1), callers must use
+    // eval_misses() with FP32 x_host instead.
+    void eval_misses_q8k(
+        int layer,
+        const void    *x_q8k_host,  // [T * (Q4_N_EMBD/256)] DenseQ8KBlock (292 B each)
+        int            T,           // 1..Q4_MAX_VERIFY_T
         const int     *miss_ids,    // [T * Q4_K_USED] (negative = hit/unused)
         const float   *miss_w,      // [T * Q4_K_USED]
         float         *out_accum    // [T * Q4_N_EMBD]
