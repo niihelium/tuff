@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <type_traits>
 
 namespace leanlab {
 
@@ -1861,6 +1862,208 @@ __global__ void k_dense_ple_conv_add_batch(
     for (int k = 0; k < Q4_PLE_HIST; ++k) ch[k] = h[k];
 }
 
+// Register-tiled Q8_0 x Q8_1 dense GEMM for chunked prefill:
+// CTA tile = M tokens x 64 output rows, thread tile = TM x 4, 256 threads.
+// Both weight and activation tiles are staged in shared memory per 32-element block.
+template <int M = 64, int N = 64, int TM = 4, int TN = 4>
+__global__ __launch_bounds__(256, 3)
+void k_gemm_q8_0_q8_1_tile_t(
+    const uint8_t * __restrict__ W,
+    const DenseQ81Block * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    int T
+) {
+    const int nb = in_dim >> 5;
+    const int tid = threadIdx.x;
+    const int tx = tid & 15;   // token group (16 * TM = M)
+    const int ty = tid >> 4;   // row group (16 * TN = N)
+    const int tok_tile = blockIdx.y * M;
+    const int row_tile = blockIdx.x * N;
+    if (tok_tile >= T) return;
+
+    __shared__ int s_w[8 * N];
+    __shared__ int s_x[8 * M];
+    __shared__ float s_wd[N];
+    __shared__ float s_xd[M];
+
+    float acc[TN][TM];
+    #pragma unroll
+    for (int r = 0; r < TN; ++r)
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) acc[r][t] = 0.0f;
+
+    const size_t blk_bytes = sizeof(BlkQ8_0);
+    for (int kb = 0; kb < nb; ++kb) {
+        // Load weight tile (N rows x 8 int32 qs) and fp16 scales.
+        for (int j = tid; j < N * 8; j += 256) {
+            const int r_local = j >> 3;
+            const int seg = j & 7;
+            const int r_glob = row_tile + r_local;
+            int v = 0;
+            if (r_glob < n_rows) {
+                const uint8_t *bp = W + (static_cast<size_t>(r_glob) * nb + kb) * blk_bytes;
+                const uint16_t *p = reinterpret_cast<const uint16_t *>(bp + 2 + seg * 4);
+                v = static_cast<int>(p[0]) | (static_cast<int>(p[1]) << 16);
+            }
+            s_w[seg * N + r_local] = v;
+        }
+        // Load activation tile (M tokens x 8 int32 qs) and float scales.
+        for (int j = tid; j < M * 8; j += 256) {
+            const int t_local = j >> 3;
+            const int seg = j & 7;
+            const int tok = tok_tile + t_local;
+            int v = 0;
+            if (tok < T) {
+                const DenseQ81Block *xb = X + static_cast<size_t>(tok) * nb + kb;
+                v = reinterpret_cast<const int *>(xb->qs)[seg];
+            }
+            s_x[seg * M + t_local] = v;
+        }
+        if (tid < N) {
+            const int r_glob = row_tile + tid;
+            float dw = 0.0f;
+            if (r_glob < n_rows) {
+                const uint8_t *bp = W + (static_cast<size_t>(r_glob) * nb + kb) * blk_bytes;
+                dw = d_fp16(*reinterpret_cast<const uint16_t *>(bp));
+            }
+            s_wd[tid] = dw;
+        }
+        if (tid < M) {
+            const int tok = tok_tile + tid;
+            s_xd[tid] = (tok < T) ? X[static_cast<size_t>(tok) * nb + kb].d : 0.0f;
+        }
+        __syncthreads();
+
+        float wd[TN], xd[TM];
+        #pragma unroll
+        for (int r = 0; r < TN; ++r) wd[r] = s_wd[ty * TN + r];
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) xd[t] = s_xd[tx * TM + t];
+
+        int ia[TN][TM];
+        #pragma unroll
+        for (int r = 0; r < TN; ++r)
+            #pragma unroll
+            for (int t = 0; t < TM; ++t) ia[r][t] = 0;
+
+        #pragma unroll
+        for (int seg = 0; seg < 8; ++seg) {
+            const int *wp = &s_w[seg * N + ty * TN];
+            const int *xp = &s_x[seg * M + tx * TM];
+            const int w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
+            const int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            #pragma unroll
+            for (int r = 0; r < TN; ++r) {
+                const int wv = (r == 0) ? w0 : (r == 1) ? w1 : (r == 2) ? w2 : w3;
+                #pragma unroll
+                for (int t = 0; t < TM; ++t) {
+                    const int xv = (t == 0) ? x0 : (t == 1) ? x1 : (t == 2) ? x2 : x3;
+                    ia[r][t] = __dp4a(wv, xv, ia[r][t]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < TN; ++r)
+            #pragma unroll
+            for (int t = 0; t < TM; ++t)
+                acc[r][t] += (wd[r] * xd[t]) * static_cast<float>(ia[r][t]);
+        __syncthreads();
+    }
+
+    const int row_base = row_tile + ty * TN;
+    const int tok_base = tok_tile + tx * TM;
+    #pragma unroll
+    for (int r = 0; r < TN; ++r) {
+        const int rg = row_base + r;
+        if (rg >= n_rows) continue;
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            const int tok = tok_base + t;
+            if (tok < T) Y[static_cast<size_t>(tok) * n_rows + rg] = acc[r][t];
+        }
+    }
+}
+
+template <int NT, int ROWS, bool IS_BF16>
+__global__ __launch_bounds__(ROWS * 32, 2)
+void k_gemv_16_32_blk_t(
+    const uint16_t * __restrict__ W16,
+    const float * __restrict__ W32,
+    const float * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    int T
+) {
+    constexpr int KB = 256;
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    const int r    = blockIdx.x * ROWS + wid;
+    const int tok0 = blockIdx.y * NT;
+    if (tok0 >= T) return;
+    const int ntok = (T - tok0 < NT) ? (T - tok0) : NT;
+
+    extern __shared__ float s_x[];
+    float sum[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) sum[t] = 0.0f;
+
+    for (int kb0 = 0; kb0 < in_dim; kb0 += KB) {
+        const int nkb = (in_dim - kb0 < KB) ? (in_dim - kb0) : KB;
+        for (int i = threadIdx.x; i < NT * nkb; i += blockDim.x) {
+            const int tl = i / nkb;
+            const int el = i - tl * nkb;
+            const int tok = tok0 + tl;
+            s_x[i] = (tok < T) ? X[static_cast<size_t>(tok) * in_dim + kb0 + el] : 0.0f;
+        }
+        __syncthreads();
+        if (r < n_rows) {
+            const int nkb4 = nkb >> 2;
+            for (int i4 = lane; i4 < nkb4; i4 += 32) {
+                float w0, w1, w2, w3;
+                if constexpr (IS_BF16) {
+                    const uint2 w2v = reinterpret_cast<const uint2 *>(
+                        W16 + static_cast<size_t>(r) * in_dim + kb0)[i4];
+                    w0 = d_bf16(static_cast<uint16_t>(w2v.x & 0xffffu));
+                    w1 = d_bf16(static_cast<uint16_t>(w2v.x >> 16));
+                    w2 = d_bf16(static_cast<uint16_t>(w2v.y & 0xffffu));
+                    w3 = d_bf16(static_cast<uint16_t>(w2v.y >> 16));
+                } else {
+                    const float4 wv = reinterpret_cast<const float4 *>(
+                        W32 + static_cast<size_t>(r) * in_dim + kb0)[i4];
+                    w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
+                }
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float4 xv = reinterpret_cast<const float4 *>(s_x + t * nkb)[i4];
+                    sum[t] += w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+                }
+            }
+            for (int el = (nkb4 << 2) + lane; el < nkb; el += 32) {
+                const float wv = IS_BF16
+                    ? d_bf16(W16[static_cast<size_t>(r) * in_dim + kb0 + el])
+                    : W32[static_cast<size_t>(r) * in_dim + kb0 + el];
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    sum[t] += wv * s_x[t * nkb + el];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (r < n_rows) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float v = d_warp_sum(sum[t]);
+            if (lane == 0 && t < ntok) {
+                Y[static_cast<size_t>(tok0 + t) * n_rows + r] = v;
+            }
+        }
+    }
+}
+
 } // namespace
 
 // ----------------------------------------------------------------------------
@@ -1907,6 +2110,61 @@ void dense_gemv(
         }
         off += chunk;
     }
+}
+
+void dense_gemv_prefill(
+    const DevTensor &W,
+    const float *d_x,
+    DenseQ81Block *d_q8,
+    float *d_y,
+    int T,
+    cudaStream_t s
+) {
+    if (T <= 0 || W.in_dim <= 0 || W.out_dim <= 0 || !W.dev) return;
+    if (W.qtype == QT_Q8_0 && d_q8 && (W.in_dim & 31) == 0 && W.in_dim >= 256 && T >= 8) {
+        constexpr int N = 64;
+        const int grid_x = (W.out_dim + N - 1) / N;
+        if (T > 32) {
+            const dim3 grid(grid_x, (T + 63) / 64);
+            k_gemm_q8_0_q8_1_tile_t<64, N, 4, 4><<<grid, 256, 0, s>>>(
+                reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y,
+                W.in_dim, W.out_dim, T);
+        } else if (T > 16) {
+            const dim3 grid(grid_x, (T + 31) / 32);
+            k_gemm_q8_0_q8_1_tile_t<32, N, 2, 4><<<grid, 256, 0, s>>>(
+                reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y,
+                W.in_dim, W.out_dim, T);
+        } else {
+            const dim3 grid(grid_x, (T + 15) / 16);
+            k_gemm_q8_0_q8_1_tile_t<16, N, 1, 4><<<grid, 256, 0, s>>>(
+                reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y,
+                W.in_dim, W.out_dim, T);
+        }
+        return;
+    }
+    if ((W.qtype == QT_BF16 || W.qtype == QT_F32) && (W.in_dim & 3) == 0 && T >= 8) {
+        constexpr int ROWS = 8;
+        const int grid_x = (W.out_dim + ROWS - 1) / ROWS;
+        auto launch = [&](int nt, auto tag) {
+            constexpr int NT = decltype(tag)::value;
+            (void)nt;
+            const dim3 grid(grid_x, (T + NT - 1) / NT);
+            const size_t smem = static_cast<size_t>(NT) * 256 * sizeof(float);
+            if (W.qtype == QT_BF16) {
+                k_gemv_16_32_blk_t<NT, ROWS, true><<<grid, ROWS * 32, smem, s>>>(
+                    reinterpret_cast<const uint16_t *>(W.dev), nullptr, d_x, d_y,
+                    W.in_dim, W.out_dim, T);
+            } else {
+                k_gemv_16_32_blk_t<NT, ROWS, false><<<grid, ROWS * 32, smem, s>>>(
+                    nullptr, reinterpret_cast<const float *>(W.dev), d_x, d_y,
+                    W.in_dim, W.out_dim, T);
+            }
+        };
+        if (T >= 24) launch(32, std::integral_constant<int, 32>{});
+        else         launch(16, std::integral_constant<int, 16>{});
+        return;
+    }
+    dense_gemv(W, d_x, d_q8, d_y, T, s);
 }
 
 void dense_hc_init(const float *d_emb, float *d_res_hc, int T, cudaStream_t s) {
@@ -2003,6 +2261,90 @@ void dense_hc_mix_prenorm(
     if (T <= 0) return;
 
     dense_hc_mix_after_norm(
+        w_down_inj, w_up, d_xn, d_lo_inj, d_lo_packed, d_hc_gate,
+        d_cur, d_inject, has_inject, T, s, d_xq8);
+}
+
+static void dense_hc_mix_after_norm_prefill(
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8
+) {
+    constexpr float inv_hc = 1.0f / static_cast<float>(Q4_HC);
+    if (d_xq8 && (w_down_inj.qtype == QT_Q8_0 || w_down_inj.qtype == QT_Q6_K)) {
+        dense_quant_q8_1(d_xn, d_xq8, Q4_HC_DIM, T, s);
+        dense_gemv_prefill(w_down_inj, d_xn, d_xq8, d_lo_inj, T, s);
+    } else {
+        dense_gemv_prefill(w_down_inj, d_xn, nullptr, d_lo_inj, T, s);
+    }
+    const int out_dim = w_down_inj.out_dim;
+    const int n_lo = out_dim - (has_inject ? Q4_HC : 0);
+    k_dense_hc_lo_inject<<<dim3((out_dim + 255) / 256, T), 256, 0, s>>>(
+        d_lo_inj, d_lo_packed, d_inject, out_dim, n_lo, inv_hc, has_inject);
+    if (d_xq8 && (w_up.qtype == QT_Q8_0 || w_up.qtype == QT_Q6_K)) {
+        dense_quant_q8_1(d_lo_packed, d_xq8, n_lo, T, s);
+        dense_gemv_prefill(w_up, d_lo_packed, d_xq8, d_hc_gate, T, s);
+    } else {
+        dense_gemv_prefill(w_up, d_lo_packed, nullptr, d_hc_gate, T, s);
+    }
+    constexpr int N4 = Q4_N_EMBD / 4;
+    k_dense_hc_gate_reduce<<<dim3((N4 + 127) / 128, T), 128, 0, s>>>(
+        d_xn, d_hc_gate, d_cur, inv_hc);
+}
+
+void dense_hc_mix_prefill(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8
+) {
+    if (T <= 0) return;
+    k_dense_hc_norm<<<dim3(Q4_HC, T), 256, 0, s>>>(
+        d_res_hc, w_norm.dev, w_norm.qtype, d_xn, Q4_RMS_EPS);
+    dense_hc_mix_after_norm_prefill(
+        w_down_inj, w_up, d_xn, d_lo_inj, d_lo_packed, d_hc_gate,
+        d_cur, d_inject, has_inject, T, s, d_xq8);
+}
+
+void dense_hc_mix_prenorm_prefill(
+    const float *d_res_hc,
+    const DevTensor &w_norm,
+    const DevTensor &w_down_inj,
+    const DevTensor &w_up,
+    float *d_xn,
+    float *d_lo_inj,
+    float *d_lo_packed,
+    float *d_hc_gate,
+    float *d_cur,
+    float *d_inject,
+    int has_inject,
+    int T,
+    cudaStream_t s,
+    DenseQ81Block *d_xq8
+) {
+    (void)d_res_hc;
+    (void)w_norm;
+    if (T <= 0) return;
+    dense_hc_mix_after_norm_prefill(
         w_down_inj, w_up, d_xn, d_lo_inj, d_lo_packed, d_hc_gate,
         d_cur, d_inject, has_inject, T, s, d_xq8);
 }

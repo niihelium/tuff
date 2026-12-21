@@ -35,6 +35,7 @@ struct EngineConfig {
     bool        use_graph    = true;
     bool        use_doorbell = true; // Phase 1.5 whole-model verify graph + mapped doorbell
     int         admit_max    = 1;
+    int         pf_chunk     = 256;   // Chunked prefill chunk size C (<= Q4_PF_MAX_CHUNK)
     bool        prof         = false;
     bool        ple_ram      = false;
 };

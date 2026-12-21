@@ -64,6 +64,24 @@ void gdn_verify_forward(
     int T,
     cudaStream_t s);
 
+// Chunked-prefill GDN forward: exact sequential recurrence across T tokens
+// (conv1d + L2 norm + register-resident state update) writing out_v and updating
+// live conv/ssm states in place. Decode verify/commit path is untouched.
+void gdn_prefill_forward(
+    int gdn_idx,
+    const float *d_qkvz,
+    const float *d_ba,
+    const float *d_conv_w,
+    const float *d_a,
+    const float *d_dt_bias,
+    const float *d_ssm_norm,
+    float *d_conv_state,
+    float *d_ssm_state,
+    float *d_qkv_conv_out,
+    float *d_out_v,
+    int T,
+    cudaStream_t s);
+
 // Replay `n_accept` (1..Q4_MAX_VERIFY_T) accepted tokens into live conv_state & ssm_state for 1 layer.
 void gdn_commit_one_layer(
     int gdn_idx,

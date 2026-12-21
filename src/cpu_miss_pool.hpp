@@ -42,6 +42,23 @@ public:
         float         *out_accum    // [T * Q4_N_EMBD]
     );
 
+    // Chunked-prefill batch entry point (T up to Q4_PF_MAX_CHUNK). Reads each unique
+    // missing expert ONCE from DDR4 and computes its dot products across all assigned
+    // tokens (row held hot in registers/L1, tokens in groups of 4). Deterministic
+    // accumulation into out_accum[T * Q4_N_EMBD] (zeroed internally).
+    // Pass either x_q8k_host (pre-quantized Q8_K blocks from GPU, 292 B each) or
+    // x_host FP32 (required for QT_Q2_0 layers).  Layer 37's down qt=Q2_0 is handled
+    // internally from x_host; x_q8k_host may be null for any layer that needs Q80 acts.
+    void eval_misses_batch(
+        int layer,
+        const float *x_host,
+        const void  *x_q8k_host,
+        int          T,
+        const int   *miss_ids,   // [T * Q4_K_USED]
+        const float *miss_w,     // [T * Q4_K_USED]
+        float       *out_accum   // [T * Q4_N_EMBD]
+    );
+
 private:
     ExpertsCPUHeader hdr_{};
     uint8_t         *base_ = nullptr;

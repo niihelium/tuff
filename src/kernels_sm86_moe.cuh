@@ -56,4 +56,34 @@ void moe_launch_grouped_hits_devn(
     int                   max_uniq = Q4_MAX_VERIFY_T * Q4_K_USED
 );
 
+// -----------------------------------------------------------------------------
+// Chunked-prefill grouped MoE path (C tokens, expert-major over compact pair lists).
+// Each active expert is visited ONCE per tile of <= Q4_PF_MOE_TILE assigned tokens.
+// Metadata arrays are built on host grouped by hit expert:
+//   task_ex[task] -> index in gu_ptrs/dn_ptrs; task_off/task_nt -> slice of pair list.
+//   act/act_q8 are laid out by pair index (n_pairs rows), block_out is [C, Q4_N_EMBD] ADDED INTO.
+// -----------------------------------------------------------------------------
+inline constexpr int Q4_PF_MOE_TILE = 8;
+
+void moe_launch_prefill_hits(
+    const LayerExpDescGPU &desc,
+    const uint8_t *const *d_gu_ptrs,   // [n_uniq]
+    const uint8_t *const *d_dn_ptrs,   // [n_uniq]
+    const int *d_task_ex,              // [n_tasks]
+    const int *d_task_off,             // [n_tasks]
+    const int *d_task_nt,              // [n_tasks]
+    const int *d_pair_tok,             // [n_pairs]
+    const float *d_pair_w,             // [n_pairs]
+    const MoeQ81Block *d_x_q8,         // [C * (Q4_N_EMBD/32)]
+    const float *d_x_f32,              // [C * Q4_N_EMBD] (QT_Q4_K/QT_Q5_K path)
+    float *d_act,                      // [n_pairs * Q4_INTER]
+    MoeQ81Block *d_act_q8,             // [n_pairs * (Q4_INTER/32)]
+    float *d_block_out,                // [C * Q4_N_EMBD], ADDED INTO
+    int n_uniq,
+    int n_tasks,
+    int n_pairs,
+    int C,
+    cudaStream_t stream
+);
+
 } // namespace leanlab
