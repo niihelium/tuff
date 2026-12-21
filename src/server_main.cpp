@@ -172,6 +172,16 @@ struct ServerState {
     qj_val *default_kwargs = nullptr;
     int32_t eos_id = 248044;
     int32_t im_end_id = 248046;
+    // Optional server-side sampling defaults, applied only when the request JSON
+    // omits the corresponding field.
+    bool default_temp_set = false;
+    float default_temp = 0.0f;
+    bool default_top_p_set = false;
+    float default_top_p = 1.0f;
+    bool default_top_k_set = false;
+    int32_t default_top_k = 0;
+    bool default_presence_penalty_set = false;
+    float default_presence_penalty = 0.0f;
     std::mutex mu;
     std::vector<int32_t> cached_tokens; // committed KV/GDN/PLE prefix currently live in eng
     std::vector<float> logits_buf;
@@ -193,21 +203,29 @@ std::string decode_tokens(const tokenizer_t *tok, const int32_t *ids, int n) {
     return out;
 }
 
-void parse_sampling_from_json(const qj_val *root, q35_sampling &sp) {
+void parse_sampling_from_json(const qj_val *root, q35_sampling &sp, const ServerState &st) {
     q35_sampling_defaults(&sp);
     sp.temp = 0.0f; // default greedy for fast lossless spec_step unless caller sets temperature > 0
+    if (st.default_temp_set) sp.temp = st.default_temp;
+    if (st.default_top_p_set) sp.top_p = st.default_top_p;
+    if (st.default_top_k_set) sp.top_k = st.default_top_k;
+    if (st.default_presence_penalty_set) sp.presence_penalty = st.default_presence_penalty;
     if (const qj_val *v = qj_get(root, "temperature")) sp.temp = (float)qj_num(v, 0.0);
     if (const qj_val *v = qj_get(root, "top_k")) sp.top_k = (int32_t)qj_int(v, sp.top_k);
     if (const qj_val *v = qj_get(root, "top_p")) sp.top_p = (float)qj_num(v, sp.top_p);
     if (const qj_val *v = qj_get(root, "min_p")) sp.min_p = (float)qj_num(v, sp.min_p);
     if (const qj_val *v = qj_get(root, "repeat_penalty")) sp.repeat_penalty = (float)qj_num(v, sp.repeat_penalty);
     if (const qj_val *v = qj_get(root, "frequency_penalty")) sp.freq_penalty = (float)qj_num(v, sp.freq_penalty);
-    if (const qj_val *v = qj_get(root, "presence_penalty")) sp.presence_penalty = (float)qj_num(v, sp.presence_penalty);
+    const qj_val *presence_v = qj_get(root, "presence_penalty");
+    if (presence_v) sp.presence_penalty = (float)qj_num(presence_v, sp.presence_penalty);
     if (const qj_val *v = qj_get(root, "seed")) sp.seed = (uint64_t)std::max(0L, qj_int(v, 0));
     if (sp.temp <= 0.0f) {
         sp.top_k = 0;
         sp.top_p = 1.0f;
         sp.min_p = 0.0f;
+        // An explicit greedy request must stay on the logits-free spec_step fast path;
+        // drop a server-side presence-penalty default unless the request asked for it.
+        if (!presence_v) sp.presence_penalty = 0.0f;
     }
 }
 
@@ -247,6 +265,8 @@ struct GenResult {
     int prompt_tokens = 0;
     int cached_prefix = 0;
     int completion_tokens = 0;
+    int draft_n = 0;
+    int draft_acc = 0;
     double pf_ms = 0.0;
     double dec_ms = 0.0;
     bool cuda_error = false;
@@ -301,20 +321,27 @@ GenResult run_generation(ServerState &st,
     // Exact sequence of tokens committed into GDN+QSA recurrent/KV state.
     std::vector<int32_t> committed = prompt;
     int pos = (int)prompt.size();
-    const bool use_greedy_spec = (sampling.temp <= 0.0f && !q35_sampling_needs_logits(&sampling) && (st.cfg.use_mtp || st.cfg.use_lookup));
+    const bool mtp_or_lookup = (st.cfg.use_mtp || st.cfg.use_lookup);
+    const bool sampling_active = (sampling.temp > 0.0f || q35_sampling_needs_logits(&sampling));
+    const bool use_greedy_spec = (sampling.temp <= 0.0f && !q35_sampling_needs_logits(&sampling) && mtp_or_lookup);
+    const bool use_sampled_spec = (sampling_active && mtp_or_lookup);
+    if (!use_greedy_spec) {
+        const size_t need_logits = (size_t)leanlab::Q4_MAX_VERIFY_T * (size_t)leanlab::Q4_VOCAB;
+        if (st.logits_buf.size() < need_logits) st.logits_buf.resize(need_logits);
+    }
     uint64_t rng = q35_rng_seed(sampling.seed, 0, ++st.req_counter);
 
     double td0 = now_ms();
     int emitted_buf[leanlab::Q4_MAX_VERIFY_T];
     bool stopped = false;
 
-    auto accept_tok = [&](int32_t tid) -> bool {
+    auto accept_tok = [&](int32_t tid, bool push_hist = true) -> bool {
         if (is_stop_token(st, tid)) {
             res.finish_reason = "stop";
             stopped = true;
             return false;
         }
-        hist.push_back(tid);
+        if (push_hist) hist.push_back(tid);
         res.completion_tokens++;
         const char *piece = tokenizer_decode(st.tok, tid);
         if (piece && piece[0]) {
@@ -354,9 +381,55 @@ GenResult run_generation(ServerState &st,
             pos += k;
             if (stopped) break;
         }
+    } else if (use_sampled_spec) {
+        if (!accept_tok(curr)) {
+            res.dec_ms = now_ms() - td0;
+            st.cached_tokens = std::move(committed);
+            st.eng.clear_pending();
+            return res;
+        }
+        while (res.completion_tokens < max_gen && pos + leanlab::Q4_MAX_VERIFY_T + 2 < st.cfg.max_ctx && !g_stop.load()) {
+            // Accepted draft tokens are appended to hist inside the callback as they are
+            // accepted so penalties see the exact preceding tokens within this verify step.
+            auto sample_cb = [&](int step_idx, float *logits_row, int32_t draft_tok, int *accepted_out) -> int32_t {
+                (void)step_idx;
+                int32_t tok = q35_sampling_spec_step(logits_row, leanlab::Q4_VOCAB, &sampling,
+                                                     hist.data(), (int)hist.size(),
+                                                     draft_tok, &rng, accepted_out);
+                if (accepted_out && *accepted_out) hist.push_back(tok);
+                return tok;
+            };
+            leanlab::StepStats stp{};
+            int k = st.eng.spec_step_sampled(curr, pos, emitted_buf, st.logits_buf.data(), sample_cb, &stp);
+            if (st.eng.has_cuda_error()) {
+                res.cuda_error = true;
+                res.error_msg = st.eng.last_cuda_error();
+                st.cached_tokens.clear();
+                return res;
+            }
+            if (k <= 0) {
+                res.error_msg = "spec_step_sampled failed";
+                res.dec_ms = now_ms() - td0;
+                st.cached_tokens.clear();
+                st.eng.clear_pending();
+                return res;
+            }
+            res.draft_n += stp.drafted;
+            res.draft_acc += stp.accepted;
+            // spec_step_sampled committed curr followed by emitted_buf[0 .. k-2].
+            committed.push_back(curr);
+            for (int i = 0; i < k - 1; ++i) committed.push_back(emitted_buf[i]);
+            for (int i = 0; i < k && res.completion_tokens < max_gen; ++i) {
+                // Accepted drafts were already appended to hist by the callback.
+                bool already_pushed = (i < k - 1);
+                if (!accept_tok(emitted_buf[i], !already_pushed)) break;
+            }
+            curr = emitted_buf[k - 1];
+            pos += k;
+            if (stopped) break;
+        }
     } else {
         // Sampling path (temp > 0 or penalties active)
-        st.logits_buf.resize(leanlab::Q4_VOCAB);
         if (!accept_tok(curr)) {
             res.dec_ms = now_ms() - td0;
             st.cached_tokens = std::move(committed);
@@ -395,14 +468,15 @@ GenResult run_generation(ServerState &st,
 }
 
 std::string make_timings_json(const GenResult &r) {
-    char buf[256];
+    char buf[512];
     double pf_tps = r.pf_ms > 0 ? (1000.0 * (r.prompt_tokens - r.cached_prefix) / r.pf_ms) : 0.0;
     double dec_tps = r.dec_ms > 0 ? (1000.0 * r.completion_tokens / r.dec_ms) : 0.0;
     snprintf(buf, sizeof(buf),
         "{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.1f,\"prompt_per_second\":%.2f,"
-        "\"predicted_n\":%d,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f}",
+        "\"predicted_n\":%d,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f,"
+        "\"draft_n\":%d,\"draft_acc\":%d}",
         r.cached_prefix, r.prompt_tokens - r.cached_prefix, r.pf_ms, pf_tps,
-        r.completion_tokens, r.dec_ms, dec_tps);
+        r.completion_tokens, r.dec_ms, dec_tps, r.draft_n, r.draft_acc);
     return buf;
 }
 
@@ -516,7 +590,7 @@ void handle_client(int fd, ServerState &st) {
         int max_tokens = (int)qj_int(qj_get(root, "max_tokens"),
                                      qj_int(qj_get(root, "max_completion_tokens"), 1024));
         q35_sampling sampling{};
-        parse_sampling_from_json(root, sampling);
+        parse_sampling_from_json(root, sampling, st);
         auto stops = parse_stops(root);
         const int thinking_on = (opts.enable_thinking == 1) ? 1 : 0;
 
@@ -648,7 +722,7 @@ void handle_client(int fd, ServerState &st) {
         int max_tokens = (int)qj_int(qj_get(root, "max_tokens"), 256);
         const bool stream = qj_bool(qj_get(root, "stream"), 0) != 0;
         q35_sampling sampling{};
-        parse_sampling_from_json(root, sampling);
+        parse_sampling_from_json(root, sampling, st);
         auto stops = parse_stops(root);
 
         std::vector<int32_t> prompt(std::max<size_t>(128, strlen(ptxt ? ptxt : "") + 16));
@@ -711,6 +785,9 @@ int main(int argc, char **argv) {
     st.cfg.ple_gguf     = "/run/media/nii/pohjola/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf";
     st.cfg.profile_path = "/run/media/nii/pohjola/tmp_strata_qwen4_q3k/expert-profile-real.bin";
     st.cfg.max_ctx      = 32768;
+    // Default allows 1 uncached expert admit/layer. Pass --admit 0 explicitly for
+    // deterministic same-seed replay (GPU hit vs CPU miss perturbs logits slightly).
+    st.cfg.admit_max    = 1;
 
     std::string host = "127.0.0.1";
     int port = 8080;
@@ -738,7 +815,11 @@ int main(int argc, char **argv) {
                    "  --pin-mtp                  pin all 256 blk.40 experts in VRAM\n"
                    "  --reserve-mib <n>          VRAM reserve MiB (default: 256)\n"
                    "  --threads <n>              CPU miss pool threads (default: 8)\n"
-                   "  --admit <n>                max expert admits/layer (default: 1)\n"
+                   "  --temp <f>                 default request temp when omitted (default: 0 greedy)\n"
+                   "  --top-p <f>                default request top_p when omitted\n"
+                   "  --top-k <n>                default request top_k when omitted\n"
+                   "  --presence-penalty <f>     default request presence_penalty when omitted\n"
+                   "  --admit <n>                max expert admits/layer (default: 1; 0 = deterministic replay)\n"
                    "  --ple-ram                  hint madvise WILLNEED/HUGEPAGE on PLE\n"
                    "  --model-id <name>          model id reported by /v1/models\n"
                    "  --chat-template-kwargs <j> default Qwen4 template kwargs JSON\n",
@@ -767,6 +848,10 @@ int main(int argc, char **argv) {
         else if (a == "--pin-mtp") st.cfg.pin_mtp = true;
         else if (a == "--reserve-mib" && i + 1 < argc) st.cfg.reserve_mib = atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) st.cfg.n_threads = atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) { st.default_temp_set = true; st.default_temp = (float)atof(argv[++i]); }
+        else if (a == "--top-p" && i + 1 < argc) { st.default_top_p_set = true; st.default_top_p = (float)atof(argv[++i]); }
+        else if (a == "--top-k" && i + 1 < argc) { st.default_top_k_set = true; st.default_top_k = atoi(argv[++i]); }
+        else if (a == "--presence-penalty" && i + 1 < argc) { st.default_presence_penalty_set = true; st.default_presence_penalty = (float)atof(argv[++i]); }
         else if (a == "--admit" && i + 1 < argc) st.cfg.admit_max = atoi(argv[++i]);
         else if (a == "--ple-ram") st.cfg.ple_ram = true;
         else if (a == "--model-id" && i + 1 < argc) st.model_id = argv[++i];

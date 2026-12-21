@@ -140,7 +140,9 @@ static int select_topk(const float *logits, int V, int k, cand *out) {
             int j = n - 1;
             while (j > 0) {
                 int p = (j - 1) / 2;
-                if (cand_cmp(&heap[p], &heap[j]) <= 0) break;
+                // Root is the worst kept candidate (largest cand_cmp; smallest
+                // logit, or larger id on ties).  Pop the better one upward.
+                if (cand_cmp(&heap[p], &heap[j]) >= 0) break;
                 cand t = heap[p]; heap[p] = heap[j]; heap[j] = t;
                 j = p;
             }
@@ -227,6 +229,118 @@ int32_t q35_sampling_sample(float *logits, int V, const q35_sampling *p,
     double acc = 0;
     int32_t chosen = c[n - 1].id;
     for (int i = 0; i < n; i++) {
+        acc += exp((double)(c[i].logit - max_l));
+        if (u < acc) { chosen = c[i].id; break; }
+    }
+    free(c);
+    return chosen;
+}
+
+static double rng_unit(uint64_t *rng) {
+    return (double)(q35_rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+int32_t q35_sampling_spec_step(float *logits, int V, const q35_sampling *p,
+                               const int32_t *hist, int n_hist, int32_t draft_tok,
+                               uint64_t *rng, int *accepted_out) {
+    if (accepted_out) *accepted_out = 0;
+    apply_penalties(logits, V, p, hist, n_hist);
+
+    if (p->temp <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < V; i++) if (logits[i] > logits[best]) best = i;
+        if (draft_tok >= 0 && draft_tok < V && draft_tok == best) {
+            if (accepted_out) *accepted_out = 1;
+            return draft_tok;
+        }
+        return best;
+    }
+
+    cand *c = (cand *)malloc(sizeof(cand) * (size_t)V);
+    int n;
+    if (p->top_k > 0) n = select_topk(logits, V, p->top_k, c);
+    else n = select_all(logits, V, c);
+    if (n <= 0) { free(c); return 0; }
+
+    n = apply_top_p(p, c, n);
+    n = apply_min_p(p, c, n);
+    if (n <= 0) { free(c); return 0; }
+
+    const float inv_t = 1.0f / p->temp;
+    float max_l = c[0].logit * inv_t;
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        c[i].logit *= inv_t;
+        if (i > 0 && c[i].logit > max_l) max_l = c[i].logit;
+    }
+    for (int i = 0; i < n; i++) sum += exp((double)(c[i].logit - max_l));
+    if (!(sum > 0.0)) {
+        int32_t chosen = c[0].id;
+        free(c);
+        return chosen;
+    }
+
+    // One uniform draw per position (same stream as q35_sampling_sample).
+    // This makes the emitted target token invariant to how speculative drafts
+    // segment the verify step: accept iff the p-sampled token equals the draft.
+    const double u_raw = rng_unit(rng) * sum;
+    int draft_idx = -1;
+    double w_draft = 0.0;
+    double a_before = 0.0;
+    if (draft_tok >= 0 && draft_tok < V) {
+        double cum = 0.0;
+        for (int i = 0; i < n; i++) {
+            const double w = exp((double)(c[i].logit - max_l));
+            if (c[i].id == draft_tok) {
+                draft_idx = i;
+                w_draft = w;
+                a_before = cum;
+                break;
+            }
+            cum += w;
+        }
+        if (draft_idx >= 0) {
+            const double p_draft = w_draft / sum;
+            // Degenerate deterministic target (or numeric 1.0): accept directly.
+            if (p_draft >= 1.0 - 1e-12) {
+                if (accepted_out) *accepted_out = 1;
+                free(c);
+                return draft_tok;
+            }
+            // Accept draft with probability p(draft_tok) (its probability interval).
+            if (u_raw >= a_before && u_raw < a_before + w_draft) {
+                if (accepted_out) *accepted_out = 1;
+                free(c);
+                return draft_tok;
+            }
+        }
+    }
+
+    // Rejection (or no draft): zero out p(draft_tok), renormalize the residual,
+    // and sample x != draft_tok.  Shifting u_raw past the removed interval keeps
+    // the residual draw in the same probability-space order as the full p.
+    double wsum = (draft_idx >= 0) ? (sum - w_draft) : sum;
+    if (!(wsum > 0.0)) {
+        // All mass was on the draft token (should have been caught above).
+        if (draft_idx >= 0 && draft_tok >= 0 && draft_tok < V) {
+            if (accepted_out) *accepted_out = 1;
+            free(c);
+            return draft_tok;
+        }
+        int32_t chosen = c[0].id;
+        free(c);
+        return chosen;
+    }
+    double u = u_raw;
+    if (draft_idx >= 0 && u_raw >= a_before + w_draft) u = u_raw - w_draft;
+    double acc = 0;
+    int32_t chosen = -1;
+    for (int i = 0; i < n; i++) {
+        if (i == draft_idx) continue;
+        chosen = c[i].id;
+    }
+    for (int i = 0; i < n; i++) {
+        if (i == draft_idx) continue;
         acc += exp((double)(c[i].logit - max_l));
         if (u < acc) { chosen = c[i].id; break; }
     }

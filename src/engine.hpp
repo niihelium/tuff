@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "kernels_gdn_qsa.cuh"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,14 @@ public:
 
     // Full decode step: uses MTP speculative verify (1..spec_depth+1 tokens emitted, 100% greedy lossless).
     int spec_step(int32_t curr_token, int pos, int32_t *emitted_out, StepStats *st = nullptr);
+
+    // Lossless speculative decoding with host sampling callback.  The callback receives
+    // (step_idx, logits_row, draft_tok_or_neg1, accepted_out) and returns the chosen token.
+    // `logits_buf` must hold at least Q4_MAX_VERIFY_T * Q4_VOCAB floats (host memory).
+    using SpecSampleFn = std::function<int32_t(int, float *, int32_t, int *)>;
+    int spec_step_sampled(int32_t curr_token, int pos, int32_t *emitted_out,
+                          float *logits_buf, const SpecSampleFn &sample_fn,
+                          StepStats *st = nullptr);
 
     // Prefill prompt tokens (simple sequential/T=4 batched MVP for Phase 1; Phase 2 adds chunk=8192+PHOTON).
     int32_t prefill(const int32_t *tokens, int n, int pos0);

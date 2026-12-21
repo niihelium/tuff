@@ -56,6 +56,17 @@ int q35_sampling_needs_logits(const q35_sampling *p);
 int32_t q35_sampling_sample(float *logits, int V, const q35_sampling *p,
                             const int32_t *hist, int n_hist, uint64_t *rng);
 
+// Exact speculative accept/resample step for a point-mass draft q(d)=1
+// (greedy MTP / suffix-lookup draft).  Applies the exact same sampler chain
+// (penalties -> top_k -> top_p -> min_p -> temperature -> softmax p(x)):
+//   draft_tok in [0,V): accept with probability p(draft_tok); on rejection
+//     zero out p(draft_tok), renormalize, and sample x != draft_tok.
+//   draft_tok < 0: sample normally from p (no draft at this position).
+// *accepted_out is set to 1 iff the draft token was accepted.
+int32_t q35_sampling_spec_step(float *logits, int V, const q35_sampling *p,
+                               const int32_t *hist, int n_hist, int32_t draft_tok,
+                               uint64_t *rng, int *accepted_out);
+
 // Penalties + argmax (temperature 0 fast path when logits are already on the host).
 int32_t q35_sampling_greedy(float *logits, int V, const q35_sampling *p,
                             const int32_t *hist, int n_hist);
