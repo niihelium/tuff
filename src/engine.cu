@@ -302,6 +302,10 @@ struct LeanLabEngine::Impl {
     float *d_res_hc = nullptr;      // [T * 8192]
     float *d_mtp_res_hc = nullptr;  // [8192]
     float *d_mtp_eh_in = nullptr;   // [4 * 4096]
+    // Dedicated batched MTP warm-up scratch (T <= Q4_MAX_VERIFY_T tokens)
+    float *d_mtp_warm_eh_in = nullptr;  // [T, Q4_HC, 2 * Q4_N_EMBD]
+    float *d_mtp_warm_res_hc = nullptr; // [T, Q4_HC_DIM]
+    DenseQ81Block *d_mtp_warm_xq8 = nullptr; // [T * Q4_HC * (2 * Q4_N_EMBD / 32)]
     float *d_cur = nullptr;         // [T * 2048]
     float *d_block_out = nullptr;   // [T * 2048]
     float *d_xn = nullptr;          // [T * 8192]
@@ -334,6 +338,11 @@ struct LeanLabEngine::Impl {
 
     // Pinned host buffers
     float   *h_emb = nullptr, *h_ple_emb = nullptr, *h_cur = nullptr, *h_miss_out = nullptr;
+    static constexpr int MTP_WARM_SLOTS = 2;
+    float   *h_mtp_stage[MTP_WARM_SLOTS]{};
+    cudaEvent_t ev_mtp_stage[MTP_WARM_SLOTS]{};
+    bool     mtp_stage_pending[MTP_WARM_SLOTS]{};
+    int      mtp_stage_slot = 0;
     int     *h_top_idx = nullptr, *h_argmax = nullptr;
     float   *h_top_w = nullptr;
     const uint8_t **h_gu_ptrs = nullptr, **h_dn_ptrs = nullptr;
@@ -737,6 +746,9 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     cudaMalloc(&d.d_mtp_res_hc, (size_t)Q4_HC_DIM * sizeof(float));
     cudaMalloc(&d.d_mtp_in_res, (size_t)Q4_HC_DIM * sizeof(float));
     cudaMalloc(&d.d_mtp_eh_in, (size_t)Q4_HC * 2 * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_mtp_warm_eh_in, (size_t)Q4_MAX_VERIFY_T * Q4_HC * 2 * Q4_N_EMBD * sizeof(float));
+    cudaMalloc(&d.d_mtp_warm_res_hc, (size_t)Q4_MAX_VERIFY_T * Q4_HC_DIM * sizeof(float));
+    cudaMalloc(&d.d_mtp_warm_xq8, (size_t)Q4_MAX_VERIFY_T * Q4_HC * (2 * Q4_N_EMBD / 32) * sizeof(DenseQ81Block));
     cudaMalloc(&d.d_mtp_gu_ptrs, (size_t)Q4_K_USED * sizeof(void *));
     cudaMalloc(&d.d_mtp_dn_ptrs, (size_t)Q4_K_USED * sizeof(void *));
     cudaMalloc(&d.d_mtp_tok_mask, (size_t)Q4_K_USED * sizeof(uint32_t));
@@ -798,6 +810,12 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     cudaMalloc(&d.d_tok_w, (size_t)max_uniq * T * sizeof(float));
 
     cudaMallocHost(&d.h_emb, (size_t)T * Q4_N_EMBD * sizeof(float));
+    for (int i = 0; i < Impl::MTP_WARM_SLOTS; ++i) {
+        cudaMallocHost(&d.h_mtp_stage[i], (size_t)T * Q4_N_EMBD * sizeof(float));
+        cudaEventCreateWithFlags(&d.ev_mtp_stage[i], cudaEventDisableTiming);
+        d.mtp_stage_pending[i] = false;
+    }
+    d.mtp_stage_slot = 0;
     cudaMallocHost(&d.h_ple_emb, (size_t)T * Q4_PLE_DIM * sizeof(float));
     cudaMallocHost(&d.h_cur, (size_t)T * Q4_N_EMBD * sizeof(float));
     cudaMallocHost(&d.h_miss_out, (size_t)T * Q4_N_EMBD * sizeof(float));
@@ -841,6 +859,15 @@ void LeanLabEngine::shutdown() {
     Impl &d = *impl_;
     d.stop_ple_thread();
     if (d.stream) { cudaStreamSynchronize(d.stream); }
+    for (int i = 0; i < Impl::MTP_WARM_SLOTS; ++i) {
+        if (d.ev_mtp_stage[i]) { cudaEventDestroy(d.ev_mtp_stage[i]); d.ev_mtp_stage[i] = nullptr; }
+        if (d.h_mtp_stage[i]) { cudaFreeHost(d.h_mtp_stage[i]); d.h_mtp_stage[i] = nullptr; }
+        d.mtp_stage_pending[i] = false;
+    }
+    d.mtp_stage_slot = 0;
+    if (d.d_mtp_warm_eh_in) { cudaFree(d.d_mtp_warm_eh_in); d.d_mtp_warm_eh_in = nullptr; }
+    if (d.d_mtp_warm_res_hc) { cudaFree(d.d_mtp_warm_res_hc); d.d_mtp_warm_res_hc = nullptr; }
+    if (d.d_mtp_warm_xq8) { cudaFree(d.d_mtp_warm_xq8); d.d_mtp_warm_xq8 = nullptr; }
     if (d.g_mtp_draft) { cudaGraphExecDestroy(d.g_mtp_draft); d.g_mtp_draft = nullptr; }
     d.g_mtp_warm = false;
     d.g_mtp_fail = false;
@@ -2251,41 +2278,53 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
         commit_verify(T, pos0 + off, tokens + off);
         // Warm MTP blk.40 KV cache on prompt tokens (fixes blindness on prompt 0..n-1!)
         if (d.cfg.use_mtp) {
-            for (int t = 0; t < T; ++t) {
-                int p = pos0 + off + t;
-                int32_t next_tok = (off + t + 1 < n) ? tokens[off + t + 1] : am[T - 1];
-                if (off + t + 1 >= n) break; // final token is warmed by first mtp_draft
-                if (!d.ensure_kv_pos(p + 2)) {
+            const int T_mtp = (off + T < n) ? T : (T - 1); // final token is warmed by first mtp_draft
+            if (T_mtp > 0) {
+                const int p0 = pos0 + off;
+                if (!d.ensure_kv_pos(p0 + T_mtp + 1)) {
                     d.check_cuda("prefill_kv_oom");
                     return last_am;
                 }
-                host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
-                                 d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok, d.h_emb);
-                cudaMemcpyAsync(d.d_emb, d.h_emb, (size_t)Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream);
-                dense_mtp_build_eh(d.d_emb, (const float *)ML.nextn_enorm.dev,
-                                   d.d_res_hc + (size_t)t * Q4_HC_DIM,
-                                   (const float *)ML.nextn_hnorm.dev, hnorm_full, d.d_mtp_eh_in, d.stream);
-                dense_quant_q8_1(d.d_mtp_eh_in, d.d_xq8, 2 * Q4_N_EMBD, Q4_HC, d.stream);
-                dense_gemv(ML.nextn_eh_proj, d.d_mtp_eh_in, d.d_xq8, d.d_mtp_res_hc, Q4_HC, d.stream);
-                dense_hc_mix(d.d_mtp_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
-                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, 1, d.stream, d.d_xq8);
-                dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, 1, d.stream);
-                dense_gemv(ML.attn_k, d.d_cur, d.d_xq8, d.d_kcur, 1, d.stream);
-                dense_gemv(ML.attn_v, d.d_cur, d.d_xq8, d.d_vcur, 1, d.stream);
-                dense_gemv(ML.attn_q, d.d_cur, d.d_xq8, d.d_qfull, 1, d.stream);
-                attn_prep_rope_kv(d.d_qfull, d.d_kcur, d.d_vcur,
-                                  (const float *)ML.attn_q_norm.dev, (const float *)ML.attn_k_norm.dev,
-                                  d.d_q, d.d_gate,
-                                  d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
-                                  d.cfg.kv_mode, p, 1, Q4_MTP_LAYER, d.stream);
+                const int slot = d.mtp_stage_slot;
+                d.mtp_stage_slot = (slot + 1) % Impl::MTP_WARM_SLOTS;
+                if (d.mtp_stage_pending[slot]) {
+                    cudaEventSynchronize(d.ev_mtp_stage[slot]);
+                }
+                float *h_stage = d.h_mtp_stage[slot];
+                for (int t = 0; t < T_mtp; ++t) {
+                    const int32_t next_tok = tokens[off + t + 1];
+                    host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                                     d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
+                                     h_stage + (size_t)t * Q4_N_EMBD);
+                }
+                cudaMemcpyAsync(d.d_emb, h_stage, (size_t)T_mtp * Q4_N_EMBD * sizeof(float),
+                                cudaMemcpyHostToDevice, d.stream);
+                cudaEventRecord(d.ev_mtp_stage[slot], d.stream);
+                d.mtp_stage_pending[slot] = true;
+                dense_mtp_build_eh_batch(d.d_emb, (const float *)ML.nextn_enorm.dev,
+                                         d.d_res_hc,
+                                         (const float *)ML.nextn_hnorm.dev, hnorm_full,
+                                         d.d_mtp_warm_eh_in, T_mtp, d.stream);
+                dense_quant_q8_1(d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8, 2 * Q4_N_EMBD, T_mtp * Q4_HC, d.stream);
+                dense_gemv(ML.nextn_eh_proj, d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8,
+                           d.d_mtp_warm_res_hc, T_mtp * Q4_HC, d.stream);
+                dense_hc_mix(d.d_mtp_warm_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
+                             d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject,
+                             1, T_mtp, d.stream, d.d_xq8);
+                dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T_mtp, d.stream);
+                dense_gemv(ML.attn_k, d.d_cur, d.d_xq8, d.d_kcur, T_mtp, d.stream);
+                dense_gemv(ML.attn_v, d.d_cur, d.d_xq8, d.d_vcur, T_mtp, d.stream);
+                attn_prep_rope_kv_only(d.d_kcur, d.d_vcur,
+                                       (const float *)ML.attn_k_norm.dev,
+                                       d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
+                                       d.cfg.kv_mode, p0, T_mtp, Q4_MTP_LAYER, d.stream);
                 qsa_indexer_append_only(d.d_cur, ML.ix_k_proj,
                                         (const float *)ML.ix_k_norm.dev,
                                         d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
-                                        d.d_ix_scores, p, 1, d.stream);
+                                        d.d_ix_scores, p0, T_mtp, d.stream);
             }
-            cudaStreamSynchronize(d.stream);
         }
-        last_am = am[T - 1];
+        if (am_ptr) last_am = am[T - 1];
         off += T;
     }
     d.check_cuda("prefill");

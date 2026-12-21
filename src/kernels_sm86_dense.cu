@@ -1653,10 +1653,13 @@ __global__ void k_dense_mtp_enorm_repeat(
     float * __restrict__ eh_in,
     float eps
 ) {
+    const int t = blockIdx.y;
+    const float *te = tok_embd + static_cast<size_t>(t) * Q4_N_EMBD;
+    float *eh = eh_in + static_cast<size_t>(t) * Q4_HC * (2 * Q4_N_EMBD);
     __shared__ float s_sum[256];
     float ss = 0.0f;
     for (int i = threadIdx.x; i < Q4_N_EMBD; i += blockDim.x) {
-        const float v = tok_embd[i];
+        const float v = te[i];
         ss += v * v;
     }
     s_sum[threadIdx.x] = ss;
@@ -1667,10 +1670,10 @@ __global__ void k_dense_mtp_enorm_repeat(
     }
     const float inv = rsqrtf(s_sum[0] * (1.0f / static_cast<float>(Q4_N_EMBD)) + eps);
     for (int i = threadIdx.x; i < Q4_N_EMBD; i += blockDim.x) {
-        const float val = tok_embd[i] * inv * enorm_w[i];
+        const float val = te[i] * inv * enorm_w[i];
         #pragma unroll
         for (int s = 0; s < Q4_HC; ++s) {
-            eh_in[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + i] = val;
+            eh[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + i] = val;
         }
     }
 }
@@ -1682,11 +1685,14 @@ __global__ void k_dense_mtp_hnorm_concat(
     int hnorm_full_hc,
     float eps
 ) {
+    const int t = blockIdx.y;
+    const float *rh = res_hc + static_cast<size_t>(t) * Q4_HC_DIM;
+    float *eh = eh_in + static_cast<size_t>(t) * Q4_HC * (2 * Q4_N_EMBD);
     __shared__ float s_sum[256];
     if (hnorm_full_hc) {
         float ss = 0.0f;
         for (int i = threadIdx.x; i < Q4_HC_DIM; i += blockDim.x) {
-            const float v = res_hc[i];
+            const float v = rh[i];
             ss += v * v;
         }
         s_sum[threadIdx.x] = ss;
@@ -1699,12 +1705,12 @@ __global__ void k_dense_mtp_hnorm_concat(
         for (int i = threadIdx.x; i < Q4_HC_DIM; i += blockDim.x) {
             const int s = i / Q4_N_EMBD;
             const int d = i % Q4_N_EMBD;
-            eh_in[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + Q4_N_EMBD + d] =
-                res_hc[i] * inv * hnorm_w[i];
+            eh[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + Q4_N_EMBD + d] =
+                rh[i] * inv * hnorm_w[i];
         }
     } else {
         const int s = blockIdx.x;
-        const float *x = res_hc + static_cast<size_t>(s) * Q4_N_EMBD;
+        const float *x = rh + static_cast<size_t>(s) * Q4_N_EMBD;
         float ss = 0.0f;
         for (int i = threadIdx.x; i < Q4_N_EMBD; i += blockDim.x) {
             const float v = x[i];
@@ -1718,7 +1724,7 @@ __global__ void k_dense_mtp_hnorm_concat(
         }
         const float inv = rsqrtf(s_sum[0] * (1.0f / static_cast<float>(Q4_N_EMBD)) + eps);
         for (int i = threadIdx.x; i < Q4_N_EMBD; i += blockDim.x) {
-            eh_in[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + Q4_N_EMBD + i] =
+            eh[static_cast<size_t>(s) * (2 * Q4_N_EMBD) + Q4_N_EMBD + i] =
                 x[i] * inv * hnorm_w[i];
         }
     }
@@ -2155,8 +2161,22 @@ void dense_mtp_build_eh(
     float *d_eh_in,
     cudaStream_t s
 ) {
-    k_dense_mtp_enorm_repeat<<<1, 256, 0, s>>>(d_tok_emb, d_enorm, d_eh_in, Q4_RMS_EPS);
-    k_dense_mtp_hnorm_concat<<<hnorm_full_hc ? 1 : Q4_HC, 256, 0, s>>>(
+    dense_mtp_build_eh_batch(d_tok_emb, d_enorm, d_res_hc, d_hnorm, hnorm_full_hc, d_eh_in, 1, s);
+}
+
+void dense_mtp_build_eh_batch(
+    const float *d_tok_emb,
+    const float *d_enorm,
+    const float *d_res_hc,
+    const float *d_hnorm,
+    int hnorm_full_hc,
+    float *d_eh_in,
+    int T,
+    cudaStream_t s
+) {
+    if (T <= 0) return;
+    k_dense_mtp_enorm_repeat<<<dim3(1, T), 256, 0, s>>>(d_tok_emb, d_enorm, d_eh_in, Q4_RMS_EPS);
+    k_dense_mtp_hnorm_concat<<<dim3(hnorm_full_hc ? 1 : Q4_HC, T), 256, 0, s>>>(
         d_res_hc, d_hnorm, d_eh_in, hnorm_full_hc, Q4_RMS_EPS);
 }
 
