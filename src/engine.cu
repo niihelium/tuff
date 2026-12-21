@@ -180,9 +180,13 @@ struct LeanLabEngine::Impl {
     };
     VerifyMailbox  *h_mb = nullptr;
     VerifyMailbox  *d_mb = nullptr;
-    cudaGraphExec_t g_verify[Q4_MAX_VERIFY_T + 1]{};
-    bool            g_verify_warm[Q4_MAX_VERIFY_T + 1]{};
-    bool            g_verify_fail[Q4_MAX_VERIFY_T + 1]{};
+    // Two graph slots per T: head-in-graph (greedy argmax) and no-head (prefill chunks / sampled logits).
+    cudaGraphExec_t g_verify_head[Q4_MAX_VERIFY_T + 1]{};
+    cudaGraphExec_t g_verify_nohead[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_head_warm[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_nohead_warm[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_head_fail[Q4_MAX_VERIFY_T + 1]{};
+    bool            g_verify_nohead_fail[Q4_MAX_VERIFY_T + 1]{};
     bool            layer_needs_q80[Q4_N_LAYERS]{};
 
     // Graphed MTP blk.40 state (requires cache.mtp_pinned())
@@ -878,9 +882,10 @@ void LeanLabEngine::shutdown() {
         if (d.h_pcie_stage[i]) { cudaFreeHost(d.h_pcie_stage[i]); d.h_pcie_stage[i] = nullptr; }
     }
     for (int t = 1; t <= Q4_MAX_VERIFY_T; ++t) {
-        if (d.g_verify[t]) { cudaGraphExecDestroy(d.g_verify[t]); d.g_verify[t] = nullptr; }
-        d.g_verify_warm[t] = false;
-        d.g_verify_fail[t] = false;
+        if (d.g_verify_head[t])   { cudaGraphExecDestroy(d.g_verify_head[t]);   d.g_verify_head[t] = nullptr; }
+        if (d.g_verify_nohead[t]) { cudaGraphExecDestroy(d.g_verify_nohead[t]); d.g_verify_nohead[t] = nullptr; }
+        d.g_verify_head_warm[t] = d.g_verify_nohead_warm[t] = false;
+        d.g_verify_head_fail[t] = d.g_verify_nohead_fail[t] = false;
     }
     for (int il = 0; il < Q4_N_LAYERS; ++il) {
         for (int t = 0; t <= Q4_MAX_VERIFY_T; ++t) {
@@ -1012,12 +1017,20 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
     // Guarantee any async expert admissions queued in the previous tick are visible on d.stream
     if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
 
+    // Head-in-graph slot is used for greedy decode and the final prefill chunk (argmax only).
+    // Sampled/speculative paths (logits_out != nullptr) use the no-head slot + post-done head.
+    const bool head_in_graph = (argmax_out != nullptr && logits_out == nullptr);
+    const bool graph_fail = head_in_graph ? d.g_verify_head_fail[T] : d.g_verify_nohead_fail[T];
+
     // Phase 1.5: Whole-model verify CUDA Graph + mapped zero-copy doorbell
-    if (d.cfg.use_graph && d.cfg.use_doorbell && d.h_mb && d.d_mb && !hooks && !d.g_verify_fail[T]) {
-        if (!d.g_verify_warm[T]) {
-            d.g_verify_warm[T] = true; // warm up lazy smem attrs / kernels eagerly once
+    if (d.cfg.use_graph && d.cfg.use_doorbell && d.h_mb && d.d_mb && !hooks && !graph_fail) {
+        cudaGraphExec_t &gexec = head_in_graph ? d.g_verify_head[T] : d.g_verify_nohead[T];
+        bool &gwarm = head_in_graph ? d.g_verify_head_warm[T] : d.g_verify_nohead_warm[T];
+        bool &gfail = head_in_graph ? d.g_verify_head_fail[T] : d.g_verify_nohead_fail[T];
+        if (!gwarm) {
+            gwarm = true; // warm up lazy smem attrs / kernels eagerly once
         } else {
-            if (!d.g_verify[T]) {
+            if (!gexec) {
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                     auto *dm = d.d_mb;
@@ -1168,25 +1181,39 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                             dense_hc_combine(d.d_res_hc, d.d_block_out, d.d_inject, T, d.stream);
                         }
                     }
+                    if (head_in_graph) {
+                        if (d.cfg.use_hc_fuse) {
+                            dense_hc_mix_prenorm(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                                                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+                        } else {
+                            dense_hc_mix(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
+                                         d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
+                        }
+                        dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+                        dense_gemv(d.out_weight, d.d_cur, d.d_xq8, d.d_logits, T, d.stream);
+                        dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, T, Q4_VOCAB, d.stream);
+                        cudaMemcpyAsync(dm->argmax, d.d_best_tok, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+                    }
                     dense_ring_doorbell(&dm->done_flag, 1, d.stream);
 
                     cudaError_t ee = cudaStreamEndCapture(d.stream, &graph);
-                    if (ee == cudaSuccess && graph && cudaGraphInstantiate(&d.g_verify[T], graph, 0) == cudaSuccess) {
+                    if (ee == cudaSuccess && graph && cudaGraphInstantiate(&gexec, graph, 0) == cudaSuccess) {
                         cudaGraphDestroy(graph);
                     } else {
                         if (graph) cudaGraphDestroy(graph);
                         (void)cudaGetLastError();
-                        d.g_verify[T] = nullptr;
-                        d.g_verify_fail[T] = true;
-                        fprintf(stderr, "[leanlab] g_verify[%d] capture failed; using per-layer fallback\n", T);
+                        gexec = nullptr;
+                        gfail = true;
+                        fprintf(stderr, "[leanlab] g_verify_%s[%d] capture failed; using per-layer fallback\n",
+                                head_in_graph ? "head" : "nohead", T);
                     }
                 } else {
                     (void)cudaGetLastError();
-                    d.g_verify_fail[T] = true;
+                    gfail = true;
                 }
             }
 
-            if (d.g_verify[T]) {
+            if (gexec) {
                 d.last_verify_T = T;
                 for (int t = 0; t < T; ++t) {
                     d.tok_hist[pos0 + t] = tokens[t];
@@ -1206,7 +1233,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                 std::atomic_thread_fence(std::memory_order_release);
                 if (d.cfg.prof) d.prof_calls++;
 
-                cudaGraphLaunch(d.g_verify[T], d.stream);
+                cudaGraphLaunch(gexec, d.stream);
 
                 auto spin_wait = [&](volatile int *flag, int val) -> bool {
                     double ts0 = now_ms();
@@ -1373,7 +1400,12 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                     d.check_cuda("forward_verify_graph_done");
                     return false;
                 }
-                if (argmax_out || logits_out) {
+                if (head_in_graph) {
+                    // argmax was copied into dm->argmax inside the graph before the done doorbell.
+                    if (argmax_out) {
+                        for (int t = 0; t < T; ++t) argmax_out[t] = d.h_mb->argmax[t];
+                    }
+                } else if (argmax_out || logits_out) {
                     if (d.cfg.use_hc_fuse) {
                         dense_hc_mix_prenorm(d.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
                                              d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 0, T, d.stream, d.d_xq8);
