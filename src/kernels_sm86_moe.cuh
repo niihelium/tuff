@@ -20,6 +20,9 @@ void moe_launch_quant_q8_1(
 // and deterministic weighted down accumulation into d_block_out [T * Q4_N_EMBD]
 // for all unique hit experts of a verify window (T in 1..Q4_MAX_VERIFY_T).
 // Supports QT_Q3_K, QT_Q2_K, QT_Q2_0 (planar SoA) and QT_Q4_K, QT_Q5_K (raw 16B-aligned).
+// When down_qtype consumes Q8_1 activations, quantization is fused into the GU
+// epilogue (32 rows/CTA) and d_act_q8 is written directly with no d_act round-trip;
+// d_act remains the FP32 path for QT_Q4_K/QT_Q5_K down projections.
 void moe_launch_grouped_hits(
     const LayerExpDescGPU &desc,
     const uint8_t *const *d_gu_ptrs,   // [n_uniq]
