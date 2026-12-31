@@ -1,4 +1,5 @@
 #include "dory2_gemv.cuh"
+#include "core/quant/block_layouts.cuh"
 #include <cuda_fp16.h>
 
 namespace leanlab {
@@ -10,13 +11,16 @@ namespace {
 // Both kernels sum in one fixed order, so their results match bit for bit:
 //   block = (P0 + P1) + (P2 + P3), P = two 32-value terms; y = (G0 + G1) + (G2 + G3), Gg = blocks k % 4 == g.
 
-template <int F> constexpr int BLK = F == 4 ? 144 : F == 5 ? 176 : 210;
+template <int F> constexpr int BLK = F == 4 ? static_cast<int>(sizeof(quant::BlkQ4_K))
+                                          : F == 5 ? static_cast<int>(sizeof(quant::BlkQ5_K))
+                                                   : static_cast<int>(sizeof(quant::BlkQ6_K));
 
-__device__ __forceinline__ float d_half(uint32_t h) { return __half2float(__ushort_as_half(static_cast<unsigned short>(h))); }
+__device__ __forceinline__ float d_half(uint32_t h) {
+    return quant::fp16_to_float(static_cast<uint16_t>(h));
+}
 
 __device__ __forceinline__ uint32_t d_ld32_2b(const uint8_t *p) {
-    const uint16_t *h = reinterpret_cast<const uint16_t *>(p);
-    return __ldcs(h) | (static_cast<uint32_t>(__ldcs(h + 1)) << 16);
+    return static_cast<uint32_t>(quant::load_i32_2b_cs(p));
 }
 
 template <int F>

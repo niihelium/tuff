@@ -29,7 +29,21 @@ namespace {
 constexpr int kQK2_0 = 64;
 constexpr int kQK8_0 = 32;
 constexpr int kQK_K  = 256;
-constexpr int kMaxPairs = Q4_MAX_VERIFY_T * Q4_K_USED; // 96
+// Compile-time scratch capacity bounds; the active MoESpec is validated against
+// these at init() and drives all runtime dimensions.
+constexpr int kMaxMoEEmbd = 2048;
+constexpr int kMaxMoEInter = 2048;
+constexpr int kMaxMoEExperts = 256;
+constexpr int kMaxMoEVerifyT = 12;
+constexpr int kMaxMoETopK = 8;
+constexpr int kMaxMoEPfChunk = 512;
+constexpr int kMaxPairs = kMaxMoEVerifyT * kMaxMoETopK; // 96
+constexpr int kPfMaxNb = kMaxMoEEmbd / kQK_K;
+static_assert(kMaxMoEEmbd % kQK8_0 == 0, "kMaxMoEEmbd must be a multiple of 32");
+static_assert(kMaxMoEInter % kQK8_0 == 0, "kMaxMoEInter must be a multiple of 32");
+static_assert(kMaxMoEEmbd % kQK_K == 0, "kMaxMoEEmbd must be a multiple of 256");
+static_assert(kMaxMoEInter % kQK_K == 0, "kMaxMoEInter must be a multiple of 256");
+static_assert(kPfMaxNb >= 1, "kPfMaxNb must be positive");
 constexpr int kMaxThreads = 8;
 constexpr int kPhysCores[kMaxThreads] = {0, 2, 4, 6, 8, 10, 12, 14};
 
@@ -87,9 +101,9 @@ static_assert(sizeof(block_q8_K) == 292, "block_q8_K == 292 B");
 
 // Pre-decoded Q8_0 activation bundle for fast Q2_0 dot (matches Phase 0 avx2_vec_pre)
 struct Q80Act {
-    block_q8_0 blk[Q4_N_EMBD / kQK8_0];
-    float      df[Q4_N_EMBD / kQK8_0];
-    int16_t    bsum[Q4_N_EMBD / kQK8_0];
+    block_q8_0 blk[kMaxMoEEmbd / kQK8_0];
+    float      df[kMaxMoEEmbd / kQK8_0];
+    int16_t    bsum[kMaxMoEEmbd / kQK8_0];
 };
 
 static inline float fp16_to_fp32(uint16_t h) {
@@ -615,11 +629,12 @@ struct UniqMiss {
     int   expert_id = -1;
     int   nt = 0;
     int   off = 0;
-    int   tok[Q4_MAX_VERIFY_T]{};
-    float w[Q4_MAX_VERIFY_T]{};
+    int   tok[kMaxMoEVerifyT]{};
+    float w[kMaxMoEVerifyT]{};
 };
 
 struct JobCtx {
+    MoESpec                spec{};
     const uint8_t         *layer_base = nullptr;
     LayerExpDescCPU        desc{};
     size_t                 gate_rb = 0;
@@ -632,10 +647,10 @@ struct JobCtx {
     UniqMiss               uniq[kMaxPairs]{};
     const block_q8_K      *x_q8k = nullptr;
     const Q80Act          *x_q80 = nullptr;
-    float                 *acts = nullptr;      // [kMaxPairs * Q4_INTER]
-    block_q8_K            *acts_q8k = nullptr;  // [kMaxPairs * (Q4_INTER / 256)]
+    float                 *acts = nullptr;      // [kMaxPairs * spec.inter]
+    block_q8_K            *acts_q8k = nullptr;  // [kMaxPairs * (spec.inter / 256)]
     Q80Act                *acts_q80 = nullptr;  // [kMaxPairs]
-    float                 *out_accum = nullptr; // [T * Q4_N_EMBD]
+    float                 *out_accum = nullptr; // [T * spec.n_embd]
     int                    gu_chunks_per_exp = 4;
     int                    dn_chunks = 16;
     std::atomic<int>       phase_gu{0};
@@ -645,9 +660,11 @@ struct JobCtx {
 };
 
 static void run_job_worker(JobCtx *c) {
+    const int n_embd = c->spec.n_embd;
+    const int inter = c->spec.inter;
     const int gu_chunks = c->gu_chunks_per_exp;
     const int total_gu = c->n_uniq * gu_chunks;
-    const int gu_rows_per_chunk = (Q4_INTER + gu_chunks - 1) / gu_chunks;
+    const int gu_rows_per_chunk = (inter + gu_chunks - 1) / gu_chunks;
     constexpr int kGuPrefetchRows = 2;
     constexpr int kDnPrefetchRows = 4;
 
@@ -658,7 +675,7 @@ static void run_job_worker(JobCtx *c) {
         const int u = task / gu_chunks;
         const int ch = task % gu_chunks;
         const int r0 = ch * gu_rows_per_chunk;
-        const int r1 = std::min(Q4_INTER, r0 + gu_rows_per_chunk);
+        const int r1 = std::min(inter, r0 + gu_rows_per_chunk);
 
         const UniqMiss &um = c->uniq[u];
         const int nt = um.nt;
@@ -666,15 +683,15 @@ static void run_job_worker(JobCtx *c) {
         const uint8_t *gw = exp_ptr;
         const uint8_t *uw = exp_ptr + c->desc.gate_bytes;
 
-        const block_q8_K *yk[Q4_MAX_VERIFY_T];
-        const Q80Act *y0[Q4_MAX_VERIFY_T];
+        const block_q8_K *yk[kMaxMoEVerifyT];
+        const Q80Act *y0[kMaxMoEVerifyT];
         for (int p = 0; p < nt; ++p) {
-            yk[p] = c->x_q8k + um.tok[p] * (Q4_N_EMBD / kQK_K);
+            yk[p] = c->x_q8k + um.tok[p] * (n_embd / kQK_K);
             y0[p] = &c->x_q80[um.tok[p]];
         }
 
-        float g_out[Q4_MAX_VERIFY_T];
-        float u_out[Q4_MAX_VERIFY_T];
+        float g_out[kMaxMoEVerifyT];
+        float u_out[kMaxMoEVerifyT];
         for (int r = r0; r < r1; ++r) {
             if (r + kGuPrefetchRows < r1) {
                 const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
@@ -685,25 +702,25 @@ static void run_job_worker(JobCtx *c) {
             const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
             for (int p0 = 0; p0 < nt; p0 += 4) {
                 const int nc = std::min(4, nt - p0);
-                dot_row_dispatch(c->desc.gate_qtype, Q4_N_EMBD, g_row,
+                dot_row_dispatch(c->desc.gate_qtype, n_embd, g_row,
                                  yk + p0, y0 + p0, nc, g_out + p0);
-                dot_row_dispatch(c->desc.up_qtype, Q4_N_EMBD, u_row,
+                dot_row_dispatch(c->desc.up_qtype, n_embd, u_row,
                                  yk + p0, y0 + p0, nc, u_out + p0);
             }
             for (int p = 0; p < nt; ++p) {
-                c->acts[static_cast<size_t>(um.off + p) * Q4_INTER + r] = silu_f32(g_out[p]) * u_out[p];
+                c->acts[static_cast<size_t>(um.off + p) * inter + r] = silu_f32(g_out[p]) * u_out[p];
             }
         }
 
         if (c->exp_gu_done[u].fetch_add(1, std::memory_order_acq_rel) + 1 == gu_chunks) {
             for (int p = 0; p < nt; ++p) {
                 const int pidx = um.off + p;
-                const float *ap = c->acts + static_cast<size_t>(pidx) * Q4_INTER;
+                const float *ap = c->acts + static_cast<size_t>(pidx) * inter;
                 if (c->dn_need_q8k) {
-                    quantize_row_q8_K(ap, c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K), Q4_INTER);
+                    quantize_row_q8_K(ap, c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K), inter);
                 }
                 if (c->dn_need_q80) {
-                    quantize_row_q8_0(ap, &c->acts_q80[pidx], Q4_INTER);
+                    quantize_row_q8_0(ap, &c->acts_q80[pidx], inter);
                 }
             }
             c->exp_ready[u].store(1, std::memory_order_release);
@@ -712,14 +729,14 @@ static void run_job_worker(JobCtx *c) {
 
     // Phase B: Down + deterministic accumulation into strictly disjoint [r0, r1) slices
     const int dn_chunks = c->dn_chunks;
-    const int dn_rows_per_chunk = (Q4_N_EMBD + dn_chunks - 1) / dn_chunks;
+    const int dn_rows_per_chunk = (n_embd + dn_chunks - 1) / dn_chunks;
     const size_t dn_off = c->desc.gate_bytes + c->desc.up_bytes;
 
     for (;;) {
         const int ch = c->phase_dn.fetch_add(1, std::memory_order_relaxed);
         if (ch >= dn_chunks) break;
         const int r0 = ch * dn_rows_per_chunk;
-        const int r1 = std::min(Q4_N_EMBD, r0 + dn_rows_per_chunk);
+        const int r1 = std::min(n_embd, r0 + dn_rows_per_chunk);
 
         for (int u = 0; u < c->n_uniq; ++u) {
             while (c->exp_ready[u].load(std::memory_order_acquire) == 0) {
@@ -741,15 +758,15 @@ static void run_job_worker(JobCtx *c) {
                 }
             }
 
-            const block_q8_K *yk[Q4_MAX_VERIFY_T];
-            const Q80Act *y0[Q4_MAX_VERIFY_T];
+            const block_q8_K *yk[kMaxMoEVerifyT];
+            const Q80Act *y0[kMaxMoEVerifyT];
             for (int p = 0; p < nt; ++p) {
                 const int pidx = um.off + p;
-                yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K);
+                yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K);
                 y0[p] = &c->acts_q80[pidx];
             }
 
-            float d_out[Q4_MAX_VERIFY_T];
+            float d_out[kMaxMoEVerifyT];
             for (int r = r0; r < r1; ++r) {
                 if (r + kDnPrefetchRows < r1) {
                     const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
@@ -758,11 +775,11 @@ static void run_job_worker(JobCtx *c) {
                 const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
                 for (int p0 = 0; p0 < nt; p0 += 4) {
                     const int nc = std::min(4, nt - p0);
-                    dot_row_dispatch(c->desc.down_qtype, Q4_INTER, d_row,
+                    dot_row_dispatch(c->desc.down_qtype, inter, d_row,
                                      yk + p0, y0 + p0, nc, d_out + p0);
                 }
                 for (int p = 0; p < nt; ++p) {
-                    c->out_accum[static_cast<size_t>(um.tok[p]) * Q4_N_EMBD + r] += um.w[p] * d_out[p];
+                    c->out_accum[static_cast<size_t>(um.tok[p]) * n_embd + r] += um.w[p] * d_out[p];
                 }
             }
         }
@@ -843,7 +860,7 @@ static inline void unpack_row(const block_q2_K *x, int nb, PfBlk *out) {
 
 // Token t reads activation blocks y + (tok ? tok[t] : t) * nb; out[r * stride + t].
 template <bool Q3, int R>
-static inline void dot_unpacked(const PfBlk (*rows)[Q4_N_EMBD / kQK_K], int nb,
+static inline void dot_unpacked(const PfBlk (*rows)[kPfMaxNb], int nb,
                                 const block_q8_K *y, const int *tok, int nt,
                                 float *__restrict out, int stride) {
     const __m256i sign = _mm256_set1_epi8(-128);
@@ -889,7 +906,7 @@ template <bool Q3, class Block>
 static inline void dot_tile_unpacked(int nb, const uint8_t *row, size_t rb, int nr,
                                      const block_q8_K *y, const int *tok, int nt,
                                      float *out, int stride) {
-    PfBlk rows[kPfRows][Q4_N_EMBD / kQK_K];
+    PfBlk rows[kPfRows][kPfMaxNb];
     for (int r = 0; r < nr; ++r) {
         unpack_row(reinterpret_cast<const Block *>(row + r * rb), nb, rows[r]);
     }
@@ -906,11 +923,12 @@ static inline void dot_tile_unpacked(int nb, const uint8_t *row, size_t rb, int 
 static inline void dot_tile(uint32_t qt, int n, const uint8_t *row, size_t rb, int nr,
                             const block_q8_K *y, const Q80Act *yq0, const int *tok, int nt,
                             float *out, int stride) {
-    if (nt >= kPfMinNt && qt == QT_Q3_K) {
+    const int nb = n / kQK_K;
+    if (nt >= kPfMinNt && nb <= kPfMaxNb && qt == QT_Q3_K) {
         dot_tile_unpacked<true, block_q3_K>(n / kQK_K, row, rb, nr, y, tok, nt, out, stride);
         return;
     }
-    if (nt >= kPfMinNt && qt == QT_Q2_K) {
+    if (nt >= kPfMinNt && nb <= kPfMaxNb && qt == QT_Q2_K) {
         dot_tile_unpacked<false, block_q2_K>(n / kQK_K, row, rb, nr, y, tok, nt, out, stride);
         return;
     }
@@ -935,7 +953,7 @@ static inline void dot_tile(uint32_t qt, int n, const uint8_t *row, size_t rb, i
 // Kept separate from the decode JobCtx/run_job_worker path above so the decode
 // path stays byte-for-byte identical.
 // -----------------------------------------------------------------------------
-constexpr int kPfMaxPairs = Q4_PF_MAX_CHUNK * Q4_K_USED;
+constexpr int kPfMaxPairs = kMaxMoEPfChunk * kMaxMoETopK;
 
 struct PrefillUniq {
     int expert_id = -1;
@@ -944,6 +962,7 @@ struct PrefillUniq {
 };
 
 struct PrefillJobCtx {
+    MoESpec                spec{};
     const uint8_t         *layer_base = nullptr;
     LayerExpDescCPU        desc{};
     size_t                 gate_rb = 0;
@@ -954,27 +973,29 @@ struct PrefillJobCtx {
     int                    total_pairs = 0;
     bool                   dn_need_q8k = false;
     bool                   dn_need_q80 = false;
-    PrefillUniq            uniq[Q4_N_EXPERTS]{};
+    PrefillUniq            uniq[kMaxMoEExperts]{};
     int                   *pair_tok = nullptr;  // [total_pairs]
     float                 *pair_w = nullptr;    // [total_pairs]
     const block_q8_K      *x_q8k = nullptr;
     const Q80Act          *x_q80 = nullptr;
-    float                 *acts = nullptr;      // [kPfMaxPairs * Q4_INTER]
-    block_q8_K            *acts_q8k = nullptr;  // [kPfMaxPairs * (Q4_INTER / 256)]
+    float                 *acts = nullptr;      // [kPfMaxPairs * spec.inter]
+    block_q8_K            *acts_q8k = nullptr;  // [kPfMaxPairs * (spec.inter / 256)]
     Q80Act                *acts_q80 = nullptr;  // [kPfMaxPairs]
-    float                 *out_accum = nullptr; // [T * Q4_N_EMBD]
+    float                 *out_accum = nullptr; // [T * spec.n_embd]
     int                    gu_chunks_per_exp = 4;
     int                    dn_chunks = 32;
     std::atomic<int>       phase_gu{0};
     std::atomic<int>       phase_dn{0};
-    std::atomic<int>       exp_gu_done[Q4_N_EXPERTS]{};
-    std::atomic<int>       exp_ready[Q4_N_EXPERTS]{};
+    std::atomic<int>       exp_gu_done[kMaxMoEExperts]{};
+    std::atomic<int>       exp_ready[kMaxMoEExperts]{};
 };
 
 static void run_prefill_worker(PrefillJobCtx *c) {
+    const int n_embd = c->spec.n_embd;
+    const int inter = c->spec.inter;
     const int gu_chunks = c->gu_chunks_per_exp;
     const int total_gu = c->n_uniq * gu_chunks;
-    const int gu_rows_per_chunk = (Q4_INTER + gu_chunks - 1) / gu_chunks;
+    const int gu_rows_per_chunk = (inter + gu_chunks - 1) / gu_chunks;
     constexpr int kPfTokTile = 128; // bounds the stack buffers; 128 tokens of y stay in L2
     constexpr int kDnPrefetchRows = 4;
 
@@ -985,7 +1006,7 @@ static void run_prefill_worker(PrefillJobCtx *c) {
         const int u = task / gu_chunks;
         const int ch = task % gu_chunks;
         const int r0 = ch * gu_rows_per_chunk;
-        const int r1 = std::min(Q4_INTER, r0 + gu_rows_per_chunk);
+        const int r1 = std::min(inter, r0 + gu_rows_per_chunk);
 
         const PrefillUniq &um = c->uniq[u];
         const int nt = um.nt;
@@ -1004,13 +1025,13 @@ static void run_prefill_worker(PrefillJobCtx *c) {
                 }
                 float g_out[kPfRows][kPfTokTile];
                 float u_out[kPfRows][kPfTokTile];
-                dot_tile(c->desc.gate_qtype, Q4_N_EMBD, gw + static_cast<size_t>(r) * c->gate_rb,
+                dot_tile(c->desc.gate_qtype, n_embd, gw + static_cast<size_t>(r) * c->gate_rb,
                          c->gate_rb, nr, c->x_q8k, c->x_q80, tok, nc, g_out[0], kPfTokTile);
-                dot_tile(c->desc.up_qtype, Q4_N_EMBD, uw + static_cast<size_t>(r) * c->up_rb,
+                dot_tile(c->desc.up_qtype, n_embd, uw + static_cast<size_t>(r) * c->up_rb,
                          c->up_rb, nr, c->x_q8k, c->x_q80, tok, nc, u_out[0], kPfTokTile);
                 for (int k = 0; k < nr; ++k) {
                     for (int p = 0; p < nc; ++p) {
-                        c->acts[static_cast<size_t>(um.off + p0 + p) * Q4_INTER + r + k] =
+                        c->acts[static_cast<size_t>(um.off + p0 + p) * inter + r + k] =
                             silu_f32(g_out[k][p]) * u_out[k][p];
                     }
                 }
@@ -1020,12 +1041,12 @@ static void run_prefill_worker(PrefillJobCtx *c) {
         if (c->exp_gu_done[u].fetch_add(1, std::memory_order_acq_rel) + 1 == gu_chunks) {
             for (int p = 0; p < nt; ++p) {
                 const int pidx = um.off + p;
-                const float *ap = c->acts + static_cast<size_t>(pidx) * Q4_INTER;
+                const float *ap = c->acts + static_cast<size_t>(pidx) * inter;
                 if (c->dn_need_q8k) {
-                    quantize_row_q8_K(ap, c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K), Q4_INTER);
+                    quantize_row_q8_K(ap, c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K), inter);
                 }
                 if (c->dn_need_q80) {
-                    quantize_row_q8_0(ap, &c->acts_q80[pidx], Q4_INTER);
+                    quantize_row_q8_0(ap, &c->acts_q80[pidx], inter);
                 }
             }
             c->exp_ready[u].store(1, std::memory_order_release);
@@ -1034,14 +1055,14 @@ static void run_prefill_worker(PrefillJobCtx *c) {
 
     // Phase B: Down + deterministic weighted accumulation into strictly disjoint row slices
     const int dn_chunks = c->dn_chunks;
-    const int dn_rows_per_chunk = (Q4_N_EMBD + dn_chunks - 1) / dn_chunks;
+    const int dn_rows_per_chunk = (n_embd + dn_chunks - 1) / dn_chunks;
     const size_t dn_off = c->desc.gate_bytes + c->desc.up_bytes;
 
     for (;;) {
         const int ch = c->phase_dn.fetch_add(1, std::memory_order_relaxed);
         if (ch >= dn_chunks) break;
         const int r0 = ch * dn_rows_per_chunk;
-        const int r1 = std::min(Q4_N_EMBD, r0 + dn_rows_per_chunk);
+        const int r1 = std::min(n_embd, r0 + dn_rows_per_chunk);
 
         for (int u = 0; u < c->n_uniq; ++u) {
             while (c->exp_ready[u].load(std::memory_order_acquire) == 0) {
@@ -1071,14 +1092,14 @@ static void run_prefill_worker(PrefillJobCtx *c) {
                         prefetch_row_t0(dw + static_cast<size_t>(k) * c->down_rb, c->down_rb);
                     }
                     float d_out[kPfRows][kPfTokTile];
-                    dot_tile(c->desc.down_qtype, Q4_INTER, dw + static_cast<size_t>(r) * c->down_rb,
+                    dot_tile(c->desc.down_qtype, inter, dw + static_cast<size_t>(r) * c->down_rb,
                              c->down_rb, nr,
-                             c->acts_q8k + static_cast<size_t>(pidx0) * (Q4_INTER / kQK_K),
+                             c->acts_q8k + static_cast<size_t>(pidx0) * (inter / kQK_K),
                              c->acts_q80 + pidx0, nullptr, nc, d_out[0], kPfTokTile);
                     for (int p = 0; p < nc; ++p) {
                         const int tok = c->pair_tok[pidx0 + p];
                         for (int k = 0; k < nr; ++k) {
-                            c->out_accum[static_cast<size_t>(tok) * Q4_N_EMBD + r + k] +=
+                            c->out_accum[static_cast<size_t>(tok) * n_embd + r + k] +=
                                 c->pair_w[pidx0 + p] * d_out[k][p];
                         }
                     }
@@ -1092,6 +1113,7 @@ static void run_prefill_worker(PrefillJobCtx *c) {
 
 struct CpuMissPool::Impl {
     int n_threads = 1;
+    MoESpec spec{};
     std::vector<std::thread> workers;
 
     std::mutex mu;
@@ -1103,10 +1125,10 @@ struct CpuMissPool::Impl {
     JobCtx *active_job = nullptr;
 
     // Heap-allocated 64B-aligned scratch buffers reused across calls
-    alignas(64) block_q8_K x_q8k[Q4_MAX_VERIFY_T * (Q4_N_EMBD / kQK_K)]{};
-    alignas(64) Q80Act     x_q80[Q4_MAX_VERIFY_T]{};
-    alignas(64) float      acts[kMaxPairs * Q4_INTER]{};
-    alignas(64) block_q8_K acts_q8k[kMaxPairs * (Q4_INTER / kQK_K)]{};
+    alignas(64) block_q8_K x_q8k[kMaxMoEVerifyT * (kMaxMoEEmbd / kQK_K)]{};
+    alignas(64) Q80Act     x_q80[kMaxMoEVerifyT]{};
+    alignas(64) float      acts[kMaxPairs * kMaxMoEInter]{};
+    alignas(64) block_q8_K acts_q8k[kMaxPairs * (kMaxMoEInter / kQK_K)]{};
     alignas(64) Q80Act     acts_q80[kMaxPairs]{};
     JobCtx job{};
 
@@ -1118,8 +1140,8 @@ struct CpuMissPool::Impl {
     std::vector<Q80Act>     pf_acts_q80;
     std::vector<int>        pf_pair_tok;
     std::vector<float>      pf_pair_w;
-    int                     pf_exp_slot[Q4_N_EXPERTS]{};
-    int                     pf_exp_fill[Q4_N_EXPERTS]{};
+    int                     pf_exp_slot[kMaxMoEExperts]{};
+    int                     pf_exp_fill[kMaxMoEExperts]{};
     PrefillJobCtx           pf_job{};
     std::atomic<int>        job_kind{0};
 
@@ -1218,8 +1240,9 @@ struct CpuMissPool::Impl {
         const int *miss_ids,
         const float *miss_w,
         float *out_accum) {
-        if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
-        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        const MoESpec &spec = this->spec;
+        if (!out_accum || T <= 0 || T > spec.max_verify_t) return;
+        std::memset(out_accum, 0, static_cast<size_t>(T) * spec.n_embd * sizeof(float));
         if (!base || (!x_host && !x_q8k_pre) || !miss_ids || !miss_w) return;
         if (layer < 0 || layer >= static_cast<int>(hdr.n_layers)) return;
 
@@ -1237,10 +1260,10 @@ struct CpuMissPool::Impl {
         int total_pairs = 0;
 
         for (int t = 0; t < T; ++t) {
-            for (int k = 0; k < Q4_K_USED; ++k) {
-                const int eid = miss_ids[t * Q4_K_USED + k];
+            for (int k = 0; k < spec.top_k; ++k) {
+                const int eid = miss_ids[t * spec.top_k + k];
                 if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
-                const float w = miss_w[t * Q4_K_USED + k];
+                const float w = miss_w[t * spec.top_k + k];
 
                 int found = -1;
                 for (int u = 0; u < job.n_uniq; ++u) {
@@ -1282,25 +1305,26 @@ struct CpuMissPool::Impl {
             job.x_q8k = x_q8k_pre;
         } else {
             for (int t = 0; t < T; ++t) {
-                const float *xt = x_host + static_cast<size_t>(t) * Q4_N_EMBD;
+                const float *xt = x_host + static_cast<size_t>(t) * spec.n_embd;
                 if (gu_need_q8k) {
-                    quantize_row_q8_K(xt, x_q8k + t * (Q4_N_EMBD / kQK_K), Q4_N_EMBD);
+                    quantize_row_q8_K(xt, x_q8k + t * (spec.n_embd / kQK_K), spec.n_embd);
                 }
             }
             job.x_q8k = x_q8k;
         }
         if (gu_need_q80) {
             for (int t = 0; t < T; ++t) {
-                const float *xt = x_host + static_cast<size_t>(t) * Q4_N_EMBD;
-                quantize_row_q8_0(xt, &x_q80[t], Q4_N_EMBD);
+                const float *xt = x_host + static_cast<size_t>(t) * spec.n_embd;
+                quantize_row_q8_0(xt, &x_q80[t], spec.n_embd);
             }
         }
 
         job.layer_base = base + d.file_offset;
         job.desc = d;
-        job.gate_rb = q4_ggml_row_bytes(d.gate_qtype, Q4_N_EMBD);
-        job.up_rb   = q4_ggml_row_bytes(d.up_qtype, Q4_N_EMBD);
-        job.down_rb = q4_ggml_row_bytes(d.down_qtype, Q4_INTER);
+        job.spec = spec;
+        job.gate_rb = q4_ggml_row_bytes(d.gate_qtype, spec.n_embd);
+        job.up_rb   = q4_ggml_row_bytes(d.up_qtype, spec.n_embd);
+        job.down_rb = q4_ggml_row_bytes(d.down_qtype, spec.inter);
         job.T = T;
         job.x_q80 = x_q80;
         job.acts = acts;
@@ -1329,8 +1353,9 @@ struct CpuMissPool::Impl {
         const int *miss_ids,
         const float *miss_w,
         float *out_accum) {
-        if (!out_accum || T <= 0 || T > Q4_PF_MAX_CHUNK) return;
-        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        const MoESpec &spec = this->spec;
+        if (!out_accum || T <= 0 || T > spec.max_pf_chunk) return;
+        std::memset(out_accum, 0, static_cast<size_t>(T) * spec.n_embd * sizeof(float));
         if (!base || (!x_host && !x_q8k_pre) || !miss_ids || !miss_w) return;
         if (layer < 0 || layer >= static_cast<int>(hdr.n_layers)) return;
 
@@ -1345,19 +1370,19 @@ struct CpuMissPool::Impl {
         }
 
         // Lazily size host scratch for the max supported prefill chunk.
-        const size_t maxT = static_cast<size_t>(Q4_PF_MAX_CHUNK);
+        const size_t maxT = static_cast<size_t>(spec.max_pf_chunk);
         const size_t maxPairs = static_cast<size_t>(kPfMaxPairs);
-        if (pf_x_q8k.size() < maxT * (Q4_N_EMBD / kQK_K))
-            pf_x_q8k.resize(maxT * (Q4_N_EMBD / kQK_K));
+        if (pf_x_q8k.size() < maxT * (spec.n_embd / kQK_K))
+            pf_x_q8k.resize(maxT * (spec.n_embd / kQK_K));
         if (pf_x_q80.size() < maxT) pf_x_q80.resize(maxT);
-        if (pf_acts.size() < maxPairs * Q4_INTER) pf_acts.resize(maxPairs * Q4_INTER);
-        if (pf_acts_q8k.size() < maxPairs * (Q4_INTER / kQK_K))
-            pf_acts_q8k.resize(maxPairs * (Q4_INTER / kQK_K));
+        if (pf_acts.size() < maxPairs * spec.inter) pf_acts.resize(maxPairs * spec.inter);
+        if (pf_acts_q8k.size() < maxPairs * (spec.inter / kQK_K))
+            pf_acts_q8k.resize(maxPairs * (spec.inter / kQK_K));
         if (pf_acts_q80.size() < maxPairs) pf_acts_q80.resize(maxPairs);
         if (pf_pair_tok.size() < maxPairs) pf_pair_tok.resize(maxPairs);
         if (pf_pair_w.size() < maxPairs) pf_pair_w.resize(maxPairs);
 
-        for (int e = 0; e < Q4_N_EXPERTS; ++e) { pf_exp_slot[e] = -1; pf_exp_fill[e] = 0; }
+        for (int e = 0; e < spec.n_experts; ++e) { pf_exp_slot[e] = -1; pf_exp_fill[e] = 0; }
 
         PrefillJobCtx &j = pf_job;
         j.n_uniq = 0;
@@ -1365,8 +1390,8 @@ struct CpuMissPool::Impl {
 
         // Pass 1: map unique missing experts (first-appearance order) and count pairs.
         for (int t = 0; t < T; ++t) {
-            for (int k = 0; k < Q4_K_USED; ++k) {
-                const int eid = miss_ids[t * Q4_K_USED + k];
+            for (int k = 0; k < spec.top_k; ++k) {
+                const int eid = miss_ids[t * spec.top_k + k];
                 if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
                 int u = pf_exp_slot[eid];
                 if (u < 0) {
@@ -1390,13 +1415,13 @@ struct CpuMissPool::Impl {
 
         // Pass 2: fill grouped (token, weight) pair lists.
         for (int t = 0; t < T; ++t) {
-            for (int k = 0; k < Q4_K_USED; ++k) {
-                const int eid = miss_ids[t * Q4_K_USED + k];
+            for (int k = 0; k < spec.top_k; ++k) {
+                const int eid = miss_ids[t * spec.top_k + k];
                 if (eid < 0 || eid >= static_cast<int>(hdr.n_experts)) continue;
                 const int u = pf_exp_slot[eid];
                 const int idx = j.uniq[u].off + pf_exp_fill[eid]++;
                 pf_pair_tok[idx] = t;
-                pf_pair_w[idx] = miss_w[t * Q4_K_USED + k];
+                pf_pair_w[idx] = miss_w[t * spec.top_k + k];
             }
         }
         j.pair_tok = pf_pair_tok.data();
@@ -1410,26 +1435,27 @@ struct CpuMissPool::Impl {
         } else {
             if (gu_need_q8k) {
                 for (int t = 0; t < T; ++t) {
-                    quantize_row_q8_K(x_host + static_cast<size_t>(t) * Q4_N_EMBD,
-                                      pf_x_q8k.data() + static_cast<size_t>(t) * (Q4_N_EMBD / kQK_K),
-                                      Q4_N_EMBD);
+                    quantize_row_q8_K(x_host + static_cast<size_t>(t) * spec.n_embd,
+                                      pf_x_q8k.data() + static_cast<size_t>(t) * (spec.n_embd / kQK_K),
+                                      spec.n_embd);
                 }
             }
             j.x_q8k = pf_x_q8k.data();
         }
         if (gu_need_q80) {
             for (int t = 0; t < T; ++t) {
-                quantize_row_q8_0(x_host + static_cast<size_t>(t) * Q4_N_EMBD,
-                                  &pf_x_q80[t], Q4_N_EMBD);
+                quantize_row_q8_0(x_host + static_cast<size_t>(t) * spec.n_embd,
+                                  &pf_x_q80[t], spec.n_embd);
             }
         }
         j.x_q80 = pf_x_q80.data();
 
         j.layer_base = base + d.file_offset;
         j.desc = d;
-        j.gate_rb = q4_ggml_row_bytes(d.gate_qtype, Q4_N_EMBD);
-        j.up_rb   = q4_ggml_row_bytes(d.up_qtype, Q4_N_EMBD);
-        j.down_rb = q4_ggml_row_bytes(d.down_qtype, Q4_INTER);
+        j.spec = spec;
+        j.gate_rb = q4_ggml_row_bytes(d.gate_qtype, spec.n_embd);
+        j.up_rb   = q4_ggml_row_bytes(d.up_qtype, spec.n_embd);
+        j.down_rb = q4_ggml_row_bytes(d.down_qtype, spec.inter);
         j.T = T;
         j.acts = pf_acts.data();
         j.acts_q8k = pf_acts_q8k.data();
@@ -1458,9 +1484,17 @@ CpuMissPool::~CpuMissPool() {
     shutdown();
 }
 
-bool CpuMissPool::init(const char *experts_cpu_path, int n_threads) {
+bool CpuMissPool::init(const char *experts_cpu_path, int n_threads, const MoESpec &spec) {
     shutdown();
     if (!experts_cpu_path) return false;
+    if (spec.n_embd <= 0 || spec.inter <= 0 || spec.n_experts <= 0 || spec.top_k <= 0 ||
+        spec.max_verify_t <= 0 || spec.max_pf_chunk <= 0 ||
+        spec.n_embd > kMaxMoEEmbd || spec.inter > kMaxMoEInter ||
+        spec.n_experts > kMaxMoEExperts || spec.top_k > kMaxMoETopK ||
+        spec.max_verify_t > kMaxMoEVerifyT || spec.max_pf_chunk > kMaxMoEPfChunk) {
+        std::fprintf(stderr, "CpuMissPool::init unsupported MoESpec\n");
+        return false;
+    }
 
     const int fd = ::open(experts_cpu_path, O_RDONLY);
     if (fd < 0) {
@@ -1485,9 +1519,11 @@ bool CpuMissPool::init(const char *experts_cpu_path, int n_threads) {
 
     ExpertsCPUHeader hdr{};
     std::memcpy(&hdr, p, sizeof(hdr));
+    const uint32_t max_hdr_layers =
+        static_cast<uint32_t>(sizeof(hdr.layers) / sizeof(hdr.layers[0]));
     if (hdr.magic != Q4P_MAGIC_EXPC || hdr.version != Q4P_VERSION ||
-        hdr.n_layers == 0 || hdr.n_layers > Q4_TOTAL_LAYERS ||
-        hdr.n_experts != Q4_N_EXPERTS) {
+        hdr.n_layers == 0 || hdr.n_layers > max_hdr_layers ||
+        hdr.n_experts != static_cast<uint32_t>(spec.n_experts)) {
         std::fprintf(stderr, "CpuMissPool::init bad header in %s\n", experts_cpu_path);
         ::munmap(p, sz);
         return false;
@@ -1505,9 +1541,11 @@ bool CpuMissPool::init(const char *experts_cpu_path, int n_threads) {
     }
 
     hdr_ = hdr;
+    spec_ = spec;
     base_ = static_cast<uint8_t *>(p);
     map_size_ = sz;
     impl_ = new Impl();
+    impl_->spec = spec_;
     impl_->start(n_threads > 0 ? n_threads : kMaxThreads);
     return true;
 }
@@ -1542,9 +1580,9 @@ void CpuMissPool::eval_misses(
     const int *miss_ids,
     const float *miss_w,
     float *out_accum) {
-    if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
+    if (!out_accum || T <= 0 || T > spec_.max_verify_t) return;
     if (!impl_) {
-        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        std::memset(out_accum, 0, static_cast<size_t>(T) * spec_.n_embd * sizeof(float));
         return;
     }
     impl_->eval(hdr_, base_, layer, x_host, nullptr, T, miss_ids, miss_w, out_accum);
@@ -1557,9 +1595,9 @@ void CpuMissPool::eval_misses_q8k(
     const int *miss_ids,
     const float *miss_w,
     float *out_accum) {
-    if (!out_accum || T <= 0 || T > Q4_MAX_VERIFY_T) return;
+    if (!out_accum || T <= 0 || T > spec_.max_verify_t) return;
     if (!impl_) {
-        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        std::memset(out_accum, 0, static_cast<size_t>(T) * spec_.n_embd * sizeof(float));
         return;
     }
     impl_->eval(hdr_, base_, layer, nullptr,
@@ -1577,7 +1615,7 @@ void CpuMissPool::eval_misses_batch(
     float *out_accum) {
     if (!out_accum || T <= 0) return;
     if (!impl_) {
-        std::memset(out_accum, 0, static_cast<size_t>(T) * Q4_N_EMBD * sizeof(float));
+        std::memset(out_accum, 0, static_cast<size_t>(T) * spec_.n_embd * sizeof(float));
         return;
     }
     impl_->eval_batch(hdr_, base_, layer, x_host,

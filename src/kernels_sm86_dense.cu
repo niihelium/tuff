@@ -1,4 +1,5 @@
 #include "kernels_sm86_dense.cuh"
+#include "core/quant/block_layouts.cuh"
 #include <cuda_fp16.h>
 #include <cstdio>
 #include <cstring>
@@ -11,48 +12,19 @@ namespace leanlab {
 namespace {
 
 // ----------------------------------------------------------------------------
-// Packed GGML block structs (matching q4_ggml_row_bytes in pack_format.h)
+// Shared packed GGML block layouts (matching q4_ggml_row_bytes in pack_format.h)
 // ----------------------------------------------------------------------------
-struct __align__(2) BlkQ8_0 {
-    uint16_t d;
-    int8_t   qs[32];
-};
-static_assert(sizeof(BlkQ8_0) == 34, "BlkQ8_0 must be 34 bytes");
-
-struct __align__(2) BlkQ4_K {
-    uint16_t d;
-    uint16_t dmin;
-    uint8_t  scales[12];
-    uint8_t  qs[128];
-};
-static_assert(sizeof(BlkQ4_K) == 144, "BlkQ4_K must be 144 bytes");
-
-struct __align__(2) BlkQ5_K {
-    uint16_t d;
-    uint16_t dmin;
-    uint8_t  scales[12];
-    uint8_t  qh[32];
-    uint8_t  qs[128];
-};
-static_assert(sizeof(BlkQ5_K) == 176, "BlkQ5_K must be 176 bytes");
-
-struct __align__(2) BlkQ6_K {
-    uint8_t  ql[128];
-    uint8_t  qh[64];
-    int8_t   scales[16];
-    uint16_t d;
-};
-static_assert(sizeof(BlkQ6_K) == 210, "BlkQ6_K must be 210 bytes");
-
-constexpr int QK_K = 256;
+using quant::QK_K;
+using quant::BlkQ8_0;
+using quant::BlkQ4_K;
+using quant::BlkQ5_K;
+using quant::BlkQ6_K;
 
 // ----------------------------------------------------------------------------
 // Device math helpers
 // ----------------------------------------------------------------------------
 __device__ __forceinline__ float d_fp16(uint16_t h) {
-    __half hh;
-    memcpy(&hh, &h, sizeof(hh));
-    return __half2float(hh);
+    return quant::fp16_to_float(h);
 }
 
 __device__ __forceinline__ float d_bf16(uint16_t u) {
@@ -68,8 +40,7 @@ __device__ __forceinline__ float d_sigmoid(float x) {
 }
 
 __device__ __forceinline__ int d_load_i32_2b(const void *p) {
-    const uint16_t *h = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<int>(static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16));
+    return quant::load_i32_2b(p);
 }
 
 // Bank-conflict-free permutation for Q8_1 int32 shared memory staging in Q6_K GEMV.

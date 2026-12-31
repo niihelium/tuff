@@ -1,4 +1,5 @@
 #pragma once
+#include "core/runtime/model_spec.hpp"
 #include "pack_format.h"
 #include "vmm_arena.cuh"
 #include <cstdint>
@@ -21,7 +22,8 @@ public:
               size_t budget_bytes,
               const char *profile_path = nullptr,
               void *copy_stream = nullptr,
-              bool pin_mtp_layer = true);
+              bool pin_mtp_layer = true,
+              const CacheSpec &spec = qwen4_cache_spec());
     void shutdown();
 
     // Lookup (layer, expert_id): returns GPU base pointer of expert (GU at ptr, DN at ptr + gu_slot_bytes),
@@ -70,6 +72,7 @@ private:
 
     const ExpertsGPUHeader *hdr_ = nullptr;
     const uint8_t *host_base_ = nullptr;
+    CacheSpec spec_ = qwen4_cache_spec();
     VmmBuffer vmm_arena_;
     uint8_t *d_arena_ = nullptr;
     size_t budget_bytes_ = 0;
@@ -79,9 +82,9 @@ private:
     int    min_active_slots_ = 0;
 
     // map_[layer * 256 + expert_id] -> slot index or -1
-    int32_t map_[Q4_TOTAL_LAYERS * Q4_N_EXPERTS];
+    std::vector<int32_t> map_;
     // Per-layer list of slot indices (open_sized: each slot matches its layer's exact byte size!)
-    std::vector<int> layer_slots_[Q4_TOTAL_LAYERS];
+    std::vector<std::vector<int>> layer_slots_;
     std::vector<Slot> slots_;
 
     uint64_t tick_ = 1;
@@ -94,15 +97,15 @@ private:
     void    *stage_ev_[STAGE_SLOTS]{};
     bool     stage_armed_[STAGE_SLOTS]{};
     int      stage_idx_ = 0;
-    uint16_t miss_cnt_[Q4_TOTAL_LAYERS * Q4_N_EXPERTS]{};
+    std::vector<uint16_t> miss_cnt_;
     void    *ev_admit_ = nullptr; // cudaEvent_t synchronizing victim reuse & next-tick visibility
     void    *ev_use_   = nullptr; // cudaEvent_t ensuring compute finished reading victim
     bool     admit_queued_ = false;
     bool     admit_event_recorded_ = false;
 
     bool mtp_pinned_ = false;
-    const uint8_t **d_mtp_gu_table_ = nullptr; // [Q4_N_EXPERTS]
-    const uint8_t **d_mtp_dn_table_ = nullptr; // [Q4_N_EXPERTS]
+    const uint8_t **d_mtp_gu_table_ = nullptr; // [spec_.n_experts]
+    const uint8_t **d_mtp_dn_table_ = nullptr; // [spec_.n_experts]
 };
 
 } // namespace leanlab

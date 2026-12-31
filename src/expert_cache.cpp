@@ -39,10 +39,10 @@ void ExpertCache::shutdown() {
         stage_armed_[i] = false;
     }
     stage_idx_ = 0;
-    std::fill_n(miss_cnt_, Q4_TOTAL_LAYERS * Q4_N_EXPERTS, (uint16_t)0);
+    std::fill(miss_cnt_.begin(), miss_cnt_.end(), (uint16_t)0);
     slots_.clear();
-    for (int l = 0; l < Q4_TOTAL_LAYERS; ++l) layer_slots_[l].clear();
-    std::fill_n(map_, Q4_TOTAL_LAYERS * Q4_N_EXPERTS, -1);
+    for (auto &ls : layer_slots_) ls.clear();
+    std::fill(map_.begin(), map_.end(), -1);
     used_bytes_ = 0;
     tick_ = 1;
     admit_queued_ = false;
@@ -54,12 +54,25 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                        size_t budget_bytes,
                        const char *profile_path,
                        void *copy_stream,
-                       bool pin_mtp_layer) {
+                       bool pin_mtp_layer,
+                       const CacheSpec &spec) {
     shutdown();
+    spec_ = spec;
+    const int max_hdr_layers =
+        static_cast<int>(sizeof(hdr.layers) / sizeof(hdr.layers[0]));
+    if (spec_.n_total_layers <= 0 || spec_.n_moe_layers <= 0 ||
+        spec_.n_moe_layers > spec_.n_total_layers || spec_.n_experts <= 0 ||
+        spec_.mtp_layer_idx < 0 || spec_.mtp_layer_idx >= spec_.n_total_layers ||
+        spec_.n_total_layers > max_hdr_layers || spec_.align <= 0) {
+        fprintf(stderr, "[leanlab cache] invalid CacheSpec\n");
+        return false;
+    }
     hdr_ = &hdr;
     host_base_ = gpu_pack_base;
     budget_bytes_ = budget_bytes;
-    std::fill_n(map_, Q4_TOTAL_LAYERS * Q4_N_EXPERTS, -1);
+    map_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, -1);
+    miss_cnt_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0);
+    layer_slots_.assign(spec_.n_total_layers, {});
 
     if (budget_bytes_ < (64ULL << 20)) return false;
     const size_t chunk = 2ULL << 20;
@@ -99,7 +112,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
             if (fsz >= 24) {
                 std::vector<uint8_t> raw((size_t)fsz);
                 size_t got = fread(raw.data(), 1, (size_t)fsz, fp);
-                std::vector<uint8_t> seen(Q4_TOTAL_LAYERS * Q4_N_EXPERTS, 0);
+                std::vector<uint8_t> seen(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0);
                 if (got >= 24 && memcmp(raw.data(), "STRP", 4) == 0) {
                     uint32_t hdr_u32[6];
                     memcpy(hdr_u32, raw.data(), 24);
@@ -109,8 +122,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     for (uint32_t i = 0; i < n_ranked; ++i) {
                         uint16_t pair[2];
                         memcpy(pair, raw.data() + 24 + (size_t)i * 4, 4);
-                        if (pair[0] < Q4_TOTAL_LAYERS && pair[1] < Q4_N_EXPERTS) {
-                            int key = (int)pair[0] * Q4_N_EXPERTS + (int)pair[1];
+                        if (pair[0] < spec_.n_total_layers && pair[1] < spec_.n_experts) {
+                            int key = (int)pair[0] * spec_.n_experts + (int)pair[1];
                             if (!seen[key]) {
                                 seen[key] = 1;
                                 ranked.emplace_back((int)pair[0], (int)pair[1]);
@@ -120,10 +133,10 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 } else if (got >= 8) {
                     size_t n_u32 = got / 4;
                     const uint32_t *buf = reinterpret_cast<const uint32_t *>(raw.data());
-                    size_t start = (buf[0] > Q4_TOTAL_LAYERS) ? 4 : 0;
+                    size_t start = (buf[0] > (uint32_t)spec_.n_total_layers) ? 4 : 0;
                     for (size_t i = start; i + 1 < n_u32; i += 2) {
-                        if (buf[i] < Q4_N_LAYERS && buf[i + 1] < Q4_N_EXPERTS) {
-                            int key = (int)buf[i] * Q4_N_EXPERTS + (int)buf[i + 1];
+                        if (buf[i] < (uint32_t)spec_.n_moe_layers && buf[i + 1] < (uint32_t)spec_.n_experts) {
+                            int key = (int)buf[i] * spec_.n_experts + (int)buf[i + 1];
                             if (!seen[key]) {
                                 seen[key] = 1;
                                 ranked.emplace_back((int)buf[i], (int)buf[i + 1]);
@@ -136,27 +149,27 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         }
     }
 
-    // Optionally pin ALL 256 experts of MTP layer blk.40 (Q4_MTP_LAYER) permanently at the
+    // Optionally pin ALL experts of the MTP layer permanently at the
     // front of d_arena_, with GPU pointer tables for zero-round-trip CUDA Graph indexing.
     cudaStream_t st = copy_stream ? (cudaStream_t)copy_stream : (cudaStream_t)0;
     size_t cursor = 0;
     size_t mtp_bytes = 0;
     int preloaded = 0;
-    std::vector<size_t> next_free(Q4_TOTAL_LAYERS, 0);
+    std::vector<size_t> next_free(spec_.n_total_layers, 0);
 
     if (pin_mtp_layer) {
-        const size_t mtp_sb = hdr.layers[Q4_MTP_LAYER].slot_bytes;
-        const size_t mtp_stride = (size_t)q4_align_up(mtp_sb, Q4P_ALIGN);
-        const size_t req_mtp_bytes = (size_t)Q4_N_EXPERTS * mtp_stride;
+        const size_t mtp_sb = hdr.layers[spec_.mtp_layer_idx].slot_bytes;
+        const size_t mtp_stride = (size_t)q4_align_up(mtp_sb, (uint64_t)spec_.align);
+        const size_t req_mtp_bytes = (size_t)spec_.n_experts * mtp_stride;
         if (mtp_sb == 0) {
             fprintf(stderr, "[leanlab cache] WARNING: cannot pin MTP layer %d (slot_bytes=0); falling back to unpinned proportional layout\n",
-                    Q4_MTP_LAYER);
+                    spec_.mtp_layer_idx);
         } else if (budget_bytes_ < req_mtp_bytes) {
             fprintf(stderr, "[leanlab cache] WARNING: budget %.1f MiB too small to pin all %d MTP layer %d experts (need %.1f MiB); falling back to unpinned proportional layout\n",
-                    (double)budget_bytes_ / (1024.0 * 1024.0), Q4_N_EXPERTS, Q4_MTP_LAYER,
+                    (double)budget_bytes_ / (1024.0 * 1024.0), spec_.n_experts, spec_.mtp_layer_idx,
                     (double)req_mtp_bytes / (1024.0 * 1024.0));
         } else {
-            const size_t table_bytes = (size_t)Q4_N_EXPERTS * sizeof(const uint8_t *);
+            const size_t table_bytes = (size_t)spec_.n_experts * sizeof(const uint8_t *);
             cudaError_t e1 = cudaMalloc(reinterpret_cast<void **>(&d_mtp_gu_table_), table_bytes);
             cudaError_t e2 = (e1 == cudaSuccess)
                 ? cudaMalloc(reinterpret_cast<void **>(&d_mtp_dn_table_), table_bytes)
@@ -166,14 +179,14 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 if (d_mtp_dn_table_) { cudaFree(d_mtp_dn_table_); d_mtp_dn_table_ = nullptr; }
                 fprintf(stderr, "[leanlab cache] WARNING: failed to allocate MTP device pointer tables; falling back to unpinned proportional layout\n");
             } else {
-                const uint8_t *h_mtp_gu[Q4_N_EXPERTS];
-                const uint8_t *h_mtp_dn[Q4_N_EXPERTS];
-                const size_t mtp_gu_sb = hdr.layers[Q4_MTP_LAYER].gu_slot_bytes;
-                const uint64_t mtp_file_off = hdr.layers[Q4_MTP_LAYER].file_offset;
-                for (int e = 0; e < Q4_N_EXPERTS; ++e) {
+                std::vector<const uint8_t *> h_mtp_gu(spec_.n_experts);
+                std::vector<const uint8_t *> h_mtp_dn(spec_.n_experts);
+                const size_t mtp_gu_sb = hdr.layers[spec_.mtp_layer_idx].gu_slot_bytes;
+                const uint64_t mtp_file_off = hdr.layers[spec_.mtp_layer_idx].file_offset;
+                for (int e = 0; e < spec_.n_experts; ++e) {
                     Slot s{};
-                    s.layer = Q4_MTP_LAYER;
-                    s.owner_layer = Q4_MTP_LAYER;
+                    s.layer = spec_.mtp_layer_idx;
+                    s.owner_layer = spec_.mtp_layer_idx;
                     s.expert_id = e;
                     s.offset = cursor;
                     s.bytes = (uint32_t)mtp_sb;
@@ -181,8 +194,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     s.last_tick = tick_;
                     int si = (int)slots_.size();
                     slots_.push_back(s);
-                    layer_slots_[Q4_MTP_LAYER].push_back(si);
-                    map_[Q4_MTP_LAYER * Q4_N_EXPERTS + e] = si;
+                    layer_slots_[spec_.mtp_layer_idx].push_back(si);
+                    map_[spec_.mtp_layer_idx * spec_.n_experts + e] = si;
 
                     uint8_t *dst = d_arena_ + cursor;
                     const uint8_t *src = host_base_ + mtp_file_off + (size_t)e * mtp_sb;
@@ -192,34 +205,34 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     cursor += mtp_stride;
                     preloaded++;
                 }
-                cudaMemcpyAsync(d_mtp_gu_table_, h_mtp_gu, table_bytes, cudaMemcpyHostToDevice, st);
-                cudaMemcpyAsync(d_mtp_dn_table_, h_mtp_dn, table_bytes, cudaMemcpyHostToDevice, st);
-                next_free[Q4_MTP_LAYER] = layer_slots_[Q4_MTP_LAYER].size();
+                cudaMemcpyAsync(d_mtp_gu_table_, h_mtp_gu.data(), table_bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(d_mtp_dn_table_, h_mtp_dn.data(), table_bytes, cudaMemcpyHostToDevice, st);
+                next_free[spec_.mtp_layer_idx] = layer_slots_[spec_.mtp_layer_idx].size();
                 mtp_bytes = cursor;
                 mtp_bytes_ = cursor;
-                min_active_slots_ = Q4_N_EXPERTS;
+                min_active_slots_ = spec_.n_experts;
                 mtp_pinned_ = true;
             }
         }
     }
 
-    // Allocate remaining budget proportionally across trunk layers (0..Q4_N_LAYERS-1) when MTP is
-    // pinned, or across all layers (0..Q4_TOTAL_LAYERS-1) when unpinned.
-    const int n_alloc_layers = mtp_pinned_ ? Q4_N_LAYERS : Q4_TOTAL_LAYERS;
+    // Allocate remaining budget proportionally across trunk MoE layers when MTP is
+    // pinned, or across all layers when unpinned.
+    const int n_alloc_layers = mtp_pinned_ ? spec_.n_moe_layers : spec_.n_total_layers;
     const size_t avail_bytes = mtp_pinned_ ? (budget_bytes_ - mtp_bytes) : budget_bytes_;
     uint64_t total_model_bytes = 0;
     for (int l = 0; l < n_alloc_layers; ++l) {
-        total_model_bytes += (uint64_t)Q4_N_EXPERTS * hdr.layers[l].slot_bytes;
+        total_model_bytes += (uint64_t)spec_.n_experts * hdr.layers[l].slot_bytes;
     }
 
-    int target_slots[Q4_TOTAL_LAYERS] = {0};
+    std::vector<int> target_slots(spec_.n_total_layers, 0);
     if (total_model_bytes > 0 && avail_bytes > 0) {
         for (int l = 0; l < n_alloc_layers; ++l) {
             if (hdr.layers[l].slot_bytes == 0) continue;
-            double frac = (double)((uint64_t)Q4_N_EXPERTS * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
+            double frac = (double)((uint64_t)spec_.n_experts * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
             size_t l_budget = (size_t)(frac * (double)avail_bytes);
             int n = (int)(l_budget / hdr.layers[l].slot_bytes);
-            if (n > Q4_N_EXPERTS) n = Q4_N_EXPERTS;
+            if (n > spec_.n_experts) n = spec_.n_experts;
             target_slots[l] = n;
         }
     }
@@ -246,7 +259,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
             int idx = (int)slots_.size();
             slots_.push_back(s);
             layer_slots_[l].push_back(idx);
-            cursor += q4_align_up(sb, Q4P_ALIGN);
+            cursor += q4_align_up(sb, (uint64_t)spec_.align);
         }
     }
     used_bytes_ = cursor;
@@ -255,30 +268,30 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     // Pre-populate remaining slots using ranked profile first, then sequential 0..N-1
     for (auto &pr : ranked) {
         int l = pr.first, e = pr.second;
-        if (mtp_pinned_ && l == Q4_MTP_LAYER) continue;
+        if (mtp_pinned_ && l == spec_.mtp_layer_idx) continue;
         if (next_free[l] >= layer_slots_[l].size()) continue;
-        if (map_[l * Q4_N_EXPERTS + e] >= 0) continue;
+        if (map_[l * spec_.n_experts + e] >= 0) continue;
         int si = layer_slots_[l][next_free[l]++];
         Slot &s = slots_[si];
         s.layer = l;
         s.expert_id = e;
         s.freq = 4;
         s.last_tick = tick_;
-        map_[l * Q4_N_EXPERTS + e] = si;
+        map_[l * spec_.n_experts + e] = si;
         const uint8_t *src = host_base_ + hdr.layers[l].file_offset + (size_t)e * hdr.layers[l].slot_bytes;
         cudaMemcpyAsync(d_arena_ + s.offset, src, s.bytes, cudaMemcpyHostToDevice, st);
         preloaded++;
     }
     for (int l = 0; l < n_alloc_layers; ++l) {
-        for (int e = 0; e < Q4_N_EXPERTS && next_free[l] < layer_slots_[l].size(); ++e) {
-            if (map_[l * Q4_N_EXPERTS + e] >= 0) continue;
+        for (int e = 0; e < spec_.n_experts && next_free[l] < layer_slots_[l].size(); ++e) {
+            if (map_[l * spec_.n_experts + e] >= 0) continue;
             int si = layer_slots_[l][next_free[l]++];
             Slot &s = slots_[si];
             s.layer = l;
             s.expert_id = e;
             s.freq = 1;
             s.last_tick = tick_;
-            map_[l * Q4_N_EXPERTS + e] = si;
+            map_[l * spec_.n_experts + e] = si;
             const uint8_t *src = host_base_ + hdr.layers[l].file_offset + (size_t)e * hdr.layers[l].slot_bytes;
             cudaMemcpyAsync(d_arena_ + s.offset, src, s.bytes, cudaMemcpyHostToDevice, st);
             preloaded++;
@@ -288,9 +301,9 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
 
     double avg_mib = slots_.empty() ? 0.0 : ((double)used_bytes_ / (double)slots_.size()) / (1024.0 * 1024.0);
     if (mtp_pinned_) {
-        int trunk_slots = (int)slots_.size() - Q4_N_EXPERTS;
+        int trunk_slots = (int)slots_.size() - spec_.n_experts;
         fprintf(stderr, "[leanlab cache] open_sized: %d trunk slots + %d pinned MTP (%.1f MiB total, %.1f MiB MTP, %.2f MiB/slot avg, %zu profile pairs, %d preloaded)\n",
-                trunk_slots, Q4_N_EXPERTS, (double)used_bytes_ / (1024.0 * 1024.0),
+                trunk_slots, spec_.n_experts, (double)used_bytes_ / (1024.0 * 1024.0),
                 (double)mtp_bytes / (1024.0 * 1024.0), avg_mib, ranked.size(), preloaded);
     } else {
         fprintf(stderr, "[leanlab cache] open_sized: %d slots (%.1f MiB VRAM, %.2f MiB/slot avg, %zu profile pairs, %d preloaded)\n",
@@ -300,8 +313,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
 }
 
 int ExpertCache::lookup_slot(int layer, int expert_id, bool touch) {
-    if (layer < 0 || layer >= Q4_TOTAL_LAYERS || expert_id < 0 || expert_id >= Q4_N_EXPERTS) return -1;
-    int si = map_[layer * Q4_N_EXPERTS + expert_id];
+    if (layer < 0 || layer >= spec_.n_total_layers || expert_id < 0 || expert_id >= spec_.n_experts) return -1;
+    int si = map_[layer * spec_.n_experts + expert_id];
     if (si >= 0) {
         hits_++;
         if (touch) {
@@ -331,15 +344,16 @@ const uint8_t *ExpertCache::lookup_gu(int layer, int expert_id) {
 }
 
 const uint8_t *ExpertCache::lookup_dn(int layer, int expert_id) {
-    int si = map_[layer * Q4_N_EXPERTS + expert_id];
+    if (layer < 0 || layer >= spec_.n_total_layers || expert_id < 0 || expert_id >= spec_.n_experts) return nullptr;
+    int si = map_[layer * spec_.n_experts + expert_id];
     if (si < 0) return nullptr;
     return d_arena_ + slots_[si].offset + hdr_->layers[layer].gu_slot_bytes;
 }
 
 bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
-    if (!d_arena_ || layer < 0 || layer >= Q4_TOTAL_LAYERS || expert_id < 0 || expert_id >= Q4_N_EXPERTS) return false;
-    if (mtp_pinned_ && layer == Q4_MTP_LAYER) return false;
-    const int key = layer * Q4_N_EXPERTS + expert_id;
+    if (!d_arena_ || layer < 0 || layer >= spec_.n_total_layers || expert_id < 0 || expert_id >= spec_.n_experts) return false;
+    if (mtp_pinned_ && layer == spec_.mtp_layer_idx) return false;
+    const int key = layer * spec_.n_experts + expert_id;
     if (map_[key] >= 0) return false;
     // Hysteresis gate: admit only experts missed >= 2 times (cuts 1-off PCIe churn!)
     if (++miss_cnt_[key] < 2) return false;
@@ -368,7 +382,7 @@ bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
     if (best_si < 0 || slots_[best_si].bytes > STAGE_BYTES) return false;
     Slot &v = slots_[best_si];
     if (v.layer >= 0 && v.expert_id >= 0) {
-        map_[v.layer * Q4_N_EXPERTS + v.expert_id] = -1;
+        map_[v.layer * spec_.n_experts + v.expert_id] = -1;
     }
     v.layer = layer;
     v.expert_id = expert_id;
@@ -407,7 +421,7 @@ size_t ExpertCache::release_tail_bytes(size_t need_bytes, void *compute_stream, 
     if (need_bytes == 0 || chunk == 0 || cur == 0 || !d_arena_) return 0;
 
     // Preserve pinned MTP layer plus a minimum working floor so decode keeps running cleanly.
-    const size_t floor_raw = std::max<size_t>(mtp_bytes_, 256ULL << 20);
+    const size_t floor_raw = std::max<size_t>(mtp_bytes_, (size_t)spec_.reserve_mib << 20);
     const size_t min_keep = ((floor_raw + chunk - 1) / chunk) * chunk;
     if (cur <= min_keep) return 0;
 
@@ -429,7 +443,7 @@ size_t ExpertCache::release_tail_bytes(size_t need_bytes, void *compute_stream, 
         Slot &s = slots_[si];
         if (s.offset + s.bytes <= target) break;
         if (s.layer >= 0 && s.expert_id >= 0) {
-            map_[s.layer * Q4_N_EXPERTS + s.expert_id] = -1;
+            map_[s.layer * spec_.n_experts + s.expert_id] = -1;
             s.layer = -1;
             s.expert_id = -1;
             s.freq = 0;
