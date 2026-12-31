@@ -24,7 +24,7 @@ struct EngineConfig {
     bool        use_lookup   = true;  // Phase 1.7: O(1) 3/6-gram suffix lookup + adaptive DraftPolicy
     int         lookup_min_match = 3;
     int         lookup_max_t = Q4_MAX_VERIFY_T; // max verify window T for lookup (<= 12)
-    int         spec_depth   = Q4_MTP_MAX_T - 1; // MTP depth cap (verify T <= 4 for pure MTP)
+    int         spec_depth   = 3; // MTP draft depth (max Q4_MTP_MAX_T - 1; verify T = depth + 1)
     int         mtp_vocab    = 96000; // draft head cap (0 = full 248320; lossless because verify uses full)
     float       mtp_tau      = 0.25f;
     float       mtp_margin_tau = 2.5f; // Phase 1.5/1.7 proven sweet spot (pass 0 for pure adaptive DraftPolicy)
