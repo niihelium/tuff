@@ -44,6 +44,13 @@ __device__ __forceinline__ int d_load_i32_2b(const void *p) {
     return quant::load_i32_2b(p);
 }
 
+// Strata 0a8e0a148: each Q6_K code is in [0, 63]. Adding 96 per byte cannot
+// carry between bytes, and flipping the high bit gives the signed byte
+// code - 32 (bit-identical to __vsubss4(v, 0x20202020) for every code).
+__device__ __forceinline__ int d_center_q6k_4(uint32_t v) {
+    return static_cast<int>((v + 0x60606060u) ^ 0x80808080u);
+}
+
 // Bank-conflict-free permutation for Q8_1 int32 shared memory staging in Q6_K GEMV.
 // Within each 64- or 128-int32 tile, XORs bank-group bits 3..4 with bits 5..6 so that
 // blocks at stride 4 (0, 4, 8, 12) map to disjoint groups of 8 banks.
@@ -479,10 +486,10 @@ k_gemv_q6_K_q8_1_smem_t(
         const uint32_t sc_w0 = __shfl_sync(0xffffffffu, sc_al, base + (n_bit << 1) + 0);
         const uint32_t sc_w1 = __shfl_sync(0xffffffffu, sc_al, base + (n_bit << 1) + 1);
 
-        const int q1_4 = __vsubss4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030), 0x20202020);
-        const int q2_4 = __vsubss4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030), 0x20202020);
-        const int q3_4 = __vsubss4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030), 0x20202020);
-        const int q4_4 = __vsubss4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030), 0x20202020);
+        const int q1_4 = d_center_q6k_4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030));
+        const int q2_4 = d_center_q6k_4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030));
+        const int q3_4 = d_center_q6k_4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030));
+        const int q4_4 = d_center_q6k_4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030));
 
         const float d = d_fp16(d_u16);
         const float ds0 = d * static_cast<float>(static_cast<int8_t>((sc_w0 >> shift_is) & 0xffu));
@@ -520,10 +527,10 @@ k_gemv_q6_K_q8_1_smem_t(
         const int ql_1 = d_load_i32_2b(ql + 32 + (seg << 2));
         const int qh_0 = d_load_i32_2b(qh + (seg << 2));
 
-        const int q1_4 = __vsubss4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030), 0x20202020);
-        const int q2_4 = __vsubss4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030), 0x20202020);
-        const int q3_4 = __vsubss4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030), 0x20202020);
-        const int q4_4 = __vsubss4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030), 0x20202020);
+        const int q1_4 = d_center_q6k_4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030));
+        const int q2_4 = d_center_q6k_4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030));
+        const int q3_4 = d_center_q6k_4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030));
+        const int q4_4 = d_center_q6k_4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030));
 
         const float ds0 = d * static_cast<float>(__ldcs(&sc[is + 0]));
         const float ds2 = d * static_cast<float>(__ldcs(&sc[is + 2]));
@@ -590,10 +597,10 @@ __global__ void k_gemv_q6_K_q8_1_t(
         const int ql_1 = d_load_i32_2b(ql + 32 + (seg << 2));
         const int qh_0 = d_load_i32_2b(qh + (seg << 2));
 
-        const int q1_4 = __vsubss4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030), 0x20202020);
-        const int q2_4 = __vsubss4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030), 0x20202020);
-        const int q3_4 = __vsubss4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030), 0x20202020);
-        const int q4_4 = __vsubss4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030), 0x20202020);
+        const int q1_4 = d_center_q6k_4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030));
+        const int q2_4 = d_center_q6k_4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030));
+        const int q3_4 = d_center_q6k_4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030));
+        const int q4_4 = d_center_q6k_4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030));
 
         const float ds0 = d * static_cast<float>(sc[is + 0]);
         const float ds2 = d * static_cast<float>(sc[is + 2]);

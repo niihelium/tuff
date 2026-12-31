@@ -3,6 +3,7 @@
 #endif
 
 #include "cpu_miss_pool.hpp"
+#include "core/runtime/env_flags.hpp"
 
 #include <fcntl.h>
 #include <immintrin.h>
@@ -46,6 +47,11 @@ static_assert(kMaxMoEInter % kQK_K == 0, "kMaxMoEInter must be a multiple of 256
 static_assert(kPfMaxNb >= 1, "kPfMaxNb must be positive");
 constexpr int kMaxThreads = 8;
 constexpr int kPhysCores[kMaxThreads] = {0, 2, 4, 6, 8, 10, 12, 14};
+
+static inline bool zen3_kq_enabled() {
+    static const bool on = env_on(runtime::kEnvZen3Kq, true);
+    return on;
+}
 
 struct block_q2_0 {
     uint16_t d;
@@ -423,6 +429,150 @@ static inline void dot_q2_K_q8_K_avx2_t(int n, const block_q2_K *__restrict x,
     for (int t = 0; t < T; ++t) out[t] = hsum_float_8(acc[t]);
 }
 
+// Ported from Strata 3f64cee2c (perf(cpu,q4_lite): add 0-ULP Zen 3 multi-token
+// Q2_K/Q3_K kernels). Register-aware multi-token templates NT=1..8: unpack one
+// weight group at a time and accumulate exact int32 lanes across NT tokens, with
+// the same per-block FP32 FMA order as dot_q2_K/q3_K_q8_K_avx2_t (bit-identical).
+template <int NT>
+static inline void dot_q2_K_q8_K_zen3_t(int n, const block_q2_K *__restrict x,
+                                        const block_q8_K *const *__restrict y,
+                                        float *__restrict out) {
+    const int nb = n / kQK_K;
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const block_q2_K &xb = x[i];
+        const __m128i mins_and_scales = _mm_loadu_si128(
+            reinterpret_cast<const __m128i *>(xb.scales));
+        const __m256i mins = _mm256_cvtepi8_epi16(_mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), m4));
+        const __m256i all_sc = _mm256_cvtepi8_epi16(_mm_and_si128(mins_and_scales, m4));
+        const __m128i ls = _mm256_extracti128_si256(all_sc, 0);
+        const __m128i hs = _mm256_extracti128_si256(all_sc, 1);
+        const __m256i scales[2] = { set_m128i(ls, ls), set_m128i(hs, hs) };
+
+        const float dw = fp16_to_fp32(xb.d);
+        const float dm = -fp16_to_fp32(xb.dmin);
+
+        // Match dot_q2_K_q8_K: accumulate dmin * bsums first, then d * sumi.
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K &yb = y[t][i];
+            const __m256i prod = _mm256_madd_epi16(
+                mins, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(yb.bsums)));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dm * yb.d),
+                                     _mm256_cvtepi32_ps(prod), acc[t]);
+        }
+
+        __m256i s[NT];
+        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
+
+        const uint8_t *__restrict q2 = xb.qs;
+        #pragma GCC unroll 2
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q2bits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q2));
+            q2 += 32;
+            #pragma GCC unroll 4
+            for (int g = 0; g < 4; ++g) {
+                const __m256i w = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2 * g), m3);
+                const __m256i sc = _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(g));
+                const int qoff = 128 * j + 32 * g;
+                if constexpr (NT <= 4) {
+                    #pragma GCC unroll 4
+                    for (int t = 0; t < NT; ++t)
+                        s[t] = _mm256_add_epi32(s[t], _mm256_madd_epi16(sc,
+                            _mm256_maddubs_epi16(w, _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(y[t][i].qs + qoff)))));
+                } else {
+                    for (int t = 0; t < NT; ++t)
+                        s[t] = _mm256_add_epi32(s[t], _mm256_madd_epi16(sc,
+                            _mm256_maddubs_epi16(w, _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(y[t][i].qs + qoff)))));
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float d = dw * y[t][i].d;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                     _mm256_cvtepi32_ps(s[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) out[t] = hsum_float_8(acc[t]);
+}
+
+template <int NT>
+static inline void dot_q3_K_q8_K_zen3_t(int n, const block_q3_K *__restrict x,
+                                        const block_q8_K *const *__restrict y,
+                                        float *__restrict out) {
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    const int nb = n / kQK_K;
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m32 = _mm_set1_epi8(32);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const block_q3_K &xb = x[i];
+        uint32_t aux[3];
+        std::memcpy(aux, xb.scales, 12);
+        __m128i scales128 = _mm_set_epi32(
+            static_cast<int>(((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)),
+            static_cast<int>(((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4)),
+            static_cast<int>((aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4)),
+            static_cast<int>((aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4)));
+        scales128 = _mm_sub_epi8(scales128, m32);
+        const __m256i all_scales = _mm256_cvtepi8_epi16(scales128);
+        const __m128i ls = _mm256_extracti128_si256(all_scales, 0);
+        const __m128i hs = _mm256_extracti128_si256(all_scales, 1);
+        const __m256i scales[2] = { set_m128i(ls, ls), set_m128i(hs, hs) };
+
+        const __m256i hbits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xb.hmask));
+        __m256i s[NT];
+        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
+
+        #pragma GCC unroll 2
+        for (int j = 0; j < 2; ++j) {
+            const __m256i qb = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xb.qs + 32 * j));
+            #pragma GCC unroll 4
+            for (int k = 0; k < 4; ++k) {
+                const int b = 4 * j + k;
+                const __m256i wl = _mm256_and_si256(_mm256_srli_epi16(qb, 2 * k), m3);
+                const __m256i hm = _mm256_andnot_si256(hbits, _mm256_set1_epi8(static_cast<char>(1u << b)));
+                const __m256i wh = (b <= 2) ? _mm256_slli_epi16(hm, 2 - b)
+                                            : _mm256_srli_epi16(hm, b - 2);
+                const __m256i sc = _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(k));
+                const int qoff = 128 * j + 32 * k;
+                if constexpr (NT <= 4) {
+                    #pragma GCC unroll 4
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i q8v = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(y[t][i].qs + qoff));
+                        const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(wl, q8v),
+                                                           _mm256_maddubs_epi16(wh, q8v));
+                        s[t] = _mm256_add_epi32(s[t], _mm256_madd_epi16(sc, p));
+                    }
+                } else {
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i q8v = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(y[t][i].qs + qoff));
+                        const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(wl, q8v),
+                                                           _mm256_maddubs_epi16(wh, q8v));
+                        s[t] = _mm256_add_epi32(s[t], _mm256_madd_epi16(sc, p));
+                    }
+                }
+            }
+        }
+        const float dw = fp16_to_fp32(xb.d);
+        for (int t = 0; t < NT; ++t) {
+            const float d = dw * y[t][i].d;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                     _mm256_cvtepi32_ps(s[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) out[t] = hsum_float_8(acc[t]);
+}
+
 template <int T>
 static inline void dot_q4_K_q8_K_avx2_t(int n, const block_q4_K *__restrict x,
                                         const block_q8_K *const *__restrict y,
@@ -578,6 +728,46 @@ static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
                                     const block_q8_K *const *yk,
                                     const Q80Act *const *y0,
                                     int nt, float *out) {
+    // Zen3 multi-token paths only where they beat the existing 1xT kernels on
+    // real Zen 3 rows: Q3_K NT>=4 and Q2_K NT>=5. Everything else stays on the
+    // exact previous code path (including TUFF_ZEN3_KQ=0).
+    if (((qt == QT_Q3_K && nt >= 4) || (qt == QT_Q2_K && nt >= 5)) && zen3_kq_enabled()) {
+        for (int p = 0; p < nt; p += 8) {
+            const int nc = std::min(8, nt - p);
+            if (qt == QT_Q3_K) {
+                const auto *w = reinterpret_cast<const block_q3_K *>(row);
+                if (nc <= 3) {
+                    if      (nc == 1) dot_q3_K_q8_K_avx2_t<1>(n, w, yk + p, out + p);
+                    else if (nc == 2) dot_q3_K_q8_K_avx2_t<2>(n, w, yk + p, out + p);
+                    else              dot_q3_K_q8_K_avx2_t<3>(n, w, yk + p, out + p);
+                } else {
+                    switch (nc) {
+                        case 4: dot_q3_K_q8_K_zen3_t<4>(n, w, yk + p, out + p); break;
+                        case 5: dot_q3_K_q8_K_zen3_t<5>(n, w, yk + p, out + p); break;
+                        case 6: dot_q3_K_q8_K_zen3_t<6>(n, w, yk + p, out + p); break;
+                        case 7: dot_q3_K_q8_K_zen3_t<7>(n, w, yk + p, out + p); break;
+                        default: dot_q3_K_q8_K_zen3_t<8>(n, w, yk + p, out + p); break;
+                    }
+                }
+            } else {
+                const auto *w = reinterpret_cast<const block_q2_K *>(row);
+                if (nc <= 4) {
+                    if      (nc == 1) dot_q2_K_q8_K_avx2_t<1>(n, w, yk + p, out + p);
+                    else if (nc == 2) dot_q2_K_q8_K_avx2_t<2>(n, w, yk + p, out + p);
+                    else if (nc == 3) dot_q2_K_q8_K_avx2_t<3>(n, w, yk + p, out + p);
+                    else              dot_q2_K_q8_K_avx2_t<4>(n, w, yk + p, out + p);
+                } else {
+                    switch (nc) {
+                        case 5: dot_q2_K_q8_K_zen3_t<5>(n, w, yk + p, out + p); break;
+                        case 6: dot_q2_K_q8_K_zen3_t<6>(n, w, yk + p, out + p); break;
+                        case 7: dot_q2_K_q8_K_zen3_t<7>(n, w, yk + p, out + p); break;
+                        default: dot_q2_K_q8_K_zen3_t<8>(n, w, yk + p, out + p); break;
+                    }
+                }
+            }
+        }
+        return;
+    }
     switch (qt) {
         case QT_Q3_K: {
             const auto *w = reinterpret_cast<const block_q3_K *>(row);
@@ -667,6 +857,14 @@ static void run_job_worker(JobCtx *c) {
     const int gu_rows_per_chunk = (inter + gu_chunks - 1) / gu_chunks;
     constexpr int kGuPrefetchRows = 2;
     constexpr int kDnPrefetchRows = 4;
+    const bool zen3_kq = zen3_kq_enabled();
+    const bool zen3_gu = zen3_kq &&
+        (c->desc.gate_qtype == QT_Q3_K || c->desc.gate_qtype == QT_Q2_K) &&
+        (c->desc.up_qtype == QT_Q3_K || c->desc.up_qtype == QT_Q2_K);
+    const bool zen3_dn = zen3_kq &&
+        (c->desc.down_qtype == QT_Q3_K || c->desc.down_qtype == QT_Q2_K);
+    const int gu_tok_chunk = zen3_gu ? 8 : 4;
+    const int dn_tok_chunk = zen3_dn ? 8 : 4;
 
     // Phase A: Gate + Up + SiLU (1 weight load reused across all nt tokens of expert u)
     for (;;) {
@@ -700,8 +898,8 @@ static void run_job_worker(JobCtx *c) {
             }
             const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
             const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
-            for (int p0 = 0; p0 < nt; p0 += 4) {
-                const int nc = std::min(4, nt - p0);
+            for (int p0 = 0; p0 < nt; p0 += gu_tok_chunk) {
+                const int nc = std::min(gu_tok_chunk, nt - p0);
                 dot_row_dispatch(c->desc.gate_qtype, n_embd, g_row,
                                  yk + p0, y0 + p0, nc, g_out + p0);
                 dot_row_dispatch(c->desc.up_qtype, n_embd, u_row,
@@ -773,8 +971,8 @@ static void run_job_worker(JobCtx *c) {
                     prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
                 }
                 const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
-                for (int p0 = 0; p0 < nt; p0 += 4) {
-                    const int nc = std::min(4, nt - p0);
+                for (int p0 = 0; p0 < nt; p0 += dn_tok_chunk) {
+                    const int nc = std::min(dn_tok_chunk, nt - p0);
                     dot_row_dispatch(c->desc.down_qtype, inter, d_row,
                                      yk + p0, y0 + p0, nc, d_out + p0);
                 }
