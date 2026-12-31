@@ -44,6 +44,7 @@ void ExpertCache::shutdown() {
     slots_.clear();
     for (auto &ls : layer_slots_) ls.clear();
     std::fill(map_.begin(), map_.end(), -1);
+    prof_rank_.clear();
     used_bytes_ = 0;
     tick_ = 1;
     admit_queued_ = false;
@@ -59,6 +60,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                        const CacheSpec &spec) {
     shutdown();
     spec_ = spec;
+    opt9_ = runtime::env_on(runtime::kEnvOpt9Cache, true);
     const int max_hdr_layers =
         static_cast<int>(sizeof(hdr.layers) / sizeof(hdr.layers[0]));
     if (spec_.n_total_layers <= 0 || spec_.n_moe_layers <= 0 ||
@@ -72,6 +74,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     host_base_ = gpu_pack_base;
     budget_bytes_ = budget_bytes;
     map_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, -1);
+    prof_rank_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0xffffffffu);
     miss_cnt_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0);
     layer_slots_.assign(spec_.n_total_layers, {});
 
@@ -101,9 +104,12 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
 
     // Load Strata STRP expert-profile-real.bin:
     //   24B header: magic 'STRP', u32 version=1, u32 n_layers, u32 n_experts, u32 total_pairs, u32 n_ranked
-    //   followed by n_ranked * (u16 layer, u16 expert) pairs, then optional u32 scores[n_ranked].
+    //   followed by n_ranked * (u16 layer, u16 expert) pairs, then optional
+    //   u32[header_n_layers * header_n_experts] inverse-rank table indexed by
+    //   layer * header_n_experts + expert (0 = hottest).
     // Falls back gracefully to legacy u32 (layer, expert) pairs if magic != 'STRP'.
     const bool use_strp_scores = runtime::env_on(runtime::kEnvStrpScores, false);
+    const bool opt9_seed = runtime::env_on(runtime::kEnvStrpScores, opt9_);
     std::vector<std::pair<int,int>> ranked;
     std::vector<uint32_t> ranked_scores;
     if (profile_path && profile_path[0]) {
@@ -125,6 +131,23 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     // Strict bounds for the optional trailing u32 scores[n_ranked].
                     const bool scores_ok = use_strp_scores &&
                         ((size_t)24 + (size_t)n_ranked * 4 + (size_t)n_ranked * 4 <= got);
+                    bool opt9_table_ok = false;
+                    size_t opt9_table_off = 0;
+                    uint32_t opt9_prof_layers = 0, opt9_prof_experts = 0;
+                    if (opt9_) {
+                        opt9_prof_layers = hdr_u32[2];
+                        opt9_prof_experts = hdr_u32[3];
+                        if (opt9_prof_layers > 0 && opt9_prof_layers <= (1u << 20) &&
+                            opt9_prof_experts > 0 && opt9_prof_experts <= (1u << 20)) {
+                            size_t pair_end = (size_t)24 + (size_t)n_ranked * 4;
+                            size_t entries = (size_t)opt9_prof_layers * (size_t)opt9_prof_experts;
+                            if (pair_end <= (size_t)got &&
+                                entries <= ((size_t)got - pair_end) / 4) {
+                                opt9_table_off = pair_end;
+                                opt9_table_ok = true;
+                            }
+                        }
+                    }
                     for (uint32_t i = 0; i < n_pairs; ++i) {
                         uint16_t pair[2];
                         memcpy(pair, raw.data() + 24 + (size_t)i * 4, 4);
@@ -133,13 +156,27 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                             if (!seen[key]) {
                                 seen[key] = 1;
                                 ranked.emplace_back((int)pair[0], (int)pair[1]);
-                                if (scores_ok) {
+                                if (!opt9_ && scores_ok) {
                                     uint32_t score = 0;
                                     memcpy(&score,
                                            raw.data() + 24 + (size_t)n_ranked * 4 + (size_t)i * 4,
                                            4);
                                     ranked_scores.push_back(score);
                                 }
+                            }
+                        }
+                    }
+                    if (opt9_ && opt9_table_ok) {
+                        const int lmax = std::min<int>(spec_.n_total_layers, (int)opt9_prof_layers);
+                        const int emax = std::min<int>(spec_.n_experts, (int)opt9_prof_experts);
+                        for (int l = 0; l < lmax; ++l) {
+                            for (int e = 0; e < emax; ++e) {
+                                uint32_t rank = 0;
+                                memcpy(&rank,
+                                       raw.data() + opt9_table_off +
+                                           ((size_t)l * opt9_prof_experts + (size_t)e) * 4,
+                                       4);
+                                prof_rank_[(size_t)l * spec_.n_experts + e] = rank;
                             }
                         }
                     }
@@ -159,6 +196,22 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 }
             }
             fclose(fp);
+        }
+    }
+    if (opt9_) {
+        // Fallback rank order if the trailing table was absent/incomplete, then
+        // populate Opt9 seed priorities (lower inverse rank => higher freq).
+        for (size_t ri = 0; ri < ranked.size(); ++ri) {
+            size_t key = (size_t)ranked[ri].first * spec_.n_experts + ranked[ri].second;
+            if (prof_rank_[key] == 0xffffffffu) prof_rank_[key] = (uint32_t)ri;
+        }
+        if (opt9_seed && ranked_scores.size() != ranked.size()) {
+            ranked_scores.clear();
+            ranked_scores.reserve(ranked.size());
+            for (size_t ri = 0; ri < ranked.size(); ++ri) {
+                size_t key = (size_t)ranked[ri].first * spec_.n_experts + ranked[ri].second;
+                ranked_scores.push_back(prof_rank_[key]);
+            }
         }
     }
 
@@ -205,6 +258,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     s.bytes = (uint32_t)mtp_sb;
                     s.freq = 4;
                     s.last_tick = tick_;
+                    if (opt9_) s.prof_rank = prof_rank_[(size_t)spec_.mtp_layer_idx * spec_.n_experts + e];
                     int si = (int)slots_.size();
                     slots_.push_back(s);
                     layer_slots_[spec_.mtp_layer_idx].push_back(si);
@@ -240,13 +294,74 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
 
     std::vector<int> target_slots(spec_.n_total_layers, 0);
     if (total_model_bytes > 0 && avail_bytes > 0) {
-        for (int l = 0; l < n_alloc_layers; ++l) {
-            if (hdr.layers[l].slot_bytes == 0) continue;
-            double frac = (double)((uint64_t)spec_.n_experts * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
-            size_t l_budget = (size_t)(frac * (double)avail_bytes);
-            int n = (int)(l_budget / hdr.layers[l].slot_bytes);
-            if (n > spec_.n_experts) n = spec_.n_experts;
-            target_slots[l] = n;
+        if (opt9_ && !ranked.empty()) {
+            auto stride_of = [&](int l) -> size_t {
+                return (size_t)q4_align_up(hdr.layers[l].slot_bytes, (uint64_t)spec_.align);
+            };
+            size_t sim_cursor = cursor;
+            bool rank_complete = true;
+            for (const auto &pr : ranked) {
+                int l = pr.first;
+                if (l < 0 || l >= n_alloc_layers) continue;
+                if (mtp_pinned_ && l == spec_.mtp_layer_idx) continue;
+                if (hdr.layers[l].slot_bytes == 0 || target_slots[l] >= spec_.n_experts) continue;
+                size_t stride = stride_of(l);
+                if (sim_cursor + stride > budget_bytes_) {
+                    rank_complete = false;
+                    break;
+                }
+                target_slots[l]++;
+                sim_cursor += stride;
+            }
+            // Partial profile: spend any remaining budget round-robin.
+            if (rank_complete) {
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    for (int l = 0; l < n_alloc_layers; ++l) {
+                        if (hdr.layers[l].slot_bytes == 0) continue;
+                        if (mtp_pinned_ && l == spec_.mtp_layer_idx) continue;
+                        if (target_slots[l] >= spec_.n_experts) continue;
+                        size_t stride = stride_of(l);
+                        if (sim_cursor + stride > budget_bytes_) continue;
+                        target_slots[l]++;
+                        sim_cursor += stride;
+                        progress = true;
+                    }
+                }
+            }
+            // Guarantee at least one slot per MoE layer so eviction has a victim.
+            for (int l = 0; l < n_alloc_layers; ++l) {
+                if (hdr.layers[l].slot_bytes == 0) continue;
+                if (mtp_pinned_ && l == spec_.mtp_layer_idx) continue;
+                if (target_slots[l] > 0) continue;
+                size_t need = stride_of(l);
+                while (sim_cursor + need > budget_bytes_) {
+                    int donor = -1, donor_target = 1;
+                    for (int d = 0; d < n_alloc_layers; ++d) {
+                        if (target_slots[d] > donor_target) {
+                            donor_target = target_slots[d];
+                            donor = d;
+                        }
+                    }
+                    if (donor < 0) break;
+                    target_slots[donor]--;
+                    sim_cursor -= stride_of(donor);
+                }
+                if (sim_cursor + need <= budget_bytes_) {
+                    target_slots[l] = 1;
+                    sim_cursor += need;
+                }
+            }
+        } else {
+            for (int l = 0; l < n_alloc_layers; ++l) {
+                if (hdr.layers[l].slot_bytes == 0) continue;
+                double frac = (double)((uint64_t)spec_.n_experts * hdr.layers[l].slot_bytes) / (double)total_model_bytes;
+                size_t l_budget = (size_t)(frac * (double)avail_bytes);
+                int n = (int)(l_budget / hdr.layers[l].slot_bytes);
+                if (n > spec_.n_experts) n = spec_.n_experts;
+                target_slots[l] = n;
+            }
         }
     }
 
@@ -277,6 +392,14 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     }
     used_bytes_ = cursor;
     active_slots_ = (int)slots_.size();
+    if (opt9_) {
+        int min_trunk_layers = 0;
+        for (int l = 0; l < n_alloc_layers; ++l) {
+            if (target_slots[l] > 0) min_trunk_layers++;
+        }
+        int min_total = (mtp_pinned_ ? spec_.n_experts : 0) + min_trunk_layers;
+        if (min_total > min_active_slots_) min_active_slots_ = min_total;
+    }
 
     uint32_t max_profile_score = 0;
     for (uint32_t sc : ranked_scores) {
@@ -294,13 +417,19 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         s.layer = l;
         s.expert_id = e;
         s.freq = 4;
-        if (ri < ranked_scores.size() && max_profile_score > 0) {
+        if (opt9_ && ri < ranked_scores.size() && max_profile_score > 0) {
+            // STRP trailing table is an inverse-rank table: rank 0 is hottest.
+            uint32_t rank = std::min<uint32_t>(ranked_scores[ri], max_profile_score);
+            uint64_t seeded = 4u + (uint64_t)(max_profile_score - rank) * 1020u / max_profile_score;
+            s.freq = (uint32_t)std::min<uint64_t>(seeded, 65535u);
+        } else if (!opt9_ && ri < ranked_scores.size() && max_profile_score > 0) {
             // Seed initial usage/eviction priority from the STRP profile score:
             // linearly map [0, max_score] -> [4, 1024] so profile-hot experts start
             // above the legacy freq=4 seed while cold/sequential slots stay at 4/1.
             uint64_t seeded = 4u + (uint64_t)ranked_scores[ri] * 1020u / max_profile_score;
             s.freq = (uint32_t)std::min<uint64_t>(seeded, 65535u);
         }
+        if (opt9_) s.prof_rank = prof_rank_[(size_t)l * spec_.n_experts + e];
         s.last_tick = tick_;
         map_[l * spec_.n_experts + e] = si;
         const uint8_t *src = host_base_ + hdr.layers[l].file_offset + (size_t)e * hdr.layers[l].slot_bytes;
@@ -315,6 +444,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
             s.layer = l;
             s.expert_id = e;
             s.freq = 1;
+            if (opt9_) s.prof_rank = prof_rank_[(size_t)l * spec_.n_experts + e];
             s.last_tick = tick_;
             map_[l * spec_.n_experts + e] = si;
             const uint8_t *src = host_base_ + hdr.layers[l].file_offset + (size_t)e * hdr.layers[l].slot_bytes;
@@ -394,12 +524,26 @@ bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
     // Pick LFRU victim within this layer (never evict slots touched in current or previous tick)
     int best_si = -1;
     uint32_t best_freq = 0xffffffffu;
+    uint32_t best_rank = 0;
     uint64_t best_tick = 0xffffffffffffffffULL;
     for (int si : ls) {
         const Slot &s = slots_[si];
         if (s.last_tick > 0 && s.last_tick + 1 >= tick_) continue;
-        if (s.freq < best_freq || (s.freq == best_freq && s.last_tick < best_tick)) {
+        bool better = (best_si < 0);
+        if (!better) {
+            if (opt9_) {
+                better = (s.freq < best_freq) ||
+                         (s.freq == best_freq &&
+                          (s.prof_rank > best_rank ||
+                           (s.prof_rank == best_rank && s.last_tick < best_tick)));
+            } else {
+                better = (s.freq < best_freq) ||
+                         (s.freq == best_freq && s.last_tick < best_tick);
+            }
+        }
+        if (better) {
             best_freq = s.freq;
+            best_rank = s.prof_rank;
             best_tick = s.last_tick;
             best_si = si;
         }
@@ -412,6 +556,7 @@ bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
     v.layer = layer;
     v.expert_id = expert_id;
     v.freq = 2;
+    if (opt9_) v.prof_rank = prof_rank_[key];
     v.last_tick = tick_;
     map_[key] = best_si;
     miss_cnt_[key] = 0;
@@ -446,7 +591,12 @@ size_t ExpertCache::release_tail_bytes(size_t need_bytes, void *compute_stream, 
     if (need_bytes == 0 || chunk == 0 || cur == 0 || !d_arena_) return 0;
 
     // Preserve pinned MTP layer plus a minimum working floor so decode keeps running cleanly.
-    const size_t floor_raw = std::max<size_t>(mtp_bytes_, (size_t)spec_.reserve_mib << 20);
+    size_t floor_raw = std::max<size_t>(mtp_bytes_, (size_t)spec_.reserve_mib << 20);
+    if (opt9_ && min_active_slots_ > 0 && (size_t)min_active_slots_ <= slots_.size()) {
+        const Slot &last_keep = slots_[min_active_slots_ - 1];
+        const size_t protected_end = last_keep.offset + last_keep.bytes;
+        if (protected_end > floor_raw) floor_raw = protected_end;
+    }
     const size_t min_keep = ((floor_raw + chunk - 1) / chunk) * chunk;
     if (cur <= min_keep) return 0;
 

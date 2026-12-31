@@ -1501,6 +1501,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
 
                     int n_pcie_dispatched = 0;
                     int cpu_miss_total = n_miss_total;
+                    const bool opt9_cache = runtime::env_on(runtime::kEnvOpt9Cache, true);
                     if (n_miss_total > 0) {
                         int uniq_miss_ex[Q4_MAX_VERIFY_T * Q4_K_USED];
                         float uniq_miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
@@ -1567,7 +1568,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                 }
                             }
                         };
-                        if (admit_overlap) {
+                        if (admit_overlap && !opt9_cache) {
                             // Queue admission DMAs after ev_pcie[0] is recorded (so
                             // cudaEventSynchronize(ev_pcie[0]) waits only for the PCIe miss
                             // copy) but before CPU miss evaluation, overlapping admission
@@ -1588,11 +1589,19 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         if (n_pcie_dispatched > 0) {
                             cudaEventSynchronize(d.ev_pcie[0]);
                         }
-                        if (!admit_overlap) {
+                        if (opt9_cache) {
+                            // Opt 9: publish miss_go to the GPU BEFORE the host
+                            // admission memcpy so admission latency is hidden.
+                            d.h_mb->n_pcie = n_pcie_dispatched;
+                            d.h_mb->n_miss = cpu_miss_total;
+                            std::atomic_thread_fence(std::memory_order_release);
+                            d.h_mb->miss_go = tag;
+                            admit_top_misses();
+                        } else if (!admit_overlap) {
                             admit_top_misses();
                         }
                     }
-                    if (n_miss_total > 0) {
+                    if (n_miss_total > 0 && !opt9_cache) {
                         d.h_mb->n_pcie = n_pcie_dispatched;
                         d.h_mb->n_miss = cpu_miss_total;
                         std::atomic_thread_fence(std::memory_order_release);
