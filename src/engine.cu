@@ -743,7 +743,8 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     if (d.cfg.spec_depth > Q4_MTP_MAX_T - 1) d.cfg.spec_depth = Q4_MTP_MAX_T - 1;
     if (d.cfg.spec_depth < 0) d.cfg.spec_depth = 0;
     if (d.cfg.lookup_max_t > Q4_MAX_VERIFY_T) d.cfg.lookup_max_t = Q4_MAX_VERIFY_T;
-    if (d.cfg.lookup_max_t < Q4_MTP_MAX_T) d.cfg.lookup_max_t = Q4_MTP_MAX_T;
+    const int min_lookup_t = d.cfg.spec_depth > 3 ? d.cfg.spec_depth + 1 : 4;
+    if (d.cfg.lookup_max_t < min_lookup_t) d.cfg.lookup_max_t = min_lookup_t;
     if (d.cfg.pf_chunk < 1) d.cfg.pf_chunk = 1;
     if (d.cfg.pf_chunk > Q4_PF_MAX_CHUNK) d.cfg.pf_chunk = Q4_PF_MAX_CHUNK;
     d.last_cuda_err = cudaSuccess;
@@ -752,6 +753,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
         if (sz <= d.cfg.lookup_max_t) sizes_mask |= (1u << sz);
     }
+    if (d.cfg.spec_depth == 4) sizes_mask |= 1u << 5; // T=5 only for --spec 4; spec <= 3 keeps its window set
     d.policy.set_sizes_mask(sizes_mask);
 
     std::string p_dense = cfg.pack_dir + "/dense.q4p";
@@ -1954,7 +1956,9 @@ void LeanLabEngine::commit_verify(int n_accept, int pos0, const int32_t *tokens)
         dense_ple_save_ckpt(d.d_ple_hist_step[n_accept - 1], d.d_ple_hist, d.stream);
     }
     d.cache.finish_tick(d.copy_stream);
-    cudaStreamSynchronize(d.stream);
+    // Commit work is device-only and every consumer runs later on d.stream, so FIFO order suffices.
+    static const bool nosync = runtime::env_on(runtime::kEnvIter1Nosync, true);
+    if (!nosync) cudaStreamSynchronize(d.stream);
     d.check_cuda("commit_verify");
 }
 

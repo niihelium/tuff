@@ -806,7 +806,7 @@ int main(int argc, char **argv) {
                    "  --init-ctx <n>             initial physical KV/indexer commit (default: 2048)\n"
                    "  --max-gen <n>              max completion tokens (default: 4096)\n"
                    "  --kv, --kv-quant <m>       int8 | k8v4 (default: int8)\n"
-                   "  --spec <n>                 MTP depth 0..3 (default: 3)\n"
+                   "  --spec <n>                 MTP depth 0..4 (default: 3)\n"
                    "  --no-mtp                   disable MTP\n"
                    "  --no-lookup                disable suffix lookup\n"
                    "  --lookup-max-t <n>         max lookup verify window (default: 12)\n"

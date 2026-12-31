@@ -42,7 +42,7 @@ constexpr int Q4_PLE_EOS      = 248044;
 constexpr float Q4_RMS_EPS    = 1e-6f;
 constexpr float Q4_ROPE_BASE  = 10000000.0f;
 constexpr int Q4_MAX_VERIFY_T = 12; // Lookup windows up to 12 (adaptive via DraftPolicy)
-constexpr int Q4_MTP_MAX_T    = 4;  // Dec7 MTP draft cap (verify T <= 4 for pure MTP)
+constexpr int Q4_MTP_MAX_T    = 5;  // MTP window cap: pending token + up to 4 drafts (--spec 4)
 constexpr int Q4_PF_MAX_CHUNK = 512; // Max chunked-prefill chunk size (C <= 512)
 
 static constexpr inline bool q4_is_attn(int il) {
