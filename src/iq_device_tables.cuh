@@ -1,9 +1,12 @@
 #pragma once
 // Auto-generated from iq_host_dequant.hpp (verbatim llama.cpp tables).
+// Opt 8: no __constant__ memory here. IQ3_S grid lives in global read-only
+// memory (staged into shared memory per CTA), and the IQ4_NL 16-entry signed
+// LUT is packed into four 32-bit registers for __byte_perm.
 #include <cstdint>
 namespace leanlab {
 
-__device__ __constant__ uint32_t kD_iq3sGrid[512] = {
+static __device__ const uint32_t kIq3sGridDev[512] = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -70,8 +73,11 @@ __device__ __constant__ uint32_t kD_iq3sGrid[512] = {
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 };
 
-__device__ __constant__ int8_t kD_iq4Values[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-};
+// IQ4_NL values {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}
+// packed little-endian as signed int8 bytes into 4 registers (zero memory ops).
+inline constexpr uint32_t kIq4Lut0 = 0xBFAD9881u; // nibbles 0..3
+inline constexpr uint32_t kIq4Lut1 = 0xF6EADDCFu; // nibbles 4..7
+inline constexpr uint32_t kIq4Lut2 = 0x26190D01u; // nibbles 8..11
+inline constexpr uint32_t kIq4Lut3 = 0x71594535u; // nibbles 12..15
 
 } // namespace leanlab

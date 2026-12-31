@@ -66,6 +66,13 @@ __device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t
     return r;
 }
 
+// (sel ? c : a) via a single LOP3: (a & ~sel) | (c & sel).
+__device__ __forceinline__ uint32_t lop3_mux(uint32_t a, uint32_t sel, uint32_t c) {
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xB8;" : "=r"(r) : "r"(a), "r"(sel), "r"(c));
+    return r;
+}
+
 __device__ __forceinline__ uint4 ld_v4_u32(const uint4 *ptr) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -153,32 +160,43 @@ __device__ __forceinline__ uint32_t iq_signs_off(uint32_t hm_off, uint32_t rows,
 }
 
 // 4-element IQ3_S grid word with per-element sign applied (signed int8 bytes).
-__device__ __forceinline__ uint32_t iq3s_code_word(uint8_t qs_byte, uint8_t qh_byte,
+__device__ __forceinline__ uint32_t iq3s_code_word(const uint32_t *__restrict__ s_grid,
+                                                   uint8_t qs_byte, uint8_t qh_byte,
                                                    int qh_bit, uint8_t sign_byte) {
     const int idx = static_cast<int>(qs_byte) | (((qh_byte >> qh_bit) & 1u) << 8);
-    const uint32_t grid = kD_iq3sGrid[idx];
-    const int sbase = (qh_bit & 1) * 4;
-    uint32_t out = 0;
+    const uint32_t grid = s_grid[idx];
+    const uint32_t sbits = (static_cast<uint32_t>(sign_byte) >> ((qh_bit & 1) * 4)) & 0x0Fu;
+    // Spread the 4 sign bits to byte lanes, then expand each bit to 0xFF/0x00.
+    const uint32_t smask = ((sbits * 0x00204081u) & 0x01010101u) * 0xFFu;
+    // Exact per-byte two's complement for 0..127 without cross-byte borrows:
+    // (0x80 - v) ^ 0x80 == (-v) & 0xFF.
+    const uint32_t neg = (0x80808080u - grid) ^ 0x80808080u;
+    return lop3_mux(grid, smask, neg);
+}
+
+// Cooperative global -> shared staging of the 512-entry IQ3_S grid once per CTA.
+template <int NTHREADS>
+__device__ __forceinline__ void iq3s_load_shared(uint32_t *s_grid, int tid) {
+    static_assert(512 % NTHREADS == 0, "IQ3_S grid load must divide 512 entries");
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        uint32_t v = (grid >> (8 * j)) & 0xFFu;
-        if ((sign_byte >> (sbase + j)) & 1u) v = (0u - v) & 0xFFu;
-        out |= v << (8 * j);
+    for (int k = 0; k < 512 / NTHREADS; ++k) {
+        const int i = tid + k * NTHREADS;
+        s_grid[i] = __ldg(&kIq3sGridDev[i]);
     }
-    return out;
 }
 
 // 4 IQ4_NL values from a 4-byte qs word, taking low (hi=0) or high (hi=1) nibbles.
-__device__ __forceinline__ uint32_t iq4_nibble_word(uint32_t qs4, int hi) {
-    uint32_t out = 0;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const uint32_t byte = (qs4 >> (8 * c)) & 0xFFu;
-        const uint32_t nib = hi ? (byte >> 4) : (byte & 15u);
-        const uint32_t v = static_cast<uint8_t>(kD_iq4Values[nib]);
-        out |= v << (8 * c);
-    }
-    return out;
+// Pure register LUT via __byte_perm (zero memory/constant loads).
+template <int HI>
+__device__ __forceinline__ uint32_t iq4_nibble_word(uint32_t qs4) {
+    const uint32_t nib = HI ? ((qs4 >> 4) & 0x0F0F0F0Fu) : (qs4 & 0x0F0F0F0Fu);
+    const uint32_t t = nib & 0x07070707u;
+    const uint32_t x = (t | (t >> 4)) & 0x00FF00FFu;
+    const uint32_t sel = (x | (x >> 8)) & 0x0000FFFFu;
+    const uint32_t lo = __byte_perm(kIq4Lut0, kIq4Lut1, sel);
+    const uint32_t hi = __byte_perm(kIq4Lut2, kIq4Lut3, sel);
+    const uint32_t hm = ((nib >> 3) & 0x01010101u) * 0xFFu;
+    return lop3_mux(lo, hm, hi);
 }
 
 // -----------------------------------------------------------------------------
@@ -944,6 +962,7 @@ __global__ void moe_gu_q45k_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs
 // -----------------------------------------------------------------------------
 template <int T>
 __device__ __forceinline__ void moe_gu_iq3s_row(
+    const uint32_t *__restrict__ s_grid,
     const uint8_t *base, uint32_t mask,
     const MoeQ81Block *__restrict__ x_q8,
     uint32_t qs_off, uint32_t qh_off,
@@ -982,10 +1001,10 @@ __device__ __forceinline__ void moe_gu_iq3s_row(
                              | (static_cast<uint32_t>(w_qs[u_blk * 64 + 2 * lane + 1]) << 8);
         const uint8_t g_sgb = w_sg[g_blk * 32 + lane];
         const uint8_t u_sgb = w_sg[u_blk * 32 + lane];
-        const uint32_t gw0 = iq3s_code_word(static_cast<uint8_t>(g_qs2 & 0xFFu), g_qhb, 2 * sub, g_sgb);
-        const uint32_t gw1 = iq3s_code_word(static_cast<uint8_t>(g_qs2 >> 8), g_qhb, 2 * sub + 1, g_sgb);
-        const uint32_t uw0 = iq3s_code_word(static_cast<uint8_t>(u_qs2 & 0xFFu), u_qhb, 2 * sub, u_sgb);
-        const uint32_t uw1 = iq3s_code_word(static_cast<uint8_t>(u_qs2 >> 8), u_qhb, 2 * sub + 1, u_sgb);
+        const uint32_t gw0 = iq3s_code_word(s_grid, static_cast<uint8_t>(g_qs2 & 0xFFu), g_qhb, 2 * sub, g_sgb);
+        const uint32_t gw1 = iq3s_code_word(s_grid, static_cast<uint8_t>(g_qs2 >> 8), g_qhb, 2 * sub + 1, g_sgb);
+        const uint32_t uw0 = iq3s_code_word(s_grid, static_cast<uint8_t>(u_qs2 & 0xFFu), u_qhb, 2 * sub, u_sgb);
+        const uint32_t uw1 = iq3s_code_word(s_grid, static_cast<uint8_t>(u_qs2 >> 8), u_qhb, 2 * sub + 1, u_sgb);
 
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -1030,6 +1049,10 @@ __global__ void moe_gu_iq3s_kernel(const uint8_t *const *__restrict__ gu_ptrs,
                                    int t_off = 0) {
     const int lane = static_cast<int>(threadIdx.x);
     const int warp_id = static_cast<int>(threadIdx.y);
+    const int tid = warp_id * kWarp + lane;
+    __shared__ uint32_t s_iq3s[512];
+    iq3s_load_shared<kWarps * kWarp>(s_iq3s, tid);
+    __syncthreads();
     const int e = static_cast<int>(blockIdx.y);
     const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
     const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
@@ -1041,7 +1064,7 @@ __global__ void moe_gu_iq3s_kernel(const uint8_t *const *__restrict__ gu_ptrs,
 
     const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
     float *row_out = act_out + static_cast<size_t>(e) * stride_t * Q4_INTER + r;
-    moe_gu_iq3s_row<T>(base, mask, x_q8, qs_off, qh_off, sc_off, d_off,
+    moe_gu_iq3s_row<T>(s_iq3s, base, mask, x_q8, qs_off, qh_off, sc_off, d_off,
                        lane, r, row_out, Q4_INTER);
 }
 
@@ -1075,10 +1098,10 @@ __device__ __forceinline__ void moe_gu_iq4xs_row(
         const int usc = static_cast<int>(w_sc[u_blk * 8 + g]);
         const uint32_t g_qs4 = w_qs[g_blk * 32 + g * 4 + sub];
         const uint32_t u_qs4 = w_qs[u_blk * 32 + g * 4 + sub];
-        const uint32_t gwl = iq4_nibble_word(g_qs4, 0);
-        const uint32_t gwh = iq4_nibble_word(g_qs4, 1);
-        const uint32_t uwl = iq4_nibble_word(u_qs4, 0);
-        const uint32_t uwh = iq4_nibble_word(u_qs4, 1);
+        const uint32_t gwl = iq4_nibble_word<0>(g_qs4);
+        const uint32_t gwh = iq4_nibble_word<1>(g_qs4);
+        const uint32_t uwl = iq4_nibble_word<0>(u_qs4);
+        const uint32_t uwh = iq4_nibble_word<1>(u_qs4);
 
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -1174,10 +1197,10 @@ __device__ __forceinline__ void moe_gu_iq4nl_row(
             int gp = 0, up = 0;
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                gp = __dp4a(static_cast<int>(iq4_nibble_word(gqs[w], 0)), qi[w], gp);
-                gp = __dp4a(static_cast<int>(iq4_nibble_word(gqs[w], 1)), qi[4 + w], gp);
-                up = __dp4a(static_cast<int>(iq4_nibble_word(uqs[w], 0)), qi[w], up);
-                up = __dp4a(static_cast<int>(iq4_nibble_word(uqs[w], 1)), qi[4 + w], up);
+                gp = __dp4a(static_cast<int>(iq4_nibble_word<0>(gqs[w])), qi[w], gp);
+                gp = __dp4a(static_cast<int>(iq4_nibble_word<1>(gqs[w])), qi[4 + w], gp);
+                up = __dp4a(static_cast<int>(iq4_nibble_word<0>(uqs[w])), qi[w], up);
+                up = __dp4a(static_cast<int>(iq4_nibble_word<1>(uqs[w])), qi[4 + w], up);
             }
             const float dxd = xb->d;
             g_acc[t] += static_cast<float>(gp) * (dxd * gd);
@@ -1240,6 +1263,11 @@ __global__ void moe_gu_iq3s_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs
     static_assert(kQ8Rows % WARPS == 0, "fused GU warps must divide 32 rows");
     const int lane = static_cast<int>(threadIdx.x);
     const int warp_id = static_cast<int>(threadIdx.y);
+    const int tid = warp_id * kWarp + lane;
+    __shared__ float s_act[T * kQ8Rows];
+    __shared__ uint32_t s_iq3s[512];
+    iq3s_load_shared<WARPS * kWarp>(s_iq3s, tid);
+    __syncthreads();
     const int e = static_cast<int>(blockIdx.y);
     const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
     if (n_eff <= 0 || e >= n_eff) return;
@@ -1247,13 +1275,12 @@ __global__ void moe_gu_iq3s_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs
     const uint8_t *base = gu_ptrs[e];
     if (!base || mask == 0u) return;
 
-    __shared__ float s_act[T * kQ8Rows];
     const int r0 = static_cast<int>(blockIdx.x) * kQ8Rows;
     constexpr int kRowsPerWarp = kQ8Rows / WARPS;
 #pragma unroll 1
     for (int k = 0; k < kRowsPerWarp; ++k) {
         const int local_row = warp_id + k * WARPS;
-        moe_gu_iq3s_row<T>(base, mask, x_q8, qs_off, qh_off, sc_off, d_off,
+        moe_gu_iq3s_row<T>(s_iq3s, base, mask, x_q8, qs_off, qh_off, sc_off, d_off,
                            lane, r0 + local_row, s_act + local_row, kQ8Rows);
     }
     __syncthreads();
@@ -1683,6 +1710,10 @@ __global__ void moe_dn_iq3s_kernel(const uint8_t *const *__restrict__ dn_ptrs,
     const int lane8 = lane & 7;
     const int row_in_warp = lane >> 3;
     const int warp_id = static_cast<int>(threadIdx.y);
+    const int tid = warp_id * kWarp + lane;
+    __shared__ uint32_t s_iq3s[512];
+    iq3s_load_shared<kWarps * kWarp>(s_iq3s, tid);
+    __syncthreads();
     const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
     if (row >= Q4_N_EMBD) return;
     const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
@@ -1716,7 +1747,7 @@ __global__ void moe_dn_iq3s_kernel(const uint8_t *const *__restrict__ dn_ptrs,
             uint32_t ww[8];
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
-                ww[c] = iq3s_code_word(qs_p[c], qhb, c, sg_p[c >> 1]);
+                ww[c] = iq3s_code_word(s_iq3s, qs_p[c], qhb, c, sg_p[c >> 1]);
             }
             const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * stride_t * kDnQ8Row
                                     + sb * 8 + g;
@@ -1789,8 +1820,8 @@ __global__ void moe_dn_iq4xs_kernel(const uint8_t *const *__restrict__ dn_ptrs,
             uint32_t wl[4], wh[4];
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                wl[w] = iq4_nibble_word(qsw[w], 0);
-                wh[w] = iq4_nibble_word(qsw[w], 1);
+                wl[w] = iq4_nibble_word<0>(qsw[w]);
+                wh[w] = iq4_nibble_word<1>(qsw[w]);
             }
             const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * stride_t * kDnQ8Row
                                     + sb * 8 + g;
@@ -1862,8 +1893,8 @@ __global__ void moe_dn_iq4nl_kernel(const uint8_t *const *__restrict__ dn_ptrs,
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const uint32_t q4 = w_qs[blk * 4 + w];
-                wl[w] = iq4_nibble_word(q4, 0);
-                wh[w] = iq4_nibble_word(q4, 1);
+                wl[w] = iq4_nibble_word<0>(q4);
+                wh[w] = iq4_nibble_word<1>(q4);
             }
             const MoeQ81Block *ae = act_q8 + static_cast<size_t>(e) * stride_t * kDnQ8Row + b;
 #pragma unroll
@@ -2532,6 +2563,10 @@ __global__ void moe_gu_iq3s_pf_kernel(const uint8_t *const *__restrict__ gu_ptrs
                                       int n_tasks) {
     const int lane = static_cast<int>(threadIdx.x);
     const int warp_id = static_cast<int>(threadIdx.y);
+    const int tid = warp_id * kWarp + lane;
+    __shared__ uint32_t s_iq3s[512];
+    iq3s_load_shared<kWarps * kWarp>(s_iq3s, tid);
+    __syncthreads();
     const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
     const int task = static_cast<int>(blockIdx.y);
     if (task >= n_tasks || r >= Q4_INTER) return;
@@ -2572,10 +2607,10 @@ __global__ void moe_gu_iq3s_pf_kernel(const uint8_t *const *__restrict__ gu_ptrs
                              | (static_cast<uint32_t>(w_qs[u_blk * 64 + 2 * lane + 1]) << 8);
         const uint8_t g_sgb = w_sg[g_blk * 32 + lane];
         const uint8_t u_sgb = w_sg[u_blk * 32 + lane];
-        const uint32_t gw0 = iq3s_code_word(static_cast<uint8_t>(g_qs2 & 0xFFu), g_qhb, 2 * sub, g_sgb);
-        const uint32_t gw1 = iq3s_code_word(static_cast<uint8_t>(g_qs2 >> 8), g_qhb, 2 * sub + 1, g_sgb);
-        const uint32_t uw0 = iq3s_code_word(static_cast<uint8_t>(u_qs2 & 0xFFu), u_qhb, 2 * sub, u_sgb);
-        const uint32_t uw1 = iq3s_code_word(static_cast<uint8_t>(u_qs2 >> 8), u_qhb, 2 * sub + 1, u_sgb);
+        const uint32_t gw0 = iq3s_code_word(s_iq3s, static_cast<uint8_t>(g_qs2 & 0xFFu), g_qhb, 2 * sub, g_sgb);
+        const uint32_t gw1 = iq3s_code_word(s_iq3s, static_cast<uint8_t>(g_qs2 >> 8), g_qhb, 2 * sub + 1, g_sgb);
+        const uint32_t uw0 = iq3s_code_word(s_iq3s, static_cast<uint8_t>(u_qs2 & 0xFFu), u_qhb, 2 * sub, u_sgb);
+        const uint32_t uw1 = iq3s_code_word(s_iq3s, static_cast<uint8_t>(u_qs2 >> 8), u_qhb, 2 * sub + 1, u_sgb);
 
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
@@ -2651,10 +2686,10 @@ __global__ void moe_gu_iq4xs_pf_kernel(const uint8_t *const *__restrict__ gu_ptr
         const int usc = static_cast<int>(w_sc[u_blk * 8 + g]);
         const uint32_t g_qs4 = w_qs[g_blk * 32 + g * 4 + sub];
         const uint32_t u_qs4 = w_qs[u_blk * 32 + g * 4 + sub];
-        const uint32_t gwl = iq4_nibble_word(g_qs4, 0);
-        const uint32_t gwh = iq4_nibble_word(g_qs4, 1);
-        const uint32_t uwl = iq4_nibble_word(u_qs4, 0);
-        const uint32_t uwh = iq4_nibble_word(u_qs4, 1);
+        const uint32_t gwl = iq4_nibble_word<0>(g_qs4);
+        const uint32_t gwh = iq4_nibble_word<1>(g_qs4);
+        const uint32_t uwl = iq4_nibble_word<0>(u_qs4);
+        const uint32_t uwh = iq4_nibble_word<1>(u_qs4);
 
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
@@ -2738,10 +2773,10 @@ __global__ void moe_gu_iq4nl_pf_kernel(const uint8_t *const *__restrict__ gu_ptr
             int gp = 0, up = 0;
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                gp = __dp4a(static_cast<int>(iq4_nibble_word(gqs[w], 0)), qi[w], gp);
-                gp = __dp4a(static_cast<int>(iq4_nibble_word(gqs[w], 1)), qi[4 + w], gp);
-                up = __dp4a(static_cast<int>(iq4_nibble_word(uqs[w], 0)), qi[w], up);
-                up = __dp4a(static_cast<int>(iq4_nibble_word(uqs[w], 1)), qi[4 + w], up);
+                gp = __dp4a(static_cast<int>(iq4_nibble_word<0>(gqs[w])), qi[w], gp);
+                gp = __dp4a(static_cast<int>(iq4_nibble_word<1>(gqs[w])), qi[4 + w], gp);
+                up = __dp4a(static_cast<int>(iq4_nibble_word<0>(uqs[w])), qi[w], up);
+                up = __dp4a(static_cast<int>(iq4_nibble_word<1>(uqs[w])), qi[4 + w], up);
             }
             const float dxd = xb->d;
             g_acc[t] += static_cast<float>(gp) * (dxd * gd);
@@ -3015,6 +3050,10 @@ __global__ void moe_dn_iq3s_pf_kernel(const uint8_t *const *__restrict__ dn_ptrs
     const int lane8 = lane & 7;
     const int row_in_warp = lane >> 3;
     const int warp_id = static_cast<int>(threadIdx.y);
+    const int tid = warp_id * kWarp + lane;
+    __shared__ uint32_t s_iq3s[512];
+    iq3s_load_shared<kWarps * kWarp>(s_iq3s, tid);
+    __syncthreads();
     const int row = (static_cast<int>(blockIdx.x) * kWarps + warp_id) * 4 + row_in_warp;
     if (row >= Q4_N_EMBD) return;
     const uint32_t signs_off = iq_signs_off(qh_off, Q4_N_EMBD, kDnQ3Blk);
@@ -3048,7 +3087,7 @@ __global__ void moe_dn_iq3s_pf_kernel(const uint8_t *const *__restrict__ dn_ptrs
             uint32_t ww[8];
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
-                ww[c] = iq3s_code_word(qs_p[c], qhb, c, sg_p[c >> 1]);
+                ww[c] = iq3s_code_word(s_iq3s, qs_p[c], qhb, c, sg_p[c >> 1]);
             }
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
@@ -3122,8 +3161,8 @@ __global__ void moe_dn_iq4xs_pf_kernel(const uint8_t *const *__restrict__ dn_ptr
             uint32_t wl[4], wh[4];
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                wl[w] = iq4_nibble_word(qsw[w], 0);
-                wh[w] = iq4_nibble_word(qsw[w], 1);
+                wl[w] = iq4_nibble_word<0>(qsw[w]);
+                wh[w] = iq4_nibble_word<1>(qsw[w]);
             }
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
@@ -3197,8 +3236,8 @@ __global__ void moe_dn_iq4nl_pf_kernel(const uint8_t *const *__restrict__ dn_ptr
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const uint32_t q4 = w_qs[blk * 4 + w];
-                wl[w] = iq4_nibble_word(q4, 0);
-                wh[w] = iq4_nibble_word(q4, 1);
+                wl[w] = iq4_nibble_word<0>(q4);
+                wh[w] = iq4_nibble_word<1>(q4);
             }
 #pragma unroll
             for (int t = 0; t < TT; ++t) {

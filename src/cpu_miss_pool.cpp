@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -62,6 +63,16 @@ static inline bool zen3_q45k_enabled() {
 static inline bool zen3_iq_enabled() {
     static const bool on = env_on(runtime::kEnvZen3Iq, true);
     return on;
+}
+
+static inline bool opt8_cpu_spin_enabled() {
+    static const bool on = env_on(runtime::kEnvOpt8CpuSpin, true);
+    return on;
+}
+
+static inline int opt8_cpu_spin_ms() {
+    static const int ms = std::max(0, env_int(runtime::kEnvCpuSpinMs, 2));
+    return ms;
 }
 
 struct block_q2_0 {
@@ -182,7 +193,7 @@ static inline int nearest_int(float fval) {
     return static_cast<int>(std::lrintf(fval));
 }
 
-static inline void quantize_row_q8_K(const float *x, block_q8_K *y, int k) {
+static inline void quantize_row_q8_K_scalar(const float *x, block_q8_K *y, int k) {
     const int nb = k / kQK_K;
     for (int i = 0; i < nb; ++i) {
         float max_v = 0.0f;
@@ -211,6 +222,105 @@ static inline void quantize_row_q8_K(const float *x, block_q8_K *y, int k) {
         y[i].d = 1.0f / iscale;
         x += kQK_K;
     }
+}
+
+// Opt 8: AVX2 port of ggml's quantize_row_q8_K_ref (same per-value arithmetic,
+// rounding and bsums as Strata's q8k_quant_avx2 so the bytes are identical).
+#if defined(__AVX2__)
+static inline void quantize_row_q8_K_avx2(const float *x, block_q8_K *y, int k) {
+    const int nb = k / kQK_K;
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 magic = _mm256_set1_ps(12582912.f);
+    const __m256i mant = _mm256_set1_epi32(0x007fffff), off = _mm256_set1_epi32(0x00400000);
+    const __m256i c127 = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    for (int i = 0; i < nb; ++i, x += kQK_K) {
+        __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
+        __m256 m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
+        for (int j = 0; j < kQK_K; j += 32) {
+            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), m0);
+            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), m1);
+            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
+            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
+        }
+        const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        const float amax = _mm_cvtss_f32(h);
+        if (!amax) {
+            y[i].d = 0.0f;
+            std::memset(y[i].qs, 0, kQK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
+        float mx = 0.0f;
+        const __m256 va = _mm256_set1_ps(amax);
+        for (int j = 0; j < kQK_K; j += 32) {
+            const uint32_t m0k = static_cast<uint32_t>(_mm256_movemask_ps(
+                _mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), va, _CMP_EQ_OQ)));
+            const uint32_t m1k = static_cast<uint32_t>(_mm256_movemask_ps(
+                _mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), va, _CMP_EQ_OQ)));
+            const uint32_t m2k = static_cast<uint32_t>(_mm256_movemask_ps(
+                _mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), va, _CMP_EQ_OQ)));
+            const uint32_t m3k = static_cast<uint32_t>(_mm256_movemask_ps(
+                _mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), va, _CMP_EQ_OQ)));
+            const uint32_t msk = m0k | (m1k << 8) | (m2k << 16) | (m3k << 24);
+            if (msk) {
+#if defined(_MSC_VER)
+                unsigned long b = 0;
+                _BitScanForward(&b, msk);
+                mx = x[j + static_cast<int>(b)];
+#else
+                mx = x[j + __builtin_ctz(msk)];
+#endif
+                break;
+            }
+        }
+        const float iscale = -127.0f / mx;
+        const __m256 vis = _mm256_set1_ps(iscale);
+        for (int j = 0; j < kQK_K; j += 32) {
+            __m256i v[4];
+            for (int q = 0; q < 4; ++q) {
+                __m256 p = _mm256_mul_ps(vis, _mm256_loadu_ps(x + j + 8 * q));
+#if defined(__GNUC__) && !defined(__clang__)
+                // Keep the reference's separate multiply then add (no FMA contraction).
+                __asm__("" : "+x"(p));
+#endif
+                const __m256 t = _mm256_add_ps(p, magic);
+                v[q] = _mm256_min_epi32(
+                    _mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(t), mant), off), c127);
+                // Cast MIN(127, v) to int8 (keeps low byte), matching the reference.
+                v[q] = _mm256_srai_epi32(_mm256_slli_epi32(v[q], 24), 24);
+            }
+            const __m256i p16a = _mm256_packs_epi32(v[0], v[1]);
+            const __m256i p16b = _mm256_packs_epi32(v[2], v[3]);
+            const __m256i p8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(y[i].qs + j), p8);
+            const __m256i psum16 = _mm256_maddubs_epi16(one8, p8);
+            const __m256i psum32 = _mm256_madd_epi16(psum16, one16);
+            const __m256i h1 = _mm256_hadd_epi32(psum32, psum32);
+            const __m256i h2 = _mm256_hadd_epi32(h1, h1);
+            y[i].bsums[j / 16 + 0] = static_cast<int16_t>(
+                _mm_cvtsi128_si32(_mm256_castsi256_si128(h2)));
+            y[i].bsums[j / 16 + 1] = static_cast<int16_t>(
+                _mm_cvtsi128_si32(_mm256_extracti128_si256(h2, 1)));
+        }
+        y[i].d = 1.0f / iscale;
+    }
+}
+#endif
+
+static inline void quantize_row_q8_K(const float *x, block_q8_K *y, int k) {
+#if defined(__AVX2__)
+    if (opt8_cpu_spin_enabled()) {
+        quantize_row_q8_K_avx2(x, y, k);
+        return;
+    }
+#endif
+    quantize_row_q8_K_scalar(x, y, k);
 }
 
 static inline void quantize_row_q8_0(const float *x, Q80Act *y, int k) {
@@ -2439,9 +2549,11 @@ struct CpuMissPool::Impl {
     void start(int nt) {
         n_threads = std::max(1, std::min(kMaxThreads, nt));
         if (n_threads == 1) return;
+        const bool opt8_spin = opt8_cpu_spin_enabled();
+        const int spin_ms = opt8_cpu_spin_ms();
         workers.reserve(n_threads - 1);
         for (int tid = 1; tid < n_threads; ++tid) {
-            workers.emplace_back([this, tid]() {
+            workers.emplace_back([this, tid, opt8_spin, spin_ms]() {
                 cpu_set_t set;
                 CPU_ZERO(&set);
                 CPU_SET(kPhysCores[tid], &set);
@@ -2451,10 +2563,27 @@ struct CpuMissPool::Impl {
                 for (;;) {
                     uint64_t cur = job_gen.load(std::memory_order_acquire);
                     if (cur == seen) {
-                        for (int s = 0; s < 2000; ++s) {
-                            _mm_pause();
-                            cur = job_gen.load(std::memory_order_acquire);
-                            if (cur != seen || stop.load(std::memory_order_relaxed)) break;
+                        if (opt8_spin) {
+                            if (spin_ms > 0) {
+                                const auto deadline =
+                                    std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(spin_ms);
+                                for (;;) {
+                                    for (int s = 0; s < 256; ++s) {
+                                        _mm_pause();
+                                        cur = job_gen.load(std::memory_order_acquire);
+                                        if (cur != seen || stop.load(std::memory_order_relaxed)) break;
+                                    }
+                                    if (cur != seen || stop.load(std::memory_order_acquire)) break;
+                                    if (std::chrono::steady_clock::now() >= deadline) break;
+                                }
+                            }
+                        } else {
+                            for (int s = 0; s < 2000; ++s) {
+                                _mm_pause();
+                                cur = job_gen.load(std::memory_order_acquire);
+                                if (cur != seen || stop.load(std::memory_order_relaxed)) break;
+                            }
                         }
                     }
                     if (cur == seen && !stop.load(std::memory_order_acquire)) {
