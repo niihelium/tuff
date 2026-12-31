@@ -2192,7 +2192,10 @@ static bool env_on(const char *name) {
 }
 
 static bool wide_on() {
-    static const bool on = env_on("TUFF_WIDE_T");
+    static const bool on = [] {
+        const char *e = std::getenv("TUFF_WIDE_T");
+        return e && std::atoi(e) != 0;
+    }();
     return on;
 }
 
