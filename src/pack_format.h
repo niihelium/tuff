@@ -62,6 +62,8 @@ enum QType : uint32_t {
     QT_Q5_K = 13,
     QT_Q6_K = 14,
     QT_IQ4_NL = 20,
+    QT_IQ3_S = 21,
+    QT_IQ4_XS = 23,
     QT_BF16 = 30,
     QT_Q2_0 = 42,
 };
@@ -127,6 +129,14 @@ struct DenseHeader {
 //         For Q2_0 (blk=64, n_blk = in_dim/64 = 32):
 //           uint8_t  qs    [2 * inter * n_blk * 16]    (align 128)
 //           uint16_t d     [2 * inter * n_blk]         (fp16, align 128)
+//         For IQ3_S (superblock = 256 elems):
+//           uint8_t  qs    [2 * inter * n_sb * 64]     (gu_qs_off)
+//           uint8_t  qh    [2 * inter * n_sb * 8]      (gu_hm_off; 9th grid-index bit)
+//           uint8_t  signs [2 * inter * n_sb * 32]     (no desc slot: q4_align_up(gu_hm_off + qh bytes))
+//           int8_t   sc    [2 * inter * n_sb * 8]      (gu_sc_off; pre-expanded 1 + 2*nibble)
+//           uint16_t d     [2 * inter * n_sb]          (gu_d_off)
+//         For IQ4_XS: qs [.. * n_sb * 128], sc [.. * n_sb * 8] (ls - 32), d [.. * n_sb]; no hm.
+//         For IQ4_NL (blk=32): qs [.. * n_blk * 16], d [.. * n_blk]; no hm/sc.
 //         For Q4_K / Q5_K (raw aligned blocks per row, row stride padded to 128B):
 //           row r_gu = 2*r (gate), 2*r+1 (up), raw GGML blocks padded to 16B.
 //   - Down blob: size `dn_slot_bytes` (128B aligned), `n_embd` rows of length `inter`,
@@ -202,6 +212,9 @@ static constexpr inline size_t q4_ggml_row_bytes(uint32_t qt, int n) {
         case QT_Q4_K: return (size_t)(n / 256) * 144;
         case QT_Q5_K: return (size_t)(n / 256) * 176;
         case QT_Q6_K: return (size_t)(n / 256) * 210;
+        case QT_IQ4_NL: return (size_t)(n / 32) * 18;
+        case QT_IQ3_S:  return (size_t)(n / 256) * 110;
+        case QT_IQ4_XS: return (size_t)(n / 256) * 136;
         default:      return 0;
     }
 }
