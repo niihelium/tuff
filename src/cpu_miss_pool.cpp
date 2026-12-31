@@ -104,6 +104,28 @@ static inline float silu_f32(float x) {
     return x / (1.0f + std::exp(-x));
 }
 
+static inline void prefetch_row_t0(const uint8_t *p, size_t bytes) {
+#if defined(__SSE__) || defined(__AVX2__)
+    for (size_t off = 0; off < bytes; off += 64) {
+        _mm_prefetch(reinterpret_cast<const char *>(p + off), _MM_HINT_T0);
+    }
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
+static inline void prefetch_row_t1(const uint8_t *p, size_t bytes) {
+#if defined(__SSE__) || defined(__AVX2__)
+    for (size_t off = 0; off < bytes; off += 64) {
+        _mm_prefetch(reinterpret_cast<const char *>(p + off), _MM_HINT_T1);
+    }
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
 static inline __m256i set_m128i(__m128i hi, __m128i lo) {
     return _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
@@ -626,6 +648,8 @@ static void run_job_worker(JobCtx *c) {
     const int gu_chunks = c->gu_chunks_per_exp;
     const int total_gu = c->n_uniq * gu_chunks;
     const int gu_rows_per_chunk = (Q4_INTER + gu_chunks - 1) / gu_chunks;
+    constexpr int kGuPrefetchRows = 2;
+    constexpr int kDnPrefetchRows = 4;
 
     // Phase A: Gate + Up + SiLU (1 weight load reused across all nt tokens of expert u)
     for (;;) {
@@ -652,6 +676,11 @@ static void run_job_worker(JobCtx *c) {
         float g_out[Q4_MAX_VERIFY_T];
         float u_out[Q4_MAX_VERIFY_T];
         for (int r = r0; r < r1; ++r) {
+            if (r + kGuPrefetchRows < r1) {
+                const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
+                prefetch_row_t0(gw + pr * c->gate_rb, c->gate_rb);
+                prefetch_row_t0(uw + pr * c->up_rb, c->up_rb);
+            }
             const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
             const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
             for (int p0 = 0; p0 < nt; p0 += 4) {
@@ -701,6 +730,16 @@ static void run_job_worker(JobCtx *c) {
             const uint8_t *dw = c->layer_base
                               + static_cast<size_t>(um.expert_id) * c->desc.expert_stride
                               + dn_off;
+            // Warm L2 with the first rows of the next random expert while this one computes.
+            if (u + 1 < c->n_uniq) {
+                const UniqMiss &umn = c->uniq[u + 1];
+                const uint8_t *dwn = c->layer_base
+                                   + static_cast<size_t>(umn.expert_id) * c->desc.expert_stride
+                                   + dn_off;
+                for (int k = 0; k < kDnPrefetchRows && r0 + k < r1; ++k) {
+                    prefetch_row_t1(dwn + static_cast<size_t>(r0 + k) * c->down_rb, c->down_rb);
+                }
+            }
 
             const block_q8_K *yk[Q4_MAX_VERIFY_T];
             const Q80Act *y0[Q4_MAX_VERIFY_T];
@@ -712,6 +751,10 @@ static void run_job_worker(JobCtx *c) {
 
             float d_out[Q4_MAX_VERIFY_T];
             for (int r = r0; r < r1; ++r) {
+                if (r + kDnPrefetchRows < r1) {
+                    const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
+                    prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
+                }
                 const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
                 for (int p0 = 0; p0 < nt; p0 += 4) {
                     const int nc = std::min(4, nt - p0);

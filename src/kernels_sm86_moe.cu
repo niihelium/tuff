@@ -19,6 +19,11 @@ static constexpr int kGuQ20Blk = Q4_N_EMBD / kQK2_0;  // 32
 static constexpr int kDnQ20Blk = Q4_INTER  / kQK2_0;  // 8
 static constexpr int kGuQ8Row = Q4_N_EMBD / kQ8Blk;   // 64
 static constexpr int kDnQ8Row = Q4_INTER  / kQ8Blk;   // 16
+static constexpr int kQ8Rows  = kQ8Blk;               // 32 rows per Q8_1 block
+static_assert(Q4_INTER % kQ8Rows == 0, "Q4_INTER must be divisible by 32");
+static_assert(Q4_INTER / kQ8Rows == kDnQ8Row, "Q8_1 row block count mismatch");
+static constexpr int kFusedWarps32 = 32;              // 1024 threads, 1 row/warp (Q3_K/Q2_K)
+static constexpr int kFusedWarps16 = 16;              // 512 threads, 2 rows/warp (Q2_0/Q4_K/Q5_K)
 
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + __expf(-x));
@@ -198,29 +203,14 @@ __global__ void quant_act_q8_1_masked_kernel(const float *__restrict__ act,
 // -----------------------------------------------------------------------------
 // Fused Gate+Up + SiLU kernels (1 warp per intermediate row r, T in 1..4; SLICED=true handles T=5..Q4_MAX_VERIFY_T via shifted chunks)
 // -----------------------------------------------------------------------------
-template <int T, bool SLICED = false>
-__launch_bounds__(kWarps * kWarp, 4)
-__global__ void moe_gu_q3k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
-                                  const uint32_t *__restrict__ tok_mask,
-                                  const MoeQ81Block *__restrict__ x_q8,
-                                  float *__restrict__ act_out,
-                                  uint32_t qs_off, uint32_t hm_off,
-                                  uint32_t sc_off, uint32_t d_off,
-                                  int n_uniq,
-                                  const int *__restrict__ d_n_uniq = nullptr,
-                                  int t_stride = T,
-                                  int t_off = 0) {
-    const int lane = static_cast<int>(threadIdx.x);
-    const int warp_id = static_cast<int>(threadIdx.y);
-    const int e = static_cast<int>(blockIdx.y);
-    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
-    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
-    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
-
-    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
-    const uint8_t *base = gu_ptrs[e];
-    if (!base || mask == 0u) return;
-
+template <int T>
+__device__ __forceinline__ void moe_gu_q3k_row(
+    const uint8_t *base, uint32_t mask,
+    const MoeQ81Block *__restrict__ x_q8,
+    uint32_t qs_off, uint32_t hm_off,
+    uint32_t sc_off, uint32_t d_off,
+    int lane, int r,
+    float *__restrict__ row_out, int row_out_stride) {
     const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
     const uint4 *w_hm = reinterpret_cast<const uint4 *>(base + hm_off);
     const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
@@ -290,19 +280,19 @@ __global__ void moe_gu_q3k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
         const float gs = warp_sum(g_acc[t] * g_d3);
         const float us = warp_sum(u_acc[t] * u_d3);
         if (lane == 0) {
-            const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
-            act_out[(static_cast<size_t>(e) * stride_t + t) * Q4_INTER + r] = silu_f32(gs) * us;
+            row_out[static_cast<size_t>(t) * row_out_stride] = silu_f32(gs) * us;
         }
     }
 }
 
 template <int T, bool SLICED = false>
 __launch_bounds__(kWarps * kWarp, 4)
-__global__ void moe_gu_q2k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+__global__ void moe_gu_q3k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
                                   const uint32_t *__restrict__ tok_mask,
                                   const MoeQ81Block *__restrict__ x_q8,
                                   float *__restrict__ act_out,
-                                  uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
+                                  uint32_t qs_off, uint32_t hm_off,
+                                  uint32_t sc_off, uint32_t d_off,
                                   int n_uniq,
                                   const int *__restrict__ d_n_uniq = nullptr,
                                   int t_stride = T,
@@ -318,6 +308,19 @@ __global__ void moe_gu_q2k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
     const uint8_t *base = gu_ptrs[e];
     if (!base || mask == 0u) return;
 
+    const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
+    float *row_out = act_out + static_cast<size_t>(e) * stride_t * Q4_INTER + r;
+    moe_gu_q3k_row<T>(base, mask, x_q8, qs_off, hm_off, sc_off, d_off,
+                      lane, r, row_out, Q4_INTER);
+}
+
+template <int T>
+__device__ __forceinline__ void moe_gu_q2k_row(
+    const uint8_t *base, uint32_t mask,
+    const MoeQ81Block *__restrict__ x_q8,
+    uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
+    int lane, int r,
+    float *__restrict__ row_out, int row_out_stride) {
     const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
     const uint4 *w_sc = reinterpret_cast<const uint4 *>(base + sc_off);
     const half2 *w_d  = reinterpret_cast<const half2 *>(base + d_off);
@@ -385,24 +388,23 @@ __global__ void moe_gu_q2k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
         const float gs = warp_sum(g_dd.x * g_pos[t] - g_dd.y * g_neg[t]);
         const float us = warp_sum(u_dd.x * u_pos[t] - u_dd.y * u_neg[t]);
         if (lane == 0) {
-            const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
-            act_out[(static_cast<size_t>(e) * stride_t + t) * Q4_INTER + r] = silu_f32(gs) * us;
+            row_out[static_cast<size_t>(t) * row_out_stride] = silu_f32(gs) * us;
         }
     }
 }
 
 template <int T, bool SLICED = false>
 __launch_bounds__(kWarps * kWarp, 4)
-__global__ void moe_gu_q20_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+__global__ void moe_gu_q2k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
                                   const uint32_t *__restrict__ tok_mask,
                                   const MoeQ81Block *__restrict__ x_q8,
                                   float *__restrict__ act_out,
-                                  uint32_t qs_off, uint32_t d_off,
+                                  uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
                                   int n_uniq,
                                   const int *__restrict__ d_n_uniq = nullptr,
                                   int t_stride = T,
                                   int t_off = 0) {
-    const int lane = static_cast<int>(threadIdx.x); // 0..31 = 1 block of 64 elems each
+    const int lane = static_cast<int>(threadIdx.x);
     const int warp_id = static_cast<int>(threadIdx.y);
     const int e = static_cast<int>(blockIdx.y);
     const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
@@ -413,6 +415,19 @@ __global__ void moe_gu_q20_kernel(const uint8_t *const *__restrict__ gu_ptrs,
     const uint8_t *base = gu_ptrs[e];
     if (!base || mask == 0u) return;
 
+    const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
+    float *row_out = act_out + static_cast<size_t>(e) * stride_t * Q4_INTER + r;
+    moe_gu_q2k_row<T>(base, mask, x_q8, qs_off, sc_off, d_off,
+                      lane, r, row_out, Q4_INTER);
+}
+
+template <int T>
+__device__ __forceinline__ void moe_gu_q20_row(
+    const uint8_t *base, uint32_t mask,
+    const MoeQ81Block *__restrict__ x_q8,
+    uint32_t qs_off, uint32_t d_off,
+    int lane, int r,
+    float *__restrict__ row_out, int row_out_stride) {
     const uint4 *w_qs = reinterpret_cast<const uint4 *>(base + qs_off);
     const half  *w_d  = reinterpret_cast<const half  *>(base + d_off);
 
@@ -469,10 +484,37 @@ __global__ void moe_gu_q20_kernel(const uint8_t *const *__restrict__ gu_ptrs,
         const float gs = warp_sum(g_acc[t] * g_dw);
         const float us = warp_sum(u_acc[t] * u_dw);
         if (lane == 0) {
-            const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
-            act_out[(static_cast<size_t>(e) * stride_t + t) * Q4_INTER + r] = silu_f32(gs) * us;
+            row_out[static_cast<size_t>(t) * row_out_stride] = silu_f32(gs) * us;
         }
     }
+}
+
+template <int T, bool SLICED = false>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q20_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                  const uint32_t *__restrict__ tok_mask,
+                                  const MoeQ81Block *__restrict__ x_q8,
+                                  float *__restrict__ act_out,
+                                  uint32_t qs_off, uint32_t d_off,
+                                  int n_uniq,
+                                  const int *__restrict__ d_n_uniq = nullptr,
+                                  int t_stride = T,
+                                  int t_off = 0) {
+    const int lane = static_cast<int>(threadIdx.x); // 0..31 = 1 block of 64 elems each
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
+    float *row_out = act_out + static_cast<size_t>(e) * stride_t * Q4_INTER + r;
+    moe_gu_q20_row<T>(base, mask, x_q8, qs_off, d_off,
+                      lane, r, row_out, Q4_INTER);
 }
 
 // Raw 16B-aligned Q4_K / Q5_K helper: compute 1 chunk of 64 elems (j in 0..3) against FP32 x.
@@ -527,30 +569,15 @@ __device__ __forceinline__ float q45k_chunk_dot_f32(const uint8_t *blk_ptr, int 
     return sum;
 }
 
-template <bool IsQ5K, int T, bool SLICED = false>
-__launch_bounds__(kWarps * kWarp, 4)
-__global__ void moe_gu_q45k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
-                                   const uint32_t *__restrict__ tok_mask,
-                                   const float *__restrict__ x_f32,
-                                   const MoeQ81Block *__restrict__ x_q8,
-                                   float *__restrict__ act_out,
-                                   uint32_t qs_off, uint32_t row_stride,
-                                   int n_uniq,
-                                   const int *__restrict__ d_n_uniq = nullptr,
-                                   int t_stride = T,
-                                   int t_off = 0) {
+template <bool IsQ5K, int T>
+__device__ __forceinline__ void moe_gu_q45k_row(
+    const uint8_t *base, uint32_t mask,
+    const float *__restrict__ x_f32,
+    const MoeQ81Block *__restrict__ x_q8,
+    uint32_t qs_off, uint32_t row_stride,
+    int lane, int r,
+    float *__restrict__ row_out, int row_out_stride) {
     constexpr int kBlkBytes = IsQ5K ? 176 : 144;
-    const int lane = static_cast<int>(threadIdx.x);
-    const int warp_id = static_cast<int>(threadIdx.y);
-    const int e = static_cast<int>(blockIdx.y);
-    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
-    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
-    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
-
-    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
-    const uint8_t *base = gu_ptrs[e];
-    if (!base || mask == 0u) return;
-
     const int b = lane >> 2;  // 0..7
     const int j = lane & 3;   // 0..3
     const uint8_t *g_blk = base + qs_off + static_cast<size_t>(2 * r)     * row_stride + b * kBlkBytes;
@@ -647,9 +674,225 @@ __global__ void moe_gu_q45k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
         const float gs = warp_sum(g_acc[t]);
         const float us = warp_sum(u_acc[t]);
         if (lane == 0) {
-            const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
-            act_out[(static_cast<size_t>(e) * stride_t + t) * Q4_INTER + r] = silu_f32(gs) * us;
+            row_out[static_cast<size_t>(t) * row_out_stride] = silu_f32(gs) * us;
         }
+    }
+}
+
+template <bool IsQ5K, int T, bool SLICED = false>
+__launch_bounds__(kWarps * kWarp, 4)
+__global__ void moe_gu_q45k_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                   const uint32_t *__restrict__ tok_mask,
+                                   const float *__restrict__ x_f32,
+                                   const MoeQ81Block *__restrict__ x_q8,
+                                   float *__restrict__ act_out,
+                                   uint32_t qs_off, uint32_t row_stride,
+                                   int n_uniq,
+                                   const int *__restrict__ d_n_uniq = nullptr,
+                                   int t_stride = T,
+                                   int t_off = 0) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp_id;
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff || r >= Q4_INTER) return;
+
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    const size_t stride_t = SLICED ? static_cast<size_t>(t_stride) : static_cast<size_t>(T);
+    float *row_out = act_out + static_cast<size_t>(e) * stride_t * Q4_INTER + r;
+    moe_gu_q45k_row<IsQ5K, T>(base, mask, x_f32, x_q8, qs_off, row_stride,
+                              lane, r, row_out, Q4_INTER);
+}
+
+// -----------------------------------------------------------------------------
+// Fused Gate+Up + SiLU + Q8_1 quantization kernels (32 output rows per CTA).
+// A Q8_1 block spans 32 consecutive intermediate rows, so one CTA computes a
+// full 32-row block, stages the lane-0 SiLU*Up results in shared memory, and
+// warp 0 quantizes all active tokens directly to d_act_q8 (exact same
+// warp_max/warp_sum scaling, rounding and amax==0 guard as
+// quant_act_q8_1_masked_kernel). No FP32 activation round-trip is performed.
+// -----------------------------------------------------------------------------
+template <int T>
+__device__ __forceinline__ void moe_gu_q8_epilogue(
+    const float *__restrict__ s_act,
+    MoeQ81Block *__restrict__ act_q8,
+    uint32_t mask, int e, int rblk, int stride_t, int lane) {
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if ((mask & (1u << t)) == 0u) continue;
+        const float v = s_act[t * kQ8Rows + lane];
+        const float amax = warp_max(fabsf(v));
+        const float sum = warp_sum(v);
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rn(v * id);
+        q = max(-127, min(127, q));
+        const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(stride_t)
+                             + static_cast<size_t>(t);
+        const size_t q_idx = row_idx * kDnQ8Row + rblk;
+        act_q8[q_idx].qs[lane] = static_cast<int8_t>(q);
+        if (lane == 0) {
+            act_q8[q_idx].d = d;
+            act_q8[q_idx].s = sum;
+        }
+    }
+}
+
+template <int T, bool SLICED = false, int WARPS = kFusedWarps32>
+__launch_bounds__(WARPS * kWarp, 1)
+__global__ void moe_gu_q3k_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                     const uint32_t *__restrict__ tok_mask,
+                                     const MoeQ81Block *__restrict__ x_q8,
+                                     MoeQ81Block *__restrict__ act_q8,
+                                     uint32_t qs_off, uint32_t hm_off,
+                                     uint32_t sc_off, uint32_t d_off,
+                                     int n_uniq,
+                                     const int *__restrict__ d_n_uniq = nullptr,
+                                     int t_stride = T,
+                                     int t_off = 0) {
+    static_assert(kQ8Rows % WARPS == 0, "fused GU warps must divide 32 rows");
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff) return;
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    __shared__ float s_act[T * kQ8Rows];
+    const int r0 = static_cast<int>(blockIdx.x) * kQ8Rows;
+    constexpr int kRowsPerWarp = kQ8Rows / WARPS;
+#pragma unroll 1
+    for (int k = 0; k < kRowsPerWarp; ++k) {
+        const int local_row = warp_id + k * WARPS;
+        moe_gu_q3k_row<T>(base, mask, x_q8, qs_off, hm_off, sc_off, d_off,
+                          lane, r0 + local_row, s_act + local_row, kQ8Rows);
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int stride_t = SLICED ? t_stride : T;
+        moe_gu_q8_epilogue<T>(s_act, act_q8, mask, e,
+                              static_cast<int>(blockIdx.x), stride_t, lane);
+    }
+}
+
+template <int T, bool SLICED = false, int WARPS = kFusedWarps32>
+__launch_bounds__(WARPS * kWarp, 1)
+__global__ void moe_gu_q2k_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                     const uint32_t *__restrict__ tok_mask,
+                                     const MoeQ81Block *__restrict__ x_q8,
+                                     MoeQ81Block *__restrict__ act_q8,
+                                     uint32_t qs_off, uint32_t sc_off, uint32_t d_off,
+                                     int n_uniq,
+                                     const int *__restrict__ d_n_uniq = nullptr,
+                                     int t_stride = T,
+                                     int t_off = 0) {
+    static_assert(kQ8Rows % WARPS == 0, "fused GU warps must divide 32 rows");
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff) return;
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    __shared__ float s_act[T * kQ8Rows];
+    const int r0 = static_cast<int>(blockIdx.x) * kQ8Rows;
+    constexpr int kRowsPerWarp = kQ8Rows / WARPS;
+#pragma unroll 1
+    for (int k = 0; k < kRowsPerWarp; ++k) {
+        const int local_row = warp_id + k * WARPS;
+        moe_gu_q2k_row<T>(base, mask, x_q8, qs_off, sc_off, d_off,
+                          lane, r0 + local_row, s_act + local_row, kQ8Rows);
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int stride_t = SLICED ? t_stride : T;
+        moe_gu_q8_epilogue<T>(s_act, act_q8, mask, e,
+                              static_cast<int>(blockIdx.x), stride_t, lane);
+    }
+}
+
+template <int T, bool SLICED = false, int WARPS = kFusedWarps16>
+__launch_bounds__(WARPS * kWarp, 1)
+__global__ void moe_gu_q20_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                     const uint32_t *__restrict__ tok_mask,
+                                     const MoeQ81Block *__restrict__ x_q8,
+                                     MoeQ81Block *__restrict__ act_q8,
+                                     uint32_t qs_off, uint32_t d_off,
+                                     int n_uniq,
+                                     const int *__restrict__ d_n_uniq = nullptr,
+                                     int t_stride = T,
+                                     int t_off = 0) {
+    static_assert(kQ8Rows % WARPS == 0, "fused GU warps must divide 32 rows");
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff) return;
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    __shared__ float s_act[T * kQ8Rows];
+    const int r0 = static_cast<int>(blockIdx.x) * kQ8Rows;
+    constexpr int kRowsPerWarp = kQ8Rows / WARPS;
+#pragma unroll 1
+    for (int k = 0; k < kRowsPerWarp; ++k) {
+        const int local_row = warp_id + k * WARPS;
+        moe_gu_q20_row<T>(base, mask, x_q8, qs_off, d_off,
+                          lane, r0 + local_row, s_act + local_row, kQ8Rows);
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int stride_t = SLICED ? t_stride : T;
+        moe_gu_q8_epilogue<T>(s_act, act_q8, mask, e,
+                              static_cast<int>(blockIdx.x), stride_t, lane);
+    }
+}
+
+template <bool IsQ5K, int T, bool SLICED = false, int WARPS = kFusedWarps16>
+__launch_bounds__(WARPS * kWarp, 1)
+__global__ void moe_gu_q45k_q8_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                      const uint32_t *__restrict__ tok_mask,
+                                      const float *__restrict__ x_f32,
+                                      const MoeQ81Block *__restrict__ x_q8,
+                                      MoeQ81Block *__restrict__ act_q8,
+                                      uint32_t qs_off, uint32_t row_stride,
+                                      int n_uniq,
+                                      const int *__restrict__ d_n_uniq = nullptr,
+                                      int t_stride = T,
+                                      int t_off = 0) {
+    static_assert(kQ8Rows % WARPS == 0, "fused GU warps must divide 32 rows");
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.y);
+    const int e = static_cast<int>(blockIdx.y);
+    const int n_eff = d_n_uniq ? min(*d_n_uniq, n_uniq) : n_uniq;
+    if (n_eff <= 0 || e >= n_eff) return;
+    const uint32_t mask = SLICED ? ((tok_mask[e] >> t_off) & ((1u << T) - 1u)) : tok_mask[e];
+    const uint8_t *base = gu_ptrs[e];
+    if (!base || mask == 0u) return;
+
+    __shared__ float s_act[T * kQ8Rows];
+    const int r0 = static_cast<int>(blockIdx.x) * kQ8Rows;
+    constexpr int kRowsPerWarp = kQ8Rows / WARPS;
+#pragma unroll 1
+    for (int k = 0; k < kRowsPerWarp; ++k) {
+        const int local_row = warp_id + k * WARPS;
+        moe_gu_q45k_row<IsQ5K, T>(base, mask, x_f32, x_q8, qs_off, row_stride,
+                                  lane, r0 + local_row, s_act + local_row, kQ8Rows);
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int stride_t = SLICED ? t_stride : T;
+        moe_gu_q8_epilogue<T>(s_act, act_q8, mask, e,
+                              static_cast<int>(blockIdx.x), stride_t, lane);
     }
 }
 
@@ -983,11 +1226,56 @@ void launch_gu_t(const LayerExpDescGPU &desc,
                  const MoeQ81Block *d_x_q8,
                  const float *d_x_f32,
                  float *d_act,
+                 MoeQ81Block *d_act_q8,
+                 bool fuse_q8,
                  int n_uniq,
                  const int *d_n_uniq,
                  cudaStream_t stream,
                  int t_stride = T,
                  int t_off = 0) {
+    if (fuse_q8) {
+        dim3 grid((Q4_INTER + kQ8Rows - 1) / kQ8Rows, n_uniq);
+        dim3 block32(kWarp, kFusedWarps32);
+        dim3 block16(kWarp, kFusedWarps16);
+        switch (desc.gate_qtype) {
+            case QT_Q3_K:
+                moe_gu_q3k_q8_kernel<T, SLICED, kFusedWarps32><<<grid, block32, 0, stream>>>(
+                    d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
+                    desc.gu_qs_off, desc.gu_hm_off, desc.gu_sc_off, desc.gu_d_off,
+                    n_uniq, d_n_uniq, t_stride, t_off);
+                break;
+            case QT_Q2_K:
+                moe_gu_q2k_q8_kernel<T, SLICED, kFusedWarps32><<<grid, block32, 0, stream>>>(
+                    d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
+                    desc.gu_qs_off, desc.gu_sc_off, desc.gu_d_off,
+                    n_uniq, d_n_uniq, t_stride, t_off);
+                break;
+            case QT_Q2_0:
+                moe_gu_q20_q8_kernel<T, SLICED, kFusedWarps16><<<grid, block16, 0, stream>>>(
+                    d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
+                    desc.gu_qs_off, desc.gu_d_off,
+                    n_uniq, d_n_uniq, t_stride, t_off);
+                break;
+            case QT_Q4_K: {
+                const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q4_K, Q4_N_EMBD), 16));
+                moe_gu_q45k_q8_kernel<false, T, SLICED, kFusedWarps16><<<grid, block16, 0, stream>>>(
+                    d_gu_ptrs, d_tok_mask, d_x_f32, d_x_q8, d_act_q8,
+                    desc.gu_qs_off, stride, n_uniq, d_n_uniq, t_stride, t_off);
+                break;
+            }
+            case QT_Q5_K: {
+                const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q5_K, Q4_N_EMBD), 16));
+                moe_gu_q45k_q8_kernel<true, T, SLICED, kFusedWarps16><<<grid, block16, 0, stream>>>(
+                    d_gu_ptrs, d_tok_mask, d_x_f32, d_x_q8, d_act_q8,
+                    desc.gu_qs_off, stride, n_uniq, d_n_uniq, t_stride, t_off);
+                break;
+            }
+            default:
+                break;
+        }
+        return;
+    }
+
     dim3 block(kWarp, kWarps);
     dim3 grid((Q4_INTER + kWarps - 1) / kWarps, n_uniq);
     switch (desc.gate_qtype) {
@@ -1112,16 +1400,17 @@ static void moe_launch_grouped_hits_impl(
     const bool dn_needs_q8 = (desc.down_qtype == QT_Q3_K ||
                               desc.down_qtype == QT_Q2_K ||
                               desc.down_qtype == QT_Q2_0);
+    const bool fuse_q8 = dn_needs_q8 && d_act_q8 != nullptr;
 
     if (T <= 4) {
         switch (T) {
-            case 1: launch_gu_t<1>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
-            case 2: launch_gu_t<2>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
-            case 3: launch_gu_t<3>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
-            case 4: launch_gu_t<4>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, grid_n_uniq, d_n_uniq, stream); break;
+            case 1: launch_gu_t<1>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, d_act_q8, fuse_q8, grid_n_uniq, d_n_uniq, stream); break;
+            case 2: launch_gu_t<2>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, d_act_q8, fuse_q8, grid_n_uniq, d_n_uniq, stream); break;
+            case 3: launch_gu_t<3>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, d_act_q8, fuse_q8, grid_n_uniq, d_n_uniq, stream); break;
+            case 4: launch_gu_t<4>(desc, d_gu_ptrs, d_tok_mask, d_x_q8, d_x_f32, d_act, d_act_q8, fuse_q8, grid_n_uniq, d_n_uniq, stream); break;
         }
 
-        if (dn_needs_q8) {
+        if (dn_needs_q8 && !fuse_q8) {
             dim3 block(kWarp, kWarps);
             dim3 grid((kDnQ8Row + kWarps - 1) / kWarps, T, grid_n_uniq);
             quant_act_q8_1_masked_kernel<<<grid, block, 0, stream>>>(
@@ -1142,16 +1431,17 @@ static void moe_launch_grouped_hits_impl(
         const int c = (T - t0 > 4) ? 4 : (T - t0);
         const MoeQ81Block *xq8 = d_x_q8  ? (d_x_q8  + static_cast<size_t>(t0) * kGuQ8Row)   : nullptr;
         const float       *xf3 = d_x_f32 ? (d_x_f32 + static_cast<size_t>(t0) * Q4_N_EMBD)  : nullptr;
-        float             *ao  = d_act   + static_cast<size_t>(t0) * Q4_INTER;
+        float             *ao  = (d_act && !fuse_q8) ? (d_act + static_cast<size_t>(t0) * Q4_INTER) : nullptr;
+        MoeQ81Block       *aq8 = d_act_q8 ? (d_act_q8 + static_cast<size_t>(t0) * kDnQ8Row) : nullptr;
         switch (c) {
-            case 1: launch_gu_t<1, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, grid_n_uniq, d_n_uniq, stream, T, t0); break;
-            case 2: launch_gu_t<2, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, grid_n_uniq, d_n_uniq, stream, T, t0); break;
-            case 3: launch_gu_t<3, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, grid_n_uniq, d_n_uniq, stream, T, t0); break;
-            case 4: launch_gu_t<4, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 1: launch_gu_t<1, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 2: launch_gu_t<2, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 3: launch_gu_t<3, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 4: launch_gu_t<4, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
         }
     }
 
-    if (dn_needs_q8) {
+    if (dn_needs_q8 && !fuse_q8) {
         dim3 block(kWarp, kWarps);
         dim3 grid((kDnQ8Row + kWarps - 1) / kWarps, T, grid_n_uniq);
         quant_act_q8_1_masked_kernel<<<grid, block, 0, stream>>>(
