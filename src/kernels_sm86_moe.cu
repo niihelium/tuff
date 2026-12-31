@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace leanlab {
 
@@ -201,7 +202,7 @@ __global__ void quant_act_q8_1_masked_kernel(const float *__restrict__ act,
 }
 
 // -----------------------------------------------------------------------------
-// Fused Gate+Up + SiLU kernels (1 warp per intermediate row r, T in 1..4; SLICED=true handles T=5..Q4_MAX_VERIFY_T via shifted chunks)
+// Fused Gate+Up + SiLU kernels (1 warp per intermediate row r, T in 1..8; SLICED=true handles T=5..Q4_MAX_VERIFY_T via shifted chunks of 8, or 4 with TUFF_WIDE_T=0)
 // -----------------------------------------------------------------------------
 template <int T>
 __device__ __forceinline__ void moe_gu_q3k_row(
@@ -1244,12 +1245,14 @@ void launch_gu_t(const LayerExpDescGPU &desc,
                     desc.gu_qs_off, desc.gu_hm_off, desc.gu_sc_off, desc.gu_d_off,
                     n_uniq, d_n_uniq, t_stride, t_off);
                 break;
-            case QT_Q2_K:
-                moe_gu_q2k_q8_kernel<T, SLICED, kFusedWarps32><<<grid, block32, 0, stream>>>(
+            case QT_Q2_K: {
+                constexpr int kQ2kWarps = (T > 6) ? kFusedWarps16 : kFusedWarps32;
+                moe_gu_q2k_q8_kernel<T, SLICED, kQ2kWarps><<<grid, (T > 6) ? block16 : block32, 0, stream>>>(
                     d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
                     desc.gu_qs_off, desc.gu_sc_off, desc.gu_d_off,
                     n_uniq, d_n_uniq, t_stride, t_off);
                 break;
+            }
             case QT_Q2_0:
                 moe_gu_q20_q8_kernel<T, SLICED, kFusedWarps16><<<grid, block16, 0, stream>>>(
                     d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
@@ -1998,8 +2001,13 @@ static void moe_launch_grouped_hits_impl(
     }
 
     // Multi-slice dispatch for T = 5..Q4_MAX_VERIFY_T (static unroll at CUDA graph capture time).
-    for (int t0 = 0; t0 < T; t0 += 4) {
-        const int c = (T - t0 > 4) ? 4 : (T - t0);
+    static const bool wide = [] {
+        const char *e = std::getenv("TUFF_WIDE_T");
+        return e && std::atoi(e) != 0;
+    }();
+    const int step = wide ? 8 : 4;
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int c = (T - t0 > step) ? step : (T - t0);
         const MoeQ81Block *xq8 = d_x_q8  ? (d_x_q8  + static_cast<size_t>(t0) * kGuQ8Row)   : nullptr;
         const float       *xf3 = d_x_f32 ? (d_x_f32 + static_cast<size_t>(t0) * Q4_N_EMBD)  : nullptr;
         float             *ao  = (d_act && !fuse_q8) ? (d_act + static_cast<size_t>(t0) * Q4_INTER) : nullptr;
@@ -2009,6 +2017,10 @@ static void moe_launch_grouped_hits_impl(
             case 2: launch_gu_t<2, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
             case 3: launch_gu_t<3, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
             case 4: launch_gu_t<4, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 5: launch_gu_t<5, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 6: launch_gu_t<6, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 7: launch_gu_t<7, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 8: launch_gu_t<8, true>(desc, d_gu_ptrs, d_tok_mask, xq8, xf3, ao, aq8, fuse_q8, grid_n_uniq, d_n_uniq, stream, T, t0); break;
         }
     }
 
@@ -2019,8 +2031,8 @@ static void moe_launch_grouped_hits_impl(
             d_act, d_tok_mask, d_act_q8, grid_n_uniq, T, d_n_uniq);
     }
 
-    for (int t0 = 0; t0 < T; t0 += 4) {
-        const int c = (T - t0 > 4) ? 4 : (T - t0);
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int c = (T - t0 > step) ? step : (T - t0);
         const float       *tw  = d_tok_w  + t0;
         const float       *af  = d_act    + static_cast<size_t>(t0) * Q4_INTER;
         const MoeQ81Block *aq8 = d_act_q8 ? (d_act_q8 + static_cast<size_t>(t0) * kDnQ8Row) : nullptr;
@@ -2030,6 +2042,10 @@ static void moe_launch_grouped_hits_impl(
             case 2: launch_dn_t<2, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
             case 3: launch_dn_t<3, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
             case 4: launch_dn_t<4, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 5: launch_dn_t<5, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 6: launch_dn_t<6, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 7: launch_dn_t<7, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
+            case 8: launch_dn_t<8, true>(desc, d_dn_ptrs, d_tok_mask, tw, af, aq8, bo, grid_n_uniq, d_n_uniq, stream, T, t0); break;
         }
     }
 }

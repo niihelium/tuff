@@ -237,7 +237,7 @@ __global__ void k_dense_quant_q8_K(
 }
 
 // ----------------------------------------------------------------------------
-// Batched GEMV kernels (weight reuse across T = 1..4)
+// Batched GEMV kernels (weight reuse across T = 1..4; 5..8 and 12 for Q8_0/Q6_K smem and BF16)
 // ----------------------------------------------------------------------------
 // Shared by the Q8_0 GEMV and the fused shared expert so both keep the same FP op order.
 template <int N_TOK>
@@ -411,8 +411,14 @@ __global__ void k_gemv_q8_0_f32_t(
 // swizzle (int32 loads, never unaligned int4), reads BlkQ6_K via 4B-aligned streaming
 // uint32 loads + __shfl_sync + __funnelshift_r (handles both 0 mod 4 and 2 mod 4
 // block offsets branchlessly with 100% bounds safety).
+// minBlocks caps registers. Wide: smem at in_dim 2048 limits blocks/SM anyway.
+constexpr int q6_min_blocks(int n_tok, int rows) {
+    if (n_tok > 4) return n_tok > 8 ? 3 : 5;
+    return rows == 4 ? (n_tok == 1 ? 12 : 10) : (n_tok == 1 ? 6 : 5);
+}
+
 template <int N_TOK, int ROWS_PER_BLK>
-__global__ void __launch_bounds__(ROWS_PER_BLK * 32, (ROWS_PER_BLK == 4 ? (N_TOK == 1 ? 12 : 10) : (N_TOK == 1 ? 6 : 5)))
+__global__ void __launch_bounds__(ROWS_PER_BLK * 32, q6_min_blocks(N_TOK, ROWS_PER_BLK))
 k_gemv_q6_K_q8_1_smem_t(
     const uint8_t * __restrict__ W,
     const DenseQ81Block * __restrict__ X,
@@ -1398,7 +1404,7 @@ __global__ void k_dense_shexp_set(
 
 // Fused shared expert, first half: gate + up + SwiGLU + Q8_1. A Q8_1 block spans 32 rows, so one CTA
 // owns 32 rows, 32/WARPS per warp. The extra last CTA computes the gate_inp dot.
-// N_TOK=4 needs WARPS=16: at 1024 threads the 64-register cap makes it spill.
+// N_TOK>=4 needs WARPS=16: at 1024 threads the 64-register cap makes it spill.
 template <int N_TOK, int WARPS>
 __global__ __launch_bounds__(WARPS * 32, 1)
 void k_shexp_gu_q8_1_t(
@@ -1445,6 +1451,7 @@ void k_shexp_gu_q8_1_t(
         }
     }
     __syncthreads();
+    static_assert(N_TOK <= WARPS, "shexp epilogue requires N_TOK <= WARPS");
     if (wid < N_TOK) {
         d_quant_q8_1_lane(s_act[wid * 32 + lane], out + static_cast<size_t>(wid) * nb_out + blk, lane);
     }
@@ -2150,6 +2157,59 @@ void k_gemv_16_32_blk_t(
     }
 }
 
+// 5..8 and 12 columns, only for the qtypes/paths dense_gemv marks as wide.
+// The smem kernels use 8 warps/block: large smem limits blocks/SM.
+template <int N_TOK>
+static void dispatch_dense_gemv_wide_t(
+    const DevTensor &W,
+    const float *d_x,
+    const DenseQ81Block *d_q8,
+    float *d_y,
+    cudaStream_t s
+) {
+    constexpr int w8 = 8;
+    const int g8 = (W.out_dim + w8 - 1) / w8;
+    const size_t smem = static_cast<size_t>(N_TOK) * (W.in_dim >> 5) * 36ULL;
+    switch (W.qtype) {
+        case QT_Q8_0:
+            k_gemv_q8_0_q8_1_smem_t<N_TOK, w8><<<g8, w8 * 32, smem, s>>>(
+                reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y, W.in_dim, W.out_dim);
+            break;
+        case QT_Q6_K:
+            k_gemv_q6_K_q8_1_smem_t<N_TOK, w8><<<g8, w8 * 32, smem, s>>>(
+                reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y, W.in_dim, W.out_dim);
+            break;
+        case QT_BF16:
+            k_gemv_bf16_t<N_TOK><<<(W.out_dim + 3) / 4, 128, 0, s>>>(
+                reinterpret_cast<const uint16_t *>(W.dev), d_x, d_y, W.in_dim, W.out_dim);
+            break;
+    }
+}
+
+static bool env_on(const char *name) {
+    const char *e = std::getenv(name);
+    return !e || std::atoi(e) != 0;
+}
+
+static bool wide_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("TUFF_WIDE_T");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Columns for the next weight pass, never more than rem. smem_per_tok = 0: no smem limit.
+static int pick_chunk(int rem, bool wide, size_t smem_per_tok) {
+    constexpr size_t kMaxSmem = 48ULL * 1024ULL;
+    if (wide && rem > 4) {
+        if (rem >= 12 && 12 * smem_per_tok <= kMaxSmem) return 12;
+        const int n = rem < 8 ? rem : 8;
+        if (n * smem_per_tok <= kMaxSmem) return n;
+    }
+    return rem < 4 ? rem : 4;
+}
+
 } // namespace
 
 // ----------------------------------------------------------------------------
@@ -2181,10 +2241,14 @@ void dense_gemv(
 ) {
     if (T <= 0 || W.in_dim <= 0 || W.out_dim <= 0 || !W.dev) return;
     const int nb_q8 = W.in_dim >> 5;
+    const bool q8_in = d_q8 && (W.in_dim & 31) == 0;
+    const bool wide = wide_on() && (W.qtype == QT_BF16 ||
+                                    (W.qtype == QT_Q8_0 && q8_in) ||
+                                    (W.qtype == QT_Q6_K && q8_in && (W.in_dim % QK_K) == 0));
+    const size_t smem_per_tok = W.qtype == QT_BF16 ? 0 : static_cast<size_t>(nb_q8) * 36ULL;
     int off = 0;
     while (off < T) {
-        int chunk = T - off;
-        if (chunk > 4) chunk = 4;
+        const int chunk = pick_chunk(T - off, wide, smem_per_tok);
         const float *xp = d_x + static_cast<size_t>(off) * W.in_dim;
         const DenseQ81Block *qp = d_q8 ? (d_q8 + static_cast<size_t>(off) * nb_q8) : nullptr;
         float *yp = d_y + static_cast<size_t>(off) * W.out_dim;
@@ -2193,6 +2257,11 @@ void dense_gemv(
             case 2: dispatch_dense_gemv_t<2>(W, xp, qp, yp, s); break;
             case 3: dispatch_dense_gemv_t<3>(W, xp, qp, yp, s); break;
             case 4: dispatch_dense_gemv_t<4>(W, xp, qp, yp, s); break;
+            case 5: dispatch_dense_gemv_wide_t<5>(W, xp, qp, yp, s); break;
+            case 6: dispatch_dense_gemv_wide_t<6>(W, xp, qp, yp, s); break;
+            case 7: dispatch_dense_gemv_wide_t<7>(W, xp, qp, yp, s); break;
+            case 8: dispatch_dense_gemv_wide_t<8>(W, xp, qp, yp, s); break;
+            case 12: dispatch_dense_gemv_wide_t<12>(W, xp, qp, yp, s); break;
         }
         off += chunk;
     }
@@ -2509,13 +2578,14 @@ static void launch_shexp_fused(
 ) {
     const int nb = gate.in_dim >> 5;
     const size_t smem_gu = static_cast<size_t>(N_TOK) * (nb * 36 + 32 * sizeof(float));
-    constexpr int WARPS = N_TOK == 4 ? 16 : 32;
+    constexpr int WARPS = N_TOK >= 4 ? 16 : 32;
+    constexpr int DN_ROWS = N_TOK > 4 ? 8 : 4;
     k_shexp_gu_q8_1_t<N_TOK, WARPS><<<(gate.out_dim >> 5) + 1, WARPS * 32, smem_gu, s>>>(
         reinterpret_cast<const uint8_t *>(gate.dev), reinterpret_cast<const uint8_t *>(up.dev),
         reinterpret_cast<const float *>(gate_inp.dev), d_x, d_q8, d_act_q8, d_sdot,
         gate.in_dim, gate.out_dim);
     const size_t smem_dn = static_cast<size_t>(N_TOK) * (down.in_dim >> 5) * 36;
-    k_gemv_q8_0_q8_1_smem_t<N_TOK, 4, true><<<(down.out_dim + 3) / 4, 128, smem_dn, s>>>(
+    k_gemv_q8_0_q8_1_smem_t<N_TOK, DN_ROWS, true><<<(down.out_dim + DN_ROWS - 1) / DN_ROWS, DN_ROWS * 32, smem_dn, s>>>(
         reinterpret_cast<const uint8_t *>(down.dev), d_act_q8, d_block_out,
         down.in_dim, down.out_dim, d_sdot);
 }
@@ -2525,25 +2595,29 @@ bool dense_shexp_fused(
     const float *d_x, const DenseQ81Block *d_q8, DenseQ81Block *d_act_q8,
     float *d_sdot, float *d_block_out, int T, cudaStream_t s
 ) {
-    static const bool on = [] {
-        const char *e = std::getenv("TUFF_FUSED_SHEXP");
-        return !e || std::atoi(e) != 0;
-    }();
+    static const bool on = env_on("TUFF_FUSED_SHEXP");
     if (!on || !d_q8 || gate.qtype != QT_Q8_0 || up.qtype != QT_Q8_0 || down.qtype != QT_Q8_0 ||
         gate_inp.qtype != QT_F32 || gate.in_dim != Q4_N_EMBD || gate.out_dim != Q4_INTER ||
         down.in_dim != Q4_INTER || down.out_dim != Q4_N_EMBD) {
         return false;
     }
-    for (int off = 0; off < T; off += 4) {
+    const size_t smem_per_tok = static_cast<size_t>(gate.in_dim >> 5) * 36 + 32 * sizeof(float);
+    for (int off = 0, chunk = 0; off < T; off += chunk) {
+        chunk = pick_chunk(T - off, wide_on(), smem_per_tok);
         const float *x = d_x + static_cast<size_t>(off) * gate.in_dim;
         const DenseQ81Block *q = d_q8 + static_cast<size_t>(off) * (gate.in_dim >> 5);
         DenseQ81Block *aq = d_act_q8 + static_cast<size_t>(off) * (gate.out_dim >> 5);
         float *y = d_block_out + static_cast<size_t>(off) * down.out_dim;
-        switch (T - off < 4 ? T - off : 4) {
+        switch (chunk) {
             case 1: launch_shexp_fused<1>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
             case 2: launch_shexp_fused<2>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
             case 3: launch_shexp_fused<3>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
-            default: launch_shexp_fused<4>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 4: launch_shexp_fused<4>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 5: launch_shexp_fused<5>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 6: launch_shexp_fused<6>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 7: launch_shexp_fused<7>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 8: launch_shexp_fused<8>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 12: launch_shexp_fused<12>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
         }
     }
     return true;
