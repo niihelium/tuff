@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace leanlab {
@@ -25,6 +26,13 @@ constexpr int QSA_Q_STRIDE        = Q4_N_HEADS * Q4_HEAD_DIM; // 4096
 constexpr int QSA_HALF_ROT        = Q4_ROPE_DIM / 2; // 32
 constexpr int QSA_GQA_GROUP       = Q4_N_HEADS / Q4_N_KV_HEADS; // 8
 constexpr float INV_SQRT_256      = 0.0625f;
+
+// Split-K decode attention: per (row, query head, split) partial = {max, sum_exp, acc[HD]}.
+constexpr int QSA_SPLIT_CELLS = 128;
+constexpr int QSA_MAX_SPLITS  = 16;
+constexpr int QSA_PART_STRIDE = Q4_HEAD_DIM + 2;
+// Sized for verify windows only; larger T (prefill) already fills the SMs and is never split.
+__device__ float d_qsa_part[Q4_MAX_VERIFY_T * Q4_N_HEADS * QSA_MAX_SPLITS * QSA_PART_STRIDE];
 
 // 34 B/block (q8_0): 8 blocks/head -> 272 B/head -> 544 B/row
 struct __align__(2) QsaBlkQ8 {
@@ -76,6 +84,8 @@ __device__ __forceinline__ float g_warp_max(float v) {
     }
     return v;
 }
+
+static_assert(Q4_SSM_HD == 128, "g_sum128 and its callers assume 128-wide GDN heads");
 
 // Sum of s[0..127], returned to every thread of the 4 warps d = 0..127.
 // Pairs at distance 64, 32, ..., 1: the same association as a shared-memory halving tree.
@@ -223,8 +233,8 @@ __device__ __forceinline__ void wht256_warp_strided(float a[8]) {
 __global__ void k_gdn_conv_l2_batch(
     const float * __restrict__ qkvz,
     const float * __restrict__ cw,
-    const float * __restrict__ conv_state_ro,
-    float * __restrict__ tmp_conv_out,
+    const float *conv_state_ro, // prefill passes d_conv_state as both of these
+    float *tmp_conv_out,
     float * __restrict__ qkv_conv_out,
     int T,
     float eps
@@ -984,65 +994,42 @@ __global__ void k_qsa_block_topk(
     }
 }
 
-// Shared-KV QSA multi-query attention:
-//   grid = dim3(T * Q4_N_KV_HEADS), block = 256 (8 warps = 1 warp per query head in GQA group).
-//   Each thread tid (0..255) loads exactly 1 dim of K & V per tile slot into SMEM.
-//   In KV_K8V4 mode, inverse Signed-FWHT-256 is applied once per head after softmax aggregation.
+__host__ __device__ __forceinline__ int qsa_n_ids(int n_kv) {
+    return (n_kv / Q4_IDX_BLOCK <= QSA_TOPK_BLOCKS) ? n_kv : (Q4_IDX_TOPK + (n_kv % Q4_IDX_BLOCK));
+}
+
+__host__ __device__ __forceinline__ int qsa_n_splits(int n_ids) {
+    const int n = (n_ids + QSA_SPLIT_CELLS - 1) / QSA_SPLIT_CELLS;
+    return n < 1 ? 1 : (n > QSA_MAX_SPLITS ? QSA_MAX_SPLITS : n);
+}
+
+// Online softmax over selected cells [j_begin, j_end); one warp per query head, 256 threads.
 template <KvMode MODE>
-__global__ void k_qsa_attn_row_shared(
-    const void * __restrict__ k_cache,
-    const void * __restrict__ v_cache,
-    const float * __restrict__ q,
-    const float * __restrict__ gate,
-    const int * __restrict__ ids,
-    int pos0,
-    int T,
-    int layer_id,
-    float * __restrict__ attn_pre,
-    const int * __restrict__ d_pos0 = nullptr
-) {
-    const int kvh  = blockIdx.x % Q4_N_KV_HEADS;
-    const int qidx = blockIdx.x / Q4_N_KV_HEADS;
-    if (qidx >= T) return;
-
-    const int tid  = threadIdx.x; // 0..255
-    const int w    = tid >> 5;    // 0..7
-    const int lane = tid & 31;    // 0..31
-    const int h    = kvh * QSA_GQA_GROUP + w;
-
-    const int pos  = (d_pos0 ? *d_pos0 : pos0) + qidx;
-    const int n_kv = pos + 1;
-    const int cg   = n_kv / Q4_IDX_BLOCK;
-    const bool identity = (cg <= QSA_TOPK_BLOCKS);
-    const int n_ids = identity ? n_kv : (Q4_IDX_TOPK + (n_kv % Q4_IDX_BLOCK));
-    const int *ids_row = ids + static_cast<size_t>(qidx) * Q4_QSA_ID_STRIDE;
-
+__device__ __forceinline__ void qsa_attn_scan(
+    const void *k_cache,
+    const void *v_cache,
+    const int *ids_row,
+    bool identity,
+    int j_begin,
+    int j_end,
+    int kvh,
+    const float (&qreg)[8],
+    float (&oreg)[8],
+    float &max_s,
+    float &sum_e,
+    float *s_k,
+    float *s_v
+)
+{
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
     const float scale = rsqrtf(static_cast<float>(Q4_HEAD_DIM));
-    const float *qrow = q        + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
-    const float *grow = gate     + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
-    float *orow       = attn_pre + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
-
-    float qreg[8], oreg[8], greg[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int d = i * 32 + lane;
-        qreg[i] = qrow[d];
-        oreg[i] = 0.0f;
-        greg[i] = grow[d];
-    }
-
-    __shared__ float s_k[QSA_ATTN_TILE * Q4_HEAD_DIM];
-    __shared__ float s_v[QSA_ATTN_TILE * Q4_HEAD_DIM];
-
     const QsaBlkQ8 *kc = reinterpret_cast<const QsaBlkQ8 *>(k_cache);
     const int bi = tid >> 5;
     const int li = tid & 31;
 
-    float max_s = -1e30f;
-    float sum_e = 0.0f;
-
-    int j0 = 0;
-    for (; j0 + QSA_ATTN_TILE <= n_ids; j0 += QSA_ATTN_TILE) {
+    int j0 = j_begin;
+    for (; j0 + QSA_ATTN_TILE <= j_end; j0 += QSA_ATTN_TILE) {
         float kvr[QSA_ATTN_TILE], vvr[QSA_ATTN_TILE];
         #pragma unroll
         for (int c = 0; c < QSA_ATTN_TILE; ++c) {
@@ -1078,7 +1065,7 @@ __global__ void k_qsa_attn_row_shared(
             }
             const float sc = g_warp_sum(dot) * scale;
             const float new_max = fmaxf(max_s, sc);
-            const float exp_old = (j0 + c == 0) ? 0.0f : expf(max_s - new_max);
+            const float exp_old = (j0 + c == j_begin) ? 0.0f : expf(max_s - new_max);
             const float exp_cur = expf(sc - new_max);
             sum_e = sum_e * exp_old + exp_cur;
             #pragma unroll
@@ -1090,7 +1077,7 @@ __global__ void k_qsa_attn_row_shared(
         __syncthreads();
     }
 
-    for (int j = j0; j < n_ids; ++j) {
+    for (int j = j0; j < j_end; ++j) {
         const int cell = identity ? j : ids_row[j];
         const QsaBlkQ8 *kb = kc + static_cast<size_t>(cell) * QSA_KV_BLKS + kvh * QSA_BLK_PER_HEAD;
         s_k[tid] = g_fp16(kb[bi].d) * static_cast<float>(kb[bi].qs[li]);
@@ -1113,7 +1100,7 @@ __global__ void k_qsa_attn_row_shared(
         for (int i = 0; i < 8; ++i) dot += qreg[i] * s_k[i * 32 + lane];
         const float sc = g_warp_sum(dot) * scale;
         const float new_max = fmaxf(max_s, sc);
-        const float exp_old = (j == 0) ? 0.0f : expf(max_s - new_max);
+        const float exp_old = (j == j_begin) ? 0.0f : expf(max_s - new_max);
         const float exp_cur = expf(sc - new_max);
         sum_e = sum_e * exp_old + exp_cur;
         #pragma unroll
@@ -1123,7 +1110,14 @@ __global__ void k_qsa_attn_row_shared(
         max_s = new_max;
         __syncthreads();
     }
+}
 
+// Normalise, inverse FWHT (K8V4), sigmoid gate.
+template <KvMode MODE>
+__device__ __forceinline__ void qsa_attn_finish(
+    float (&oreg)[8], float sum_e, const float *grow, int layer_id, float *orow
+) {
+    const int lane = threadIdx.x & 31;
     const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) oreg[i] *= inv;
@@ -1138,8 +1132,175 @@ __global__ void k_qsa_attn_row_shared(
 
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        orow[i * 32 + lane] = oreg[i] * g_sigmoid(greg[i]);
+        orow[i * 32 + lane] = oreg[i] * g_sigmoid(grow[i * 32 + lane]);
     }
+}
+
+// Shared-KV QSA multi-query attention:
+//   grid = dim3(T * Q4_N_KV_HEADS), block = 256 (8 warps = 1 warp per query head in GQA group).
+//   Each thread tid (0..255) loads exactly 1 dim of K & V per tile slot into SMEM.
+//   In KV_K8V4 mode, inverse Signed-FWHT-256 is applied once per head after softmax aggregation.
+template <KvMode MODE>
+__global__ void k_qsa_attn_row_shared(
+    const void * __restrict__ k_cache,
+    const void * __restrict__ v_cache,
+    const float * __restrict__ q,
+    const float * __restrict__ gate,
+    const int * __restrict__ ids,
+    int pos0,
+    int T,
+    int layer_id,
+    float * __restrict__ attn_pre,
+    const int * __restrict__ d_pos0 = nullptr
+) {
+    const int kvh  = blockIdx.x % Q4_N_KV_HEADS;
+    const int qidx = blockIdx.x / Q4_N_KV_HEADS;
+    if (qidx >= T) return;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int w    = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+    const int h    = kvh * QSA_GQA_GROUP + w;
+
+    const int pos  = (d_pos0 ? *d_pos0 : pos0) + qidx;
+    const int n_kv = pos + 1;
+    const int cg   = n_kv / Q4_IDX_BLOCK;
+    const bool identity = (cg <= QSA_TOPK_BLOCKS);
+    const int n_ids = qsa_n_ids(n_kv);
+    const int *ids_row = ids + static_cast<size_t>(qidx) * Q4_QSA_ID_STRIDE;
+
+    const float *qrow = q        + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
+    const float *grow = gate     + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
+    float *orow       = attn_pre + static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
+
+    float qreg[8], oreg[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qreg[i] = qrow[i * 32 + lane];
+        oreg[i] = 0.0f;
+    }
+
+    __shared__ float s_k[QSA_ATTN_TILE * Q4_HEAD_DIM];
+    __shared__ float s_v[QSA_ATTN_TILE * Q4_HEAD_DIM];
+
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    qsa_attn_scan<MODE>(k_cache, v_cache, ids_row, identity, 0, n_ids, kvh,
+                        qreg, oreg, max_s, sum_e, s_k, s_v);
+    qsa_attn_finish<MODE>(oreg, sum_e, grow, layer_id, orow);
+}
+
+// Split-K: grid = (T * Q4_N_KV_HEADS, n_splits); each CTA scans one slice of the row's cells.
+template <KvMode MODE>
+__global__ void k_qsa_attn_split_shared(
+    const void * __restrict__ k_cache,
+    const void * __restrict__ v_cache,
+    const float * __restrict__ q,
+    const int * __restrict__ ids,
+    int pos0,
+    int T,
+    const int * __restrict__ d_pos0
+) {
+    const int kvh   = blockIdx.x % Q4_N_KV_HEADS;
+    const int qidx  = blockIdx.x / Q4_N_KV_HEADS;
+    const int split = blockIdx.y;
+    const int lane  = threadIdx.x & 31;
+    const int h     = kvh * QSA_GQA_GROUP + (threadIdx.x >> 5);
+    if (qidx >= T) return;
+
+    const int n_kv  = (d_pos0 ? *d_pos0 : pos0) + qidx + 1;
+    const int n_ids = qsa_n_ids(n_kv);
+    const int n     = qsa_n_splits(n_ids); // per row, so the result does not depend on the grid
+    if (split >= n) return;
+
+    float qreg[8], oreg[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qreg[i] = q[static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM + i * 32 + lane];
+        oreg[i] = 0.0f;
+    }
+
+    __shared__ float s_k[QSA_ATTN_TILE * Q4_HEAD_DIM];
+    __shared__ float s_v[QSA_ATTN_TILE * Q4_HEAD_DIM];
+
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    qsa_attn_scan<MODE>(k_cache, v_cache, ids + static_cast<size_t>(qidx) * Q4_QSA_ID_STRIDE,
+                        n_kv / Q4_IDX_BLOCK <= QSA_TOPK_BLOCKS,
+                        n_ids * split / n, n_ids * (split + 1) / n, kvh,
+                        qreg, oreg, max_s, sum_e, s_k, s_v);
+
+    float *part = d_qsa_part + ((qidx * Q4_N_HEADS + h) * QSA_MAX_SPLITS + split) * QSA_PART_STRIDE;
+    if (lane == 0) {
+        part[0] = max_s;
+        part[1] = sum_e;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) part[2 + i * 32 + lane] = oreg[i];
+}
+
+// Merge the partials in split order; grid = T * Q4_N_KV_HEADS, one warp per query head.
+template <KvMode MODE>
+__global__ void k_qsa_attn_merge(
+    const float * __restrict__ gate,
+    int pos0,
+    int T,
+    int layer_id,
+    float * __restrict__ attn_pre,
+    const int * __restrict__ d_pos0
+) {
+    const int kvh  = blockIdx.x % Q4_N_KV_HEADS;
+    const int qidx = blockIdx.x / Q4_N_KV_HEADS;
+    const int lane = threadIdx.x & 31;
+    const int h    = kvh * QSA_GQA_GROUP + (threadIdx.x >> 5);
+    if (qidx >= T) return;
+
+    const int n = qsa_n_splits(qsa_n_ids((d_pos0 ? *d_pos0 : pos0) + qidx + 1));
+    const float *part = d_qsa_part + (qidx * Q4_N_HEADS + h) * QSA_MAX_SPLITS * QSA_PART_STRIDE;
+
+    float max_s = -1e30f;
+    for (int s = 0; s < n; ++s) max_s = fmaxf(max_s, part[s * QSA_PART_STRIDE]);
+
+    float sum_e = 0.0f;
+    float oreg[8] = {};
+    for (int s = 0; s < n; ++s) {
+        const float *p = part + s * QSA_PART_STRIDE;
+        const float e = expf(p[0] - max_s);
+        sum_e += p[1] * e;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) oreg[i] += p[2 + i * 32 + lane] * e;
+    }
+
+    const size_t off = static_cast<size_t>(qidx) * QSA_Q_STRIDE + h * Q4_HEAD_DIM;
+    qsa_attn_finish<MODE>(oreg, sum_e, gate + off, layer_id, attn_pre + off);
+}
+
+bool qsa_split_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("TUFF_SPLIT_K_ATTN");
+        return !e || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// max_n_ids bounds every row's cell count; on the devpos (graph) path pos is unknown on the host.
+template <KvMode MODE>
+void qsa_launch_attn(
+    const void *k_cache, const void *v_cache, const float *q, const float *gate, const int *ids,
+    int pos0, int T, int layer_id, float *attn_pre, const int *d_pos0, int max_n_ids, cudaStream_t s
+) {
+    const unsigned grid_x = static_cast<unsigned>(T * Q4_N_KV_HEADS);
+    constexpr unsigned block_threads = QSA_GQA_GROUP * 32; // 256
+    const int n = (qsa_split_enabled() && T <= Q4_MAX_VERIFY_T) ? qsa_n_splits(max_n_ids) : 1;
+    if (n == 1) {
+        k_qsa_attn_row_shared<MODE><<<grid_x, block_threads, 0, s>>>(
+            k_cache, v_cache, q, gate, ids, pos0, T, layer_id, attn_pre, d_pos0);
+        return;
+    }
+    k_qsa_attn_split_shared<MODE><<<dim3(grid_x, n), block_threads, 0, s>>>(
+        k_cache, v_cache, q, ids, pos0, T, d_pos0);
+    k_qsa_attn_merge<MODE><<<grid_x, block_threads, 0, s>>>(
+        gate, pos0, T, layer_id, attn_pre, d_pos0);
 }
 
 } // namespace
@@ -1378,15 +1539,11 @@ void qsa_indexer_and_attn(
     }
 
     // 4. Shared-KV GQA attention (with inverse Signed-FWHT-256 on V output in KV_K8V4 mode).
-    const unsigned grid_x = static_cast<unsigned>(T * Q4_N_KV_HEADS);
-    constexpr unsigned block_threads = QSA_GQA_GROUP * 32; // 256
-    if (mode == KV_K8V4) {
-        k_qsa_attn_row_shared<KV_K8V4><<<grid_x, block_threads, 0, s>>>(
-            d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, pos0, T, layer_id, d_attn_pre);
-    } else {
-        k_qsa_attn_row_shared<KV_INT8><<<grid_x, block_threads, 0, s>>>(
-            d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, pos0, T, layer_id, d_attn_pre);
-    }
+    // Largest cell count over the T rows (the last row, unless top-k already applies).
+    const int max_n_ids = ((pos0 + T) / Q4_IDX_BLOCK > QSA_TOPK_BLOCKS) ? Q4_QSA_ID_STRIDE : pos0 + T;
+    const auto launch = (mode == KV_K8V4) ? qsa_launch_attn<KV_K8V4> : qsa_launch_attn<KV_INT8>;
+    launch(d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, pos0, T, layer_id, d_attn_pre,
+           nullptr, max_n_ids, s);
 }
 
 void qsa_indexer_append_only(
@@ -1457,15 +1614,9 @@ void qsa_indexer_and_attn_devpos(
     }
 
     // 4. Shared-KV GQA attention (with inverse Signed-FWHT-256 on V output in KV_K8V4 mode).
-    const unsigned grid_x = static_cast<unsigned>(T * Q4_N_KV_HEADS);
-    constexpr unsigned block_threads = QSA_GQA_GROUP * 32; // 256
-    if (mode == KV_K8V4) {
-        k_qsa_attn_row_shared<KV_K8V4><<<grid_x, block_threads, 0, s>>>(
-            d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, 0, T, layer_id, d_attn_pre, d_pos0);
-    } else {
-        k_qsa_attn_row_shared<KV_INT8><<<grid_x, block_threads, 0, s>>>(
-            d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, 0, T, layer_id, d_attn_pre, d_pos0);
-    }
+    const auto launch = (mode == KV_K8V4) ? qsa_launch_attn<KV_K8V4> : qsa_launch_attn<KV_INT8>;
+    launch(d_k_cache, d_v_cache, d_q, d_gate, d_ix_ids, 0, T, layer_id, d_attn_pre,
+           d_pos0, max_seq_len, s);
 }
 
 } // namespace leanlab
