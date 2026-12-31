@@ -169,6 +169,15 @@ void dense_shexp_set_block_out(
     int T,
     cudaStream_t s);
 
+// Shared expert in 2 launches per T<=4 slice, bitwise equal to the
+// gemv/swiglu/quant/gemv/set_block_out sequence. d_q8 is Q8_1 of d_x; d_act_q8 is scratch
+// [T, Q4_INTER/32] and must not alias d_q8. Returns false (nothing launched) for unsupported
+// tensor types or TUFF_FUSED_SHEXP=0.
+bool dense_shexp_fused(
+    const DevTensor &gate, const DevTensor &up, const DevTensor &gate_inp, const DevTensor &down,
+    const float *d_x, const DenseQ81Block *d_q8, DenseQ81Block *d_act_q8,
+    float *d_sdot, float *d_block_out, int T, cudaStream_t s);
+
 // d_dst[t*n + i] += d_src[t*n + i].
 void dense_add_vec(float *d_dst, const float *d_src, int n, int T, cudaStream_t s);
 

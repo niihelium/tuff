@@ -148,10 +148,7 @@ struct PfScratch {
     MoeQ81Block *d_moe_xq8 = nullptr;
     float *d_moe_act = nullptr;
     MoeQ81Block *d_moe_aq8 = nullptr;
-    const uint8_t **d_gu_ptrs = nullptr, **d_dn_ptrs = nullptr;
-    int   *d_task_ex = nullptr, *d_task_off = nullptr, *d_task_nt = nullptr;
-    int   *d_pair_tok = nullptr;
-    float *d_pair_w = nullptr;
+    uint8_t *d_meta = nullptr;   // packed MoE hit metadata (ptrs, tasks, pairs)
     // Host pinned buffers
     float *h_emb = nullptr, *h_cur = nullptr, *h_ple_emb = nullptr, *h_miss_out = nullptr;
     DenseQ8KBlock *h_cur_q8k = nullptr;
@@ -159,6 +156,7 @@ struct PfScratch {
     float *h_top_w = nullptr;
     // Packed pinned metadata: tasks, pairs, pointers, hit maps
     uint8_t *h_meta = nullptr;
+    uint8_t *h_meta_up = nullptr; // H2D staging for d_meta, carved from h_meta
     int   *h_task_ex = nullptr, *h_task_off = nullptr, *h_task_nt = nullptr;
     int   *h_pair_tok = nullptr;
     float *h_pair_w = nullptr;
@@ -227,13 +225,10 @@ struct PfScratch {
         PF_DALLOC(d_moe_xq8, c * (Q4_N_EMBD / 32) * sizeof(MoeQ81Block));
         PF_DALLOC(d_moe_act, c * Q4_K_USED * Q4_INTER * sizeof(float));
         PF_DALLOC(d_moe_aq8, c * Q4_K_USED * (Q4_INTER / 32) * sizeof(MoeQ81Block));
-        PF_DALLOC(d_gu_ptrs, Q4_N_EXPERTS * sizeof(uint8_t *));
-        PF_DALLOC(d_dn_ptrs, Q4_N_EXPERTS * sizeof(uint8_t *));
-        PF_DALLOC(d_task_ex, max_tasks * sizeof(int));
-        PF_DALLOC(d_task_off, max_tasks * sizeof(int));
-        PF_DALLOC(d_task_nt, max_tasks * sizeof(int));
-        PF_DALLOC(d_pair_tok, max_pairs * sizeof(int));
-        PF_DALLOC(d_pair_w, max_pairs * sizeof(float));
+        // 2 pointer arrays, 3 task arrays, 2 pair arrays; 8 B padding each.
+        const size_t up_bytes = 2 * Q4_N_EXPERTS * sizeof(uint8_t *) + max_tasks * 3 * sizeof(int)
+                              + max_pairs * (sizeof(int) + sizeof(float)) + 7 * 8;
+        PF_DALLOC(d_meta, up_bytes);
 
         PF_HALLOC(h_emb, c * Q4_N_EMBD * sizeof(float));
         PF_HALLOC(h_cur, c * Q4_N_EMBD * sizeof(float));
@@ -245,9 +240,10 @@ struct PfScratch {
         size_t meta_bytes = max_tasks * 3 * sizeof(int)
                           + max_pairs * sizeof(int) + max_pairs * sizeof(float)
                           + max_pairs * sizeof(int)
-                          + 5 * Q4_N_EXPERTS * sizeof(int)
+                          + 6 * Q4_N_EXPERTS * sizeof(int)
                           + 2 * Q4_N_EXPERTS * sizeof(uint8_t *)
-                          + Q4_N_EXPERTS * sizeof(float);
+                          + Q4_N_EXPERTS * sizeof(float)
+                          + up_bytes + 16 * 16; // + carve rounding (16 segments * 16B)
         PF_HALLOC(h_meta, meta_bytes);
         if (ok && h_meta) {
             size_t off = 0;
@@ -271,6 +267,8 @@ struct PfScratch {
             h_uniq_w = reinterpret_cast<float *>(carve(Q4_N_EXPERTS * sizeof(float)));
             h_gu_ptrs = reinterpret_cast<const uint8_t **>(carve(Q4_N_EXPERTS * sizeof(uint8_t *)));
             h_dn_ptrs = reinterpret_cast<const uint8_t **>(carve(Q4_N_EXPERTS * sizeof(uint8_t *)));
+            h_meta_up = reinterpret_cast<uint8_t *>(carve(up_bytes));
+            if (off > meta_bytes) ok = false;
         }
         if (ok) ok = (cudaEventCreateWithFlags(&ev_router, cudaEventDisableTiming) == cudaSuccess);
 #undef PF_DALLOC
@@ -322,13 +320,7 @@ struct PfScratch {
         cudaFree(d_moe_xq8); d_moe_xq8 = nullptr;
         cudaFree(d_moe_act); d_moe_act = nullptr;
         cudaFree(d_moe_aq8); d_moe_aq8 = nullptr;
-        cudaFree(d_gu_ptrs); d_gu_ptrs = nullptr;
-        cudaFree(d_dn_ptrs); d_dn_ptrs = nullptr;
-        cudaFree(d_task_ex); d_task_ex = nullptr;
-        cudaFree(d_task_off); d_task_off = nullptr;
-        cudaFree(d_task_nt); d_task_nt = nullptr;
-        cudaFree(d_pair_tok); d_pair_tok = nullptr;
-        cudaFree(d_pair_w); d_pair_w = nullptr;
+        cudaFree(d_meta); d_meta = nullptr;
         auto hfree = [](auto *&p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         hfree(h_emb); hfree(h_cur); hfree(h_cur_q8k); hfree(h_ple_emb);
         hfree(h_miss_out); hfree(h_top_idx); hfree(h_top_w); hfree(h_meta);
@@ -337,6 +329,7 @@ struct PfScratch {
         h_hit_map = nullptr; h_hit_nt = nullptr; h_hit_off = nullptr; h_hit_fill = nullptr;
         h_gu_ptrs = nullptr; h_dn_ptrs = nullptr;
         h_uniq_ex = nullptr; h_uniq_seen = nullptr; h_uniq_w = nullptr;
+        h_meta_up = nullptr;
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         cap = 0;
     }
@@ -1382,13 +1375,17 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         }
                         dense_ring_doorbell(&dm->ready_layer, tag, d.stream);
 
-                        dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
-                        dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
-                        dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
-                        dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
-                        dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
-                        dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
-                        dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+                        if (!dense_shexp_fused(L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_gate_inp_shexp, L.ffn_down_shexp,
+                                               d.d_cur, d.d_xq8, reinterpret_cast<DenseQ81Block *>(d.d_sg),
+                                               d.d_sdot, d.d_block_out, T, d.stream)) {
+                            dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
+                            dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
+                            dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
+                            dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
+                            dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
+                            dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
+                            dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+                        }
 
                         dense_wait_doorbell(&dm->hits_go, tag, &dm->abort_flag, d.stream, d.cfg.doorbell_sleep_ns);
                         moe_launch_quant_q8_1(d.d_cur, d.d_moe_xq8, Q4_N_EMBD, T, d.stream);
@@ -1798,13 +1795,17 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
         if (d.cfg.prof && il == 10) cudaEventRecord(d.ev_t1, d.stream);
 
         auto run_shexp = [&]() {
-            dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
-            dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
-            dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
-            dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
-            dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
-            dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
-            dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+            if (!dense_shexp_fused(L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_gate_inp_shexp, L.ffn_down_shexp,
+                                   d.d_cur, d.d_xq8, reinterpret_cast<DenseQ81Block *>(d.d_sg),
+                                   d.d_sdot, d.d_block_out, T, d.stream)) {
+                dense_gemv(L.ffn_gate_shexp, d.d_cur, d.d_xq8, d.d_sg, T, d.stream);
+                dense_gemv(L.ffn_up_shexp,   d.d_cur, d.d_xq8, d.d_su, T, d.stream);
+                dense_swiglu_shexp_set(d.d_sg, d.d_su, d.d_sg, Q4_INTER, T, d.stream);
+                dense_gemv(L.ffn_gate_inp_shexp, d.d_cur, d.d_xq8, d.d_sdot, T, d.stream);
+                dense_quant_q8_1(d.d_sg, d.d_xq8, Q4_INTER, T, d.stream);
+                dense_gemv(L.ffn_down_shexp, d.d_sg, d.d_xq8, d.d_sd, T, d.stream);
+                dense_shexp_set_block_out(d.d_sd, d.d_sdot, d.d_block_out, T, d.stream);
+            }
         };
         d.launch_or_capture(d.g_shexp[il][T], d.g_shexp_warm[il][T], d.g_shexp_fail[il][T], run_shexp);
 
@@ -2842,31 +2843,25 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                         n_tasks++;
                     }
                 }
-                cudaMemcpyAsync(scr.d_gu_ptrs, scr.h_gu_ptrs,
-                                (size_t)n_hit_uniq * sizeof(uint8_t *),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_dn_ptrs, scr.h_dn_ptrs,
-                                (size_t)n_hit_uniq * sizeof(uint8_t *),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_task_ex, scr.h_task_ex,
-                                (size_t)n_tasks * sizeof(int),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_task_off, scr.h_task_off,
-                                (size_t)n_tasks * sizeof(int),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_task_nt, scr.h_task_nt,
-                                (size_t)n_tasks * sizeof(int),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_pair_tok, scr.h_pair_tok,
-                                (size_t)n_hit_pairs * sizeof(int),
-                                cudaMemcpyHostToDevice, d.stream);
-                cudaMemcpyAsync(scr.d_pair_w, scr.h_pair_w,
-                                (size_t)n_hit_pairs * sizeof(float),
-                                cudaMemcpyHostToDevice, d.stream);
+                // One H2D for all of this layer's metadata. h_meta_up is only rewritten after a later
+                // ev_router sync (same stream) or the chunk-end sync, so this copy has completed by then.
+                size_t mb = 0;
+                auto pack = [&](const void *src, size_t bytes) -> const uint8_t * {
+                    memcpy(scr.h_meta_up + mb, src, bytes);
+                    const uint8_t *dev = scr.d_meta + mb;
+                    mb += (bytes + 7) & ~static_cast<size_t>(7);
+                    return dev;
+                };
+                auto gu = reinterpret_cast<const uint8_t *const *>(pack(scr.h_gu_ptrs, (size_t)n_hit_uniq * sizeof(uint8_t *)));
+                auto dn = reinterpret_cast<const uint8_t *const *>(pack(scr.h_dn_ptrs, (size_t)n_hit_uniq * sizeof(uint8_t *)));
+                auto task_ex = reinterpret_cast<const int *>(pack(scr.h_task_ex, (size_t)n_tasks * sizeof(int)));
+                auto task_off = reinterpret_cast<const int *>(pack(scr.h_task_off, (size_t)n_tasks * sizeof(int)));
+                auto task_nt = reinterpret_cast<const int *>(pack(scr.h_task_nt, (size_t)n_tasks * sizeof(int)));
+                auto pair_tok = reinterpret_cast<const int *>(pack(scr.h_pair_tok, (size_t)n_hit_pairs * sizeof(int)));
+                auto pair_w = reinterpret_cast<const float *>(pack(scr.h_pair_w, (size_t)n_hit_pairs * sizeof(float)));
+                cudaMemcpyAsync(scr.d_meta, scr.h_meta_up, mb, cudaMemcpyHostToDevice, d.stream);
                 moe_launch_prefill_hits(d.expg_hdr.layers[il],
-                                        scr.d_gu_ptrs, scr.d_dn_ptrs,
-                                        scr.d_task_ex, scr.d_task_off, scr.d_task_nt,
-                                        scr.d_pair_tok, scr.d_pair_w,
+                                        gu, dn, task_ex, task_off, task_nt, pair_tok, pair_w,
                                         scr.d_moe_xq8, scr.d_cur,
                                         scr.d_moe_act, scr.d_moe_aq8,
                                         scr.d_block_out,

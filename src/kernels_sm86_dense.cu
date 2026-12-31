@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <type_traits>
 
@@ -96,6 +97,22 @@ __device__ __forceinline__ void d_qk_sc_min(int j, const uint8_t *q, uint8_t *d,
     }
 }
 
+// One warp quantizes one 32-element block.
+__device__ __forceinline__ void d_quant_q8_1_lane(float v, DenseQ81Block *dst, int lane) {
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+    }
+    const float d  = amax * (1.0f / 127.0f);
+    const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127)  q = 127;
+    if (q < -127) q = -127;
+    dst->qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) dst->d = d;
+}
+
 // ----------------------------------------------------------------------------
 // Activation Q8_1 quantization
 // ----------------------------------------------------------------------------
@@ -110,19 +127,7 @@ __global__ void k_dense_quant_q8_1(
     if (b >= nb) return;
     const int lane = threadIdx.x;
     const float v = x[static_cast<size_t>(t) * in_dim + (b << 5) + lane];
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-    }
-    const float d  = amax * (1.0f / 127.0f);
-    const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(v * id);
-    if (q > 127)  q = 127;
-    if (q < -127) q = -127;
-    DenseQ81Block *dst = out + static_cast<size_t>(t) * nb + b;
-    dst->qs[lane] = static_cast<int8_t>(q);
-    if (lane == 0) dst->d = d;
+    d_quant_q8_1_lane(v, out + static_cast<size_t>(t) * nb + b, lane);
 }
 
 __device__ __forceinline__ int d_nearest_int_q8k(float fval) {
@@ -234,24 +239,9 @@ __global__ void k_dense_quant_q8_K(
 // ----------------------------------------------------------------------------
 // Batched GEMV kernels (weight reuse across T = 1..4)
 // ----------------------------------------------------------------------------
-// Fast sm_86 Q8_0 x Q8_1 GEMV: stages X in shared memory, 1 lane reads 16B (half-block)
-// coalesced across warp -> 325.5 GB/s (84.8% of 384 GB/s) on RTX 3070 with zero repack!
-template <int N_TOK, int ROWS_PER_BLK>
-__global__ void k_gemv_q8_0_q8_1_smem_t(
-    const uint8_t * __restrict__ W,
-    const DenseQ81Block * __restrict__ X,
-    float * __restrict__ Y,
-    int in_dim,
-    int n_rows
-) {
-    const int nb = in_dim >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wid  = threadIdx.x >> 5;
-    const int r    = blockIdx.x * ROWS_PER_BLK + wid;
-
-    extern __shared__ uint8_t smem[];
-    int   *s_xqs = reinterpret_cast<int *>(smem); // [N_TOK * nb * 8] int32 (32 B/block)
-    float *s_xd  = reinterpret_cast<float *>(smem + static_cast<size_t>(N_TOK) * nb * 32);
+// Shared by the Q8_0 GEMV and the fused shared expert so both keep the same FP op order.
+template <int N_TOK>
+__device__ __forceinline__ void d_stage_q8_1(const DenseQ81Block *X, int nb, int *s_xqs, float *s_xd) {
     const int total_i32 = N_TOK * nb * 8;
     for (int i = threadIdx.x; i < total_i32; i += blockDim.x) {
         const int blk = i >> 3;
@@ -261,11 +251,12 @@ __global__ void k_gemv_q8_0_q8_1_smem_t(
     for (int i = threadIdx.x; i < N_TOK * nb; i += blockDim.x) {
         s_xd[i] = X[i].d;
     }
-    __syncthreads();
-    if (r >= n_rows) return;
+}
 
-    const uint8_t *row = W + static_cast<size_t>(r) * static_cast<size_t>(nb) * sizeof(BlkQ8_0);
-    float sum[N_TOK];
+// One Q8_0 row against N_TOK staged Q8_1 vectors, one warp; every lane gets the sums.
+template <int N_TOK>
+__device__ __forceinline__ void d_q8_0_row_dot(const uint8_t *row, const int *s_xqs, const float *s_xd,
+                                               int nb, int lane, float *sum) {
     #pragma unroll
     for (int t = 0; t < N_TOK; ++t) sum[t] = 0.0f;
 
@@ -293,7 +284,42 @@ __global__ void k_gemv_q8_0_q8_1_smem_t(
     #pragma unroll
     for (int t = 0; t < N_TOK; ++t) {
         sum[t] = d_warp_sum(sum[t]);
-        if (lane == 0) Y[static_cast<size_t>(t) * n_rows + r] = sum[t];
+    }
+}
+
+// Fast sm_86 Q8_0 x Q8_1 GEMV: stages X in shared memory, 1 lane reads 16B (half-block)
+// coalesced across warp -> 325.5 GB/s (84.8% of 384 GB/s) on RTX 3070 with zero repack!
+// GATED: Y[t] = sigmoid(gate[t]) * dot (fused shared-expert down projection).
+template <int N_TOK, int ROWS_PER_BLK, bool GATED = false>
+__global__ void k_gemv_q8_0_q8_1_smem_t(
+    const uint8_t * __restrict__ W,
+    const DenseQ81Block * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    const float * __restrict__ gate = nullptr
+) {
+    const int nb = in_dim >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    const int r    = blockIdx.x * ROWS_PER_BLK + wid;
+
+    extern __shared__ uint8_t smem[];
+    int   *s_xqs = reinterpret_cast<int *>(smem); // [N_TOK * nb * 8] int32 (32 B/block)
+    float *s_xd  = reinterpret_cast<float *>(smem + static_cast<size_t>(N_TOK) * nb * 32);
+    d_stage_q8_1<N_TOK>(X, nb, s_xqs, s_xd);
+    __syncthreads();
+    if (r >= n_rows) return;
+
+    const uint8_t *row = W + static_cast<size_t>(r) * static_cast<size_t>(nb) * sizeof(BlkQ8_0);
+    float sum[N_TOK];
+    d_q8_0_row_dot<N_TOK>(row, s_xqs, s_xd, nb, lane, sum);
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            if constexpr (GATED) sum[t] = d_sigmoid(gate[t]) * sum[t];
+            Y[static_cast<size_t>(t) * n_rows + r] = sum[t];
+        }
     }
 }
 
@@ -917,17 +943,8 @@ __global__ void k_gemv_f16_t(
 }
 
 template <int N_TOK>
-__global__ void k_gemv_f32_t(
-    const float * __restrict__ W,
-    const float * __restrict__ X,
-    float * __restrict__ Y,
-    int in_dim,
-    int n_rows
-) {
-    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane    = threadIdx.x & 31;
-    if (warp_id >= n_rows) return;
-
+__device__ __forceinline__ void d_gemv_f32_row(const float *W, const float *X, float *Y,
+                                               int in_dim, int n_rows, int warp_id, int lane) {
     const int n4 = in_dim >> 2;
     const float4 *row4 = reinterpret_cast<const float4 *>(W + static_cast<size_t>(warp_id) * in_dim);
 
@@ -956,6 +973,21 @@ __global__ void k_gemv_f32_t(
         sum[t] = d_warp_sum(sum[t]);
         if (lane == 0) Y[static_cast<size_t>(t) * n_rows + warp_id] = sum[t];
     }
+}
+
+template <int N_TOK>
+__global__ void k_gemv_f32_t(
+    const float * __restrict__ W,
+    const float * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows
+) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    if (warp_id >= n_rows) return;
+
+    d_gemv_f32_row<N_TOK>(W, X, Y, in_dim, n_rows, warp_id, lane);
 }
 
 template <int N_TOK>
@@ -1361,6 +1393,60 @@ __global__ void k_dense_shexp_set(
     if (i < Q4_N_EMBD) {
         const size_t idx = static_cast<size_t>(t) * Q4_N_EMBD + i;
         block_out[idx] = d_sigmoid(sdot[t]) * sd[idx];
+    }
+}
+
+// Fused shared expert, first half: gate + up + SwiGLU + Q8_1. A Q8_1 block spans 32 rows, so one CTA
+// owns 32 rows, 32/WARPS per warp. The extra last CTA computes the gate_inp dot.
+// N_TOK=4 needs WARPS=16: at 1024 threads the 64-register cap makes it spill.
+template <int N_TOK, int WARPS>
+__global__ __launch_bounds__(WARPS * 32, 1)
+void k_shexp_gu_q8_1_t(
+    const uint8_t * __restrict__ Wg,
+    const uint8_t * __restrict__ Wu,
+    const float * __restrict__ Wgi,
+    const float * __restrict__ x,
+    const DenseQ81Block * __restrict__ X,
+    DenseQ81Block * __restrict__ out,
+    float * __restrict__ sdot,
+    int in_dim,
+    int inter
+) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    const int nb_out = inter >> 5;
+    const int blk = blockIdx.x;
+    if (blk == nb_out) {
+        if (wid == 0) d_gemv_f32_row<N_TOK>(Wgi, x, sdot, in_dim, 1, 0, lane);
+        return;
+    }
+
+    const int nb = in_dim >> 5;
+    extern __shared__ uint8_t smem[];
+    int   *s_xqs = reinterpret_cast<int *>(smem);
+    float *s_xd  = reinterpret_cast<float *>(smem + static_cast<size_t>(N_TOK) * nb * 32);
+    float *s_act = s_xd + N_TOK * nb; // [N_TOK][32]
+    d_stage_q8_1<N_TOK>(X, nb, s_xqs, s_xd);
+    __syncthreads();
+
+    float sum[N_TOK];
+    #pragma unroll 1
+    for (int r = wid; r < 32; r += WARPS) {
+        const size_t row_off = static_cast<size_t>(blk * 32 + r) * nb * sizeof(BlkQ8_0);
+        d_q8_0_row_dot<N_TOK>(Wg + row_off, s_xqs, s_xd, nb, lane, sum);
+        if (lane == 0) { // park gate in smem instead of registers across the up row
+            #pragma unroll
+            for (int t = 0; t < N_TOK; ++t) s_act[t * 32 + r] = sum[t];
+        }
+        d_q8_0_row_dot<N_TOK>(Wu + row_off, s_xqs, s_xd, nb, lane, sum);
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < N_TOK; ++t) s_act[t * 32 + r] = d_silu(s_act[t * 32 + r]) * sum[t];
+        }
+    }
+    __syncthreads();
+    if (wid < N_TOK) {
+        d_quant_q8_1_lane(s_act[wid * 32 + lane], out + static_cast<size_t>(wid) * nb_out + blk, lane);
     }
 }
 
@@ -2413,6 +2499,54 @@ void dense_shexp_set_block_out(
 ) {
     if (T <= 0) return;
     k_dense_shexp_set<<<dim3((Q4_N_EMBD + 255) / 256, T), 256, 0, s>>>(d_sd, d_sdot, d_block_out);
+}
+
+template <int N_TOK>
+static void launch_shexp_fused(
+    const DevTensor &gate, const DevTensor &up, const DevTensor &gate_inp, const DevTensor &down,
+    const float *d_x, const DenseQ81Block *d_q8, DenseQ81Block *d_act_q8,
+    float *d_sdot, float *d_block_out, cudaStream_t s
+) {
+    const int nb = gate.in_dim >> 5;
+    const size_t smem_gu = static_cast<size_t>(N_TOK) * (nb * 36 + 32 * sizeof(float));
+    constexpr int WARPS = N_TOK == 4 ? 16 : 32;
+    k_shexp_gu_q8_1_t<N_TOK, WARPS><<<(gate.out_dim >> 5) + 1, WARPS * 32, smem_gu, s>>>(
+        reinterpret_cast<const uint8_t *>(gate.dev), reinterpret_cast<const uint8_t *>(up.dev),
+        reinterpret_cast<const float *>(gate_inp.dev), d_x, d_q8, d_act_q8, d_sdot,
+        gate.in_dim, gate.out_dim);
+    const size_t smem_dn = static_cast<size_t>(N_TOK) * (down.in_dim >> 5) * 36;
+    k_gemv_q8_0_q8_1_smem_t<N_TOK, 4, true><<<(down.out_dim + 3) / 4, 128, smem_dn, s>>>(
+        reinterpret_cast<const uint8_t *>(down.dev), d_act_q8, d_block_out,
+        down.in_dim, down.out_dim, d_sdot);
+}
+
+bool dense_shexp_fused(
+    const DevTensor &gate, const DevTensor &up, const DevTensor &gate_inp, const DevTensor &down,
+    const float *d_x, const DenseQ81Block *d_q8, DenseQ81Block *d_act_q8,
+    float *d_sdot, float *d_block_out, int T, cudaStream_t s
+) {
+    static const bool on = [] {
+        const char *e = std::getenv("TUFF_FUSED_SHEXP");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (!on || !d_q8 || gate.qtype != QT_Q8_0 || up.qtype != QT_Q8_0 || down.qtype != QT_Q8_0 ||
+        gate_inp.qtype != QT_F32 || gate.in_dim != Q4_N_EMBD || gate.out_dim != Q4_INTER ||
+        down.in_dim != Q4_INTER || down.out_dim != Q4_N_EMBD) {
+        return false;
+    }
+    for (int off = 0; off < T; off += 4) {
+        const float *x = d_x + static_cast<size_t>(off) * gate.in_dim;
+        const DenseQ81Block *q = d_q8 + static_cast<size_t>(off) * (gate.in_dim >> 5);
+        DenseQ81Block *aq = d_act_q8 + static_cast<size_t>(off) * (gate.out_dim >> 5);
+        float *y = d_block_out + static_cast<size_t>(off) * down.out_dim;
+        switch (T - off < 4 ? T - off : 4) {
+            case 1: launch_shexp_fused<1>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 2: launch_shexp_fused<2>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            case 3: launch_shexp_fused<3>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+            default: launch_shexp_fused<4>(gate, up, gate_inp, down, x, q, aq, d_sdot + off, y, s); break;
+        }
+    }
+    return true;
 }
 
 void dense_add_vec(float *d_dst, const float *d_src, int n, int T, cudaStream_t s) {
