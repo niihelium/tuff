@@ -770,6 +770,166 @@ static void run_job_worker(JobCtx *c) {
 }
 
 // -----------------------------------------------------------------------------
+// Prefill Q3_K / Q2_K: unpack kPfRows weight rows once, then run all nt tokens
+// against them. Integer block sums are exact per lane and the float ops per token
+// are those of the 1xT kernels above, so outputs are bit-identical to them.
+// -----------------------------------------------------------------------------
+constexpr int kPfRows  = 4;
+constexpr int kPfMinNt = 4;
+
+struct PfBlk {
+    __m256i w[8];  // int8 weights: Q3_K signed [-4,3], Q2_K [0,3]
+    __m256i sc[8]; // int16 group scales
+    __m256i adj;   // Q3_K: int32 offset from biasing y by 128; Q2_K: int16 mins
+    float   dw, dm;
+};
+
+static inline void unpack_row(const block_q3_K *x, int nb, PfBlk *out) {
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m1 = _mm256_set1_epi8(1);
+    for (int i = 0; i < nb; ++i) {
+        PfBlk &o = out[i];
+        o.dw = fp16_to_fp32(x[i].d);
+        uint32_t aux[3];
+        std::memcpy(aux, x[i].scales, 12);
+        __m128i scales128 = _mm_set_epi32(
+            static_cast<int>(((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)),
+            static_cast<int>(((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4)),
+            static_cast<int>((aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4)),
+            static_cast<int>((aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4)));
+        scales128 = _mm_sub_epi8(scales128, _mm_set1_epi8(32));
+        const __m256i all_scales = _mm256_cvtepi8_epi16(scales128);
+        const __m128i ls = _mm256_extracti128_si256(all_scales, 0);
+        const __m128i hs = _mm256_extracti128_si256(all_scales, 1);
+        const __m256i scales[2] = { set_m128i(ls, ls), set_m128i(hs, hs) };
+
+        const __m256i hbits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[i].hmask));
+        __m256i adj = _mm256_setzero_si256();
+        for (int c = 0; c < 8; ++c) {
+            const __m256i q3bits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[i].qs + (c / 4) * 32));
+            const __m256i lo = _mm256_and_si256(_mm256_srli_epi16(q3bits, (c % 4) * 2), m3);
+            const __m256i hi = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hbits, c), m1), 2);
+            o.w[c] = _mm256_sub_epi8(_mm256_or_si256(lo, hi), _mm256_set1_epi8(4));
+            o.sc[c] = _mm256_shuffle_epi8(scales[c / 4], get_scale_shuffle_q3k(c % 4));
+            adj = _mm256_add_epi32(adj, _mm256_madd_epi16(
+                o.sc[c], _mm256_maddubs_epi16(_mm256_set1_epi8(-128), o.w[c])));
+        }
+        o.adj = adj;
+    }
+}
+
+static inline void unpack_row(const block_q2_K *x, int nb, PfBlk *out) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0xF);
+    for (int i = 0; i < nb; ++i) {
+        PfBlk &o = out[i];
+        o.dw = fp16_to_fp32(x[i].d);
+        o.dm = -fp16_to_fp32(x[i].dmin);
+        const __m128i ms = _mm_loadu_si128(reinterpret_cast<const __m128i *>(x[i].scales));
+        o.adj = _mm256_cvtepi8_epi16(_mm_and_si128(_mm_srli_epi16(ms, 4), m4));
+        const __m256i all_sc = _mm256_cvtepi8_epi16(_mm_and_si128(ms, m4));
+        const __m128i ls = _mm256_extracti128_si256(all_sc, 0);
+        const __m128i hs = _mm256_extracti128_si256(all_sc, 1);
+        const __m256i scales[2] = { set_m128i(ls, ls), set_m128i(hs, hs) };
+        for (int c = 0; c < 8; ++c) {
+            const __m256i q2bits = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[i].qs + (c / 4) * 32));
+            o.w[c] = _mm256_and_si256(_mm256_srli_epi16(q2bits, (c % 4) * 2), m3);
+            o.sc[c] = _mm256_shuffle_epi8(scales[c / 4], get_scale_shuffle_q3k(c % 4));
+        }
+    }
+}
+
+// Token t reads activation blocks y + (tok ? tok[t] : t) * nb; out[r * stride + t].
+template <bool Q3, int R>
+static inline void dot_unpacked(const PfBlk (*rows)[Q4_N_EMBD / kQK_K], int nb,
+                                const block_q8_K *y, const int *tok, int nt,
+                                float *__restrict out, int stride) {
+    const __m256i sign = _mm256_set1_epi8(-128);
+    for (int t = 0; t < nt; ++t) {
+        const block_q8_K *yt = y + static_cast<size_t>(tok ? tok[t] : t) * nb;
+        __m256 acc[R];
+        for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+
+        for (int i = 0; i < nb; ++i) {
+            __m256i sumi[R];
+            for (int r = 0; r < R; ++r) sumi[r] = _mm256_setzero_si256();
+            if (!Q3) {
+                const __m256i bsums = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(yt[i].bsums));
+                for (int r = 0; r < R; ++r) {
+                    acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(rows[r][i].dm * yt[i].d),
+                                             _mm256_cvtepi32_ps(_mm256_madd_epi16(rows[r][i].adj, bsums)),
+                                             acc[r]);
+                }
+            }
+            #pragma GCC unroll 8
+            for (int c = 0; c < 8; ++c) {
+                __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(yt[i].qs + c * 32));
+                if (Q3) q8v = _mm256_xor_si256(q8v, sign); // unsigned y + 128
+                #pragma GCC unroll 4
+                for (int r = 0; r < R; ++r) {
+                    const __m256i p = Q3 ? _mm256_maddubs_epi16(q8v, rows[r][i].w[c])
+                                         : _mm256_maddubs_epi16(rows[r][i].w[c], q8v);
+                    sumi[r] = _mm256_add_epi32(sumi[r], _mm256_madd_epi16(rows[r][i].sc[c], p));
+                    asm("" : "+x"(sumi[r])); // GCC otherwise spills every partial sum
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                if (Q3) sumi[r] = _mm256_sub_epi32(sumi[r], rows[r][i].adj);
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(rows[r][i].dw * yt[i].d),
+                                         _mm256_cvtepi32_ps(sumi[r]), acc[r]);
+            }
+        }
+        for (int r = 0; r < R; ++r) out[r * stride + t] = hsum_float_8(acc[r]);
+    }
+}
+
+template <bool Q3, class Block>
+static inline void dot_tile_unpacked(int nb, const uint8_t *row, size_t rb, int nr,
+                                     const block_q8_K *y, const int *tok, int nt,
+                                     float *out, int stride) {
+    PfBlk rows[kPfRows][Q4_N_EMBD / kQK_K];
+    for (int r = 0; r < nr; ++r) {
+        unpack_row(reinterpret_cast<const Block *>(row + r * rb), nb, rows[r]);
+    }
+    if (nr == kPfRows) {
+        dot_unpacked<Q3, kPfRows>(rows, nb, y, tok, nt, out, stride);
+    } else {
+        for (int r = 0; r < nr; ++r) {
+            dot_unpacked<Q3, 1>(rows + r, nb, y, tok, nt, out + r * stride, stride);
+        }
+    }
+}
+
+// nr (<= kPfRows) consecutive weight rows against nt tokens: out[r * stride + t].
+static inline void dot_tile(uint32_t qt, int n, const uint8_t *row, size_t rb, int nr,
+                            const block_q8_K *y, const Q80Act *yq0, const int *tok, int nt,
+                            float *out, int stride) {
+    if (nt >= kPfMinNt && qt == QT_Q3_K) {
+        dot_tile_unpacked<true, block_q3_K>(n / kQK_K, row, rb, nr, y, tok, nt, out, stride);
+        return;
+    }
+    if (nt >= kPfMinNt && qt == QT_Q2_K) {
+        dot_tile_unpacked<false, block_q2_K>(n / kQK_K, row, rb, nr, y, tok, nt, out, stride);
+        return;
+    }
+    for (int r = 0; r < nr; ++r) {
+        for (int p0 = 0; p0 < nt; p0 += 4) {
+            const int nc = std::min(4, nt - p0);
+            const block_q8_K *yk[4];
+            const Q80Act *y0[4];
+            for (int p = 0; p < nc; ++p) {
+                const int t = tok ? tok[p0 + p] : p0 + p;
+                yk[p] = y + static_cast<size_t>(t) * (n / kQK_K);
+                y0[p] = &yq0[t];
+            }
+            dot_row_dispatch(qt, n, row + r * rb, yk, y0, nc, out + r * stride + p0);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Chunked-prefill batch job: each unique missing expert is staged once per call
 // (pair list grouped by expert), reused across all nt assigned tokens.
 // Kept separate from the decode JobCtx/run_job_worker path above so the decode
@@ -815,7 +975,7 @@ static void run_prefill_worker(PrefillJobCtx *c) {
     const int gu_chunks = c->gu_chunks_per_exp;
     const int total_gu = c->n_uniq * gu_chunks;
     const int gu_rows_per_chunk = (Q4_INTER + gu_chunks - 1) / gu_chunks;
-    constexpr int kGuPrefetchRows = 2;
+    constexpr int kPfTokTile = 128; // bounds the stack buffers; 128 tokens of y stay in L2
     constexpr int kDnPrefetchRows = 4;
 
     // Phase A: Gate + Up + SiLU (weight rows read once, reused across all nt tokens)
@@ -833,30 +993,26 @@ static void run_prefill_worker(PrefillJobCtx *c) {
         const uint8_t *gw = exp_ptr;
         const uint8_t *uw = exp_ptr + c->desc.gate_bytes;
 
-        for (int r = r0; r < r1; ++r) {
-            if (r + kGuPrefetchRows < r1) {
-                const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
-                prefetch_row_t0(gw + pr * c->gate_rb, c->gate_rb);
-                prefetch_row_t0(uw + pr * c->up_rb, c->up_rb);
-            }
-            const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
-            const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
-            for (int p0 = 0; p0 < nt; p0 += 4) {
-                const int nc = std::min(4, nt - p0);
-                const block_q8_K *yk[4];
-                const Q80Act *y0[4];
-                for (int p = 0; p < nc; ++p) {
-                    const int tok = c->pair_tok[um.off + p0 + p];
-                    yk[p] = c->x_q8k + tok * (Q4_N_EMBD / kQK_K);
-                    y0[p] = &c->x_q80[tok];
+        for (int p0 = 0; p0 < nt; p0 += kPfTokTile) {
+            const int nc = std::min(kPfTokTile, nt - p0);
+            const int *tok = c->pair_tok + um.off + p0;
+            for (int r = r0; r < r1; r += kPfRows) {
+                const int nr = std::min(kPfRows, r1 - r);
+                for (int k = r + kPfRows; k < std::min(r + 2 * kPfRows, r1); ++k) {
+                    prefetch_row_t0(gw + static_cast<size_t>(k) * c->gate_rb, c->gate_rb);
+                    prefetch_row_t0(uw + static_cast<size_t>(k) * c->up_rb, c->up_rb);
                 }
-                float g_out[4];
-                float u_out[4];
-                dot_row_dispatch(c->desc.gate_qtype, Q4_N_EMBD, g_row, yk, y0, nc, g_out);
-                dot_row_dispatch(c->desc.up_qtype, Q4_N_EMBD, u_row, yk, y0, nc, u_out);
-                for (int p = 0; p < nc; ++p) {
-                    c->acts[static_cast<size_t>(um.off + p0 + p) * Q4_INTER + r] =
-                        silu_f32(g_out[p]) * u_out[p];
+                float g_out[kPfRows][kPfTokTile];
+                float u_out[kPfRows][kPfTokTile];
+                dot_tile(c->desc.gate_qtype, Q4_N_EMBD, gw + static_cast<size_t>(r) * c->gate_rb,
+                         c->gate_rb, nr, c->x_q8k, c->x_q80, tok, nc, g_out[0], kPfTokTile);
+                dot_tile(c->desc.up_qtype, Q4_N_EMBD, uw + static_cast<size_t>(r) * c->up_rb,
+                         c->up_rb, nr, c->x_q8k, c->x_q80, tok, nc, u_out[0], kPfTokTile);
+                for (int k = 0; k < nr; ++k) {
+                    for (int p = 0; p < nc; ++p) {
+                        c->acts[static_cast<size_t>(um.off + p0 + p) * Q4_INTER + r + k] =
+                            silu_f32(g_out[k][p]) * u_out[k][p];
+                    }
                 }
             }
         }
@@ -906,28 +1062,25 @@ static void run_prefill_worker(PrefillJobCtx *c) {
                 }
             }
 
-            for (int r = r0; r < r1; ++r) {
-                if (r + kDnPrefetchRows < r1) {
-                    const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
-                    prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
-                }
-                const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
-                for (int p0 = 0; p0 < nt; p0 += 4) {
-                    const int nc = std::min(4, nt - p0);
-                    const block_q8_K *yk[4];
-                    const Q80Act *y0[4];
-                    for (int p = 0; p < nc; ++p) {
-                        const int pidx = um.off + p0 + p;
-                        yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (Q4_INTER / kQK_K);
-                        y0[p] = &c->acts_q80[pidx];
+            for (int p0 = 0; p0 < nt; p0 += kPfTokTile) {
+                const int nc = std::min(kPfTokTile, nt - p0);
+                const int pidx0 = um.off + p0;
+                for (int r = r0; r < r1; r += kPfRows) {
+                    const int nr = std::min(kPfRows, r1 - r);
+                    for (int k = r + kPfRows; k < std::min(r + 2 * kPfRows, r1); ++k) {
+                        prefetch_row_t0(dw + static_cast<size_t>(k) * c->down_rb, c->down_rb);
                     }
-                    float d_out[4];
-                    dot_row_dispatch(c->desc.down_qtype, Q4_INTER, d_row, yk, y0, nc, d_out);
+                    float d_out[kPfRows][kPfTokTile];
+                    dot_tile(c->desc.down_qtype, Q4_INTER, dw + static_cast<size_t>(r) * c->down_rb,
+                             c->down_rb, nr,
+                             c->acts_q8k + static_cast<size_t>(pidx0) * (Q4_INTER / kQK_K),
+                             c->acts_q80 + pidx0, nullptr, nc, d_out[0], kPfTokTile);
                     for (int p = 0; p < nc; ++p) {
-                        const int pidx = um.off + p0 + p;
-                        const int tok = c->pair_tok[pidx];
-                        c->out_accum[static_cast<size_t>(tok) * Q4_N_EMBD + r] +=
-                            c->pair_w[pidx] * d_out[p];
+                        const int tok = c->pair_tok[pidx0 + p];
+                        for (int k = 0; k < nr; ++k) {
+                            c->out_accum[static_cast<size_t>(tok) * Q4_N_EMBD + r + k] +=
+                                c->pair_w[pidx0 + p] * d_out[k][p];
+                        }
                     }
                 }
             }
