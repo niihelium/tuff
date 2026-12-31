@@ -77,6 +77,13 @@ __device__ __forceinline__ float g_warp_max(float v) {
     return v;
 }
 
+// Sum of s[0..127], returned to every thread of the 4 warps d = 0..127.
+// Pairs at distance 64, 32, ..., 1: the same association as a shared-memory halving tree.
+__device__ __forceinline__ float g_sum128(const float *s, int d) {
+    const int l = d & 31;
+    return g_warp_sum((s[l] + s[l + 64]) + (s[l + 32] + s[l + 96]));
+}
+
 // Deterministic per-layer Rademacher sign s_d in {-1, +1} (zero VRAM tables).
 __device__ __forceinline__ float qsa_rademacher_sign(int layer_id, int d) {
     uint32_t h = (static_cast<uint32_t>(layer_id) * 0x9e3779b1u)
@@ -211,16 +218,20 @@ __device__ __forceinline__ void wht256_warp_strided(float a[8]) {
 // PART 1: 0-COPY GDN VERIFY & COMMIT KERNELS
 // ============================================================================
 
-__global__ void k_gdn_conv1d_ro_batch(
+// Conv1d + SiLU for every channel, plus L2 norm over the q and k heads (not v).
+// grid = Q4_SSM_CONV_CH / Q4_SSM_HD, block = Q4_SSM_HD (one head).
+__global__ void k_gdn_conv_l2_batch(
     const float * __restrict__ qkvz,
     const float * __restrict__ cw,
     const float * __restrict__ conv_state_ro,
     float * __restrict__ tmp_conv_out,
     float * __restrict__ qkv_conv_out,
-    int T
+    int T,
+    float eps
 ) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= Q4_SSM_CONV_CH) return;
+    const int d = threadIdx.x; // 0..127
+    const int c = blockIdx.x * Q4_SSM_HD + d;
+    const bool is_qk = blockIdx.x < 2 * Q4_SSM_NK;
 
     const float *ch = conv_state_ro + static_cast<size_t>(c) * GDN_HIST;
     float h0 = ch[0], h1 = ch[1], h2 = ch[2];
@@ -229,10 +240,18 @@ __global__ void k_gdn_conv1d_ro_batch(
     const float w2 = cw[static_cast<size_t>(c) * Q4_SSM_CONV_K + 2];
     const float w3 = cw[static_cast<size_t>(c) * Q4_SSM_CONV_K + 3];
 
+    __shared__ float s_sum[Q4_SSM_HD];
     for (int t = 0; t < T; ++t) {
         const float xr = qkvz[static_cast<size_t>(t) * GDN_QKVZ_STRIDE + c];
         const float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xr;
-        qkv_conv_out[static_cast<size_t>(t) * Q4_SSM_CONV_CH + c] = g_silu(acc);
+        float y = g_silu(acc);
+        if (is_qk) {
+            s_sum[d] = y * y;
+            __syncthreads();
+            y *= rsqrtf(g_sum128(s_sum, d) + eps);
+            __syncthreads(); // every thread must finish reading before the next t overwrites
+        }
+        qkv_conv_out[static_cast<size_t>(t) * Q4_SSM_CONV_CH + c] = y;
         h0 = h1;
         h1 = h2;
         h2 = xr;
@@ -246,29 +265,29 @@ __global__ void k_gdn_conv1d_ro_batch(
     }
 }
 
-__global__ void k_gdn_l2_norm_batch(
-    float * __restrict__ qk,
-    float eps
-) {
-    const int h = blockIdx.x; // 0..2*Q4_SSM_NK-1
-    const int t = blockIdx.y;
-    const int d = threadIdx.x; // 0..127
-    float *row = qk + static_cast<size_t>(t) * Q4_SSM_CONV_CH + h * Q4_SSM_HD;
-    const float v = row[d];
-    __shared__ float s_sum[Q4_SSM_HD];
-    s_sum[d] = v * v;
-    __syncthreads();
-    for (int off = Q4_SSM_HD / 2; off > 0; off >>= 1) {
-        if (d < off) s_sum[d] += s_sum[d + off];
+// acc = sum_i S_i * w_i as one serial fma chain over i = 0..RG*RPG-1, handed down the row groups
+// through s_acc[j]. Serial for bit-exactness with the commit kernel (greedy token parity).
+template <int RG, int RPG>
+__device__ __forceinline__ float g_chain_dot(const float (&S)[RPG], const float *w, float *s_acc, int rg, int j) {
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        if (rg == g) {
+            float acc = g ? s_acc[j] : 0.0f;
+            #pragma unroll
+            for (int l = 0; l < RPG; ++l) acc += S[l] * w[l];
+            s_acc[j] = acc;
+        }
         __syncthreads();
     }
-    row[d] = v * rsqrtf(s_sum[0] + eps);
+    return s_acc[j];
 }
 
-// Reads d_ssm_state_ro ONCE into 64 KiB dynamic shared memory; NEVER writes d_ssm_state_ro.
+// Verify state update: each thread keeps HD/4 rows of one value column of the state in
+// registers across all T tokens. NEVER writes ssm_state_ro.
+// grid = Q4_SSM_NV, block = dim3(HD, 4).
 template <int HD>
-__global__ __launch_bounds__(HD)
-void k_gdn_state_update_ro_smem(
+__global__ __launch_bounds__(4 * HD, 1)
+void k_gdn_state_update_ro(
     const float * __restrict__ qkv_conv,
     const float * __restrict__ qkvz,
     const float * __restrict__ ba,
@@ -281,126 +300,64 @@ void k_gdn_state_update_ro_smem(
     int T,
     float eps
 ) {
-    const int h  = blockIdx.x; // 0..Q4_SSM_NV-1
-    const int j  = threadIdx.x; // 0..HD-1
+    constexpr int RG = 4;
+    constexpr int RPG = HD / RG; // 32
+    const int h  = blockIdx.x;  // 0..Q4_SSM_NV-1
+    const int j  = threadIdx.x; // 0..HD-1, value column
+    const int rg = threadIdx.y; // 0..RG-1, row group
+    const int i0 = rg * RPG;
     const int kh = h % Q4_SSM_NK;
 
     __shared__ float s_k[HD], s_q[HD], s_oh[HD];
-    extern __shared__ float s_state[]; // HD * HD
+    __shared__ float s_kv[HD], s_o[HD]; // separate: kv_mem is still being read when o starts
 
     const float *S_ro = ssm_state_ro + static_cast<size_t>(h) * HD * HD;
-    #pragma unroll 4
-    for (int i = 0; i < HD; ++i) s_state[i * HD + j] = S_ro[i * HD + j];
+    float S[RPG];
+    #pragma unroll
+    for (int l = 0; l < RPG; ++l) S[l] = S_ro[(i0 + l) * HD + j];
 
     for (int t = 0; t < T; ++t) {
-        const float *qc_t   = qkv_conv + static_cast<size_t>(t) * Q4_SSM_CONV_CH;
-        const float *qkvz_t = qkvz     + static_cast<size_t>(t) * GDN_QKVZ_STRIDE;
-        const float *ba_t   = ba       + static_cast<size_t>(t) * GDN_BA_STRIDE;
-        float *ov_t         = out_v    + static_cast<size_t>(t) * Q4_SSM_Z_DIM;
+        const float *qc_t = qkv_conv + static_cast<size_t>(t) * Q4_SSM_CONV_CH;
+        const float *ba_t = ba       + static_cast<size_t>(t) * GDN_BA_STRIDE;
 
-        s_k[j] = qc_t[GDN_KEY_DIM + kh * HD + j];
-        s_q[j] = qc_t[kh * HD + j] * rsqrtf(static_cast<float>(HD));
-        __syncthreads();
-
+        if (rg == 0) {
+            s_k[j] = qc_t[GDN_KEY_DIM + kh * HD + j];
+            s_q[j] = qc_t[kh * HD + j] * rsqrtf(static_cast<float>(HD));
+        }
+        const float v        = qc_t[2 * GDN_KEY_DIM + h * HD + j];
         const float beta     = g_sigmoid(ba_t[h]);
         const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + dt_b[h]));
         const float decay    = expf(alpha_sp * ssm_a[h]);
+        __syncthreads();
 
-        float kv_mem = 0.0f;
-        #pragma unroll 4
-        for (int i = 0; i < HD; ++i) {
-            const float s_ij = s_state[i * HD + j] * decay;
-            s_state[i * HD + j] = s_ij;
-            kv_mem += s_ij * s_k[i];
-        }
-        const float delta = beta * (qc_t[2 * GDN_KEY_DIM + h * HD + j] - kv_mem);
+        #pragma unroll
+        for (int l = 0; l < RPG; ++l) S[l] *= decay;
+        const float kv_mem = g_chain_dot<RG>(S, s_k + i0, s_kv, rg, j);
+
+        const float delta = beta * (v - kv_mem);
+        #pragma unroll
+        for (int l = 0; l < RPG; ++l) S[l] += s_k[i0 + l] * delta;
+        const float o = g_chain_dot<RG>(S, s_q + i0, s_o, rg, j);
 
         float oh = 0.0f;
-        #pragma unroll 4
-        for (int i = 0; i < HD; ++i) {
-            const float s_ij = s_state[i * HD + j] + s_k[i] * delta;
-            s_state[i * HD + j] = s_ij;
-            oh += s_ij * s_q[i];
+        if (rg == 0) {
+            oh = o;
+            s_oh[j] = oh * oh;
         }
-        s_oh[j] = oh * oh;
         __syncthreads();
 
-        for (int off = HD / 2; off > 0; off >>= 1) {
-            if (j < off) s_oh[j] += s_oh[j + off];
-            __syncthreads();
+        if (rg == 0) {
+            const float inv = rsqrtf(g_sum128(s_oh, j) * (1.0f / static_cast<float>(HD)) + eps);
+            const float norm_v = oh * inv * sn_w[j];
+            out_v[static_cast<size_t>(t) * Q4_SSM_Z_DIM + h * HD + j] =
+                norm_v * g_sigmoid(qkvz[static_cast<size_t>(t) * GDN_QKVZ_STRIDE + Q4_SSM_CONV_CH + h * HD + j]);
         }
-        const float inv = rsqrtf(s_oh[0] * (1.0f / static_cast<float>(HD)) + eps);
-        const float norm_v = oh * inv * sn_w[j];
-        ov_t[h * HD + j] = norm_v * g_sigmoid(qkvz_t[Q4_SSM_CONV_CH + h * HD + j]);
-        __syncthreads();
     }
 
     if (tmp_ssm_out) {
         float *S_dst = tmp_ssm_out + static_cast<size_t>(h) * HD * HD;
-        #pragma unroll 4
-        for (int i = 0; i < HD; ++i) S_dst[i * HD + j] = s_state[i * HD + j];
-    }
-}
-
-// Fallback if 64 KiB dynamic smem opt-in ever fails (uses d_tmp_ssm as working state).
-__global__ void k_gdn_state_update_ro_gmem(
-    const float * __restrict__ qkv_conv,
-    const float * __restrict__ qkvz,
-    const float * __restrict__ ba,
-    const float * __restrict__ ssm_a,
-    const float * __restrict__ dt_b,
-    const float * __restrict__ sn_w,
-    const float * __restrict__ ssm_state_ro,
-    float * __restrict__ tmp_ssm,
-    float * __restrict__ out_v,
-    int T,
-    float eps
-) {
-    const int h  = blockIdx.x;
-    const int j  = threadIdx.x;
-    const int kh = h % Q4_SSM_NK;
-    const float *S_ro = ssm_state_ro + static_cast<size_t>(h) * Q4_SSM_HD * Q4_SSM_HD;
-    float *S = tmp_ssm + static_cast<size_t>(h) * Q4_SSM_HD * Q4_SSM_HD;
-    for (int i = 0; i < Q4_SSM_HD; ++i) S[i * Q4_SSM_HD + j] = S_ro[i * Q4_SSM_HD + j];
-
-    __shared__ float s_k[Q4_SSM_HD], s_q[Q4_SSM_HD], s_oh[Q4_SSM_HD];
-    for (int t = 0; t < T; ++t) {
-        const float *qc_t   = qkv_conv + static_cast<size_t>(t) * Q4_SSM_CONV_CH;
-        const float *qkvz_t = qkvz     + static_cast<size_t>(t) * GDN_QKVZ_STRIDE;
-        const float *ba_t   = ba       + static_cast<size_t>(t) * GDN_BA_STRIDE;
-        float *ov_t         = out_v    + static_cast<size_t>(t) * Q4_SSM_Z_DIM;
-
-        s_k[j] = qc_t[GDN_KEY_DIM + kh * Q4_SSM_HD + j];
-        s_q[j] = qc_t[kh * Q4_SSM_HD + j] * rsqrtf(static_cast<float>(Q4_SSM_HD));
-        __syncthreads();
-
-        const float beta     = g_sigmoid(ba_t[h]);
-        const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + dt_b[h]));
-        const float decay    = expf(alpha_sp * ssm_a[h]);
-
-        float kv_mem = 0.0f;
-        for (int i = 0; i < Q4_SSM_HD; ++i) {
-            const float s_ij = S[i * Q4_SSM_HD + j] * decay;
-            S[i * Q4_SSM_HD + j] = s_ij;
-            kv_mem += s_ij * s_k[i];
-        }
-        const float delta = beta * (qc_t[2 * GDN_KEY_DIM + h * Q4_SSM_HD + j] - kv_mem);
-
-        float oh = 0.0f;
-        for (int i = 0; i < Q4_SSM_HD; ++i) {
-            const float s_ij = S[i * Q4_SSM_HD + j] + s_k[i] * delta;
-            S[i * Q4_SSM_HD + j] = s_ij;
-            oh += s_ij * s_q[i];
-        }
-        s_oh[j] = oh * oh;
-        __syncthreads();
-        for (int off = Q4_SSM_HD / 2; off > 0; off >>= 1) {
-            if (j < off) s_oh[j] += s_oh[j + off];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(s_oh[0] * (1.0f / static_cast<float>(Q4_SSM_HD)) + eps);
-        ov_t[h * Q4_SSM_HD + j] = (oh * inv * sn_w[j]) * g_sigmoid(qkvz_t[Q4_SSM_CONV_CH + h * Q4_SSM_HD + j]);
-        __syncthreads();
+        #pragma unroll
+        for (int l = 0; l < RPG; ++l) S_dst[(i0 + l) * HD + j] = S[l];
     }
 }
 
@@ -587,13 +544,11 @@ static bool gdn_ensure_smem() {
     static int ok = -1;
     if (ok < 0) {
         constexpr int smem_bytes = Q4_SSM_HD * Q4_SSM_HD * static_cast<int>(sizeof(float));
-        cudaError_t e1 = cudaFuncSetAttribute(
-            k_gdn_state_update_ro_smem<Q4_SSM_HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
         cudaError_t e2 = cudaFuncSetAttribute(
             k_gdn_commit_one<Q4_SSM_HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
         cudaError_t e3 = cudaFuncSetAttribute(
             k_gdn_commit_all<Q4_SSM_HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-        ok = (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) ? 1 : 0;
+        ok = (e2 == cudaSuccess && e3 == cudaSuccess) ? 1 : 0;
         if (!ok) (void)cudaGetLastError();
     }
     return ok != 0;
@@ -1210,27 +1165,14 @@ void gdn_verify_forward(
     cudaStream_t s
 ) {
     if (T <= 0) return;
-    // 1. Read-only conv1d + SiLU -> d_qkv_conv_out (optional final state -> d_tmp_conv)
-    k_gdn_conv1d_ro_batch<<<(Q4_SSM_CONV_CH + 255) / 256, 256, 0, s>>>(
-        d_qkvz, d_conv_w, d_conv_state_ro, d_tmp_conv, d_qkv_conv_out, T);
+    // 1. Read-only conv1d + SiLU + q/k L2 norm -> d_qkv_conv_out (optional final state -> d_tmp_conv)
+    k_gdn_conv_l2_batch<<<Q4_SSM_CONV_CH / Q4_SSM_HD, Q4_SSM_HD, 0, s>>>(
+        d_qkvz, d_conv_w, d_conv_state_ro, d_tmp_conv, d_qkv_conv_out, T, Q4_RMS_EPS);
 
-    // 2. L2 norm on Q and K heads in-place inside d_qkv_conv_out
-    k_gdn_l2_norm_batch<<<dim3(2 * Q4_SSM_NK, T), Q4_SSM_HD, 0, s>>>(
-        d_qkv_conv_out, Q4_RMS_EPS);
-
-    // 3. Read-only SSM state update in 64 KiB dynamic shared memory
-    if (gdn_ensure_smem()) {
-        constexpr size_t smem_bytes = Q4_SSM_HD * Q4_SSM_HD * sizeof(float);
-        k_gdn_state_update_ro_smem<Q4_SSM_HD><<<Q4_SSM_NV, Q4_SSM_HD, smem_bytes, s>>>(
-            d_qkv_conv_out, d_qkvz, d_ba, d_a, d_dt_bias, d_ssm_norm,
-            d_ssm_state_ro, d_tmp_ssm, d_out_v, T, Q4_RMS_EPS);
-    } else if (d_tmp_ssm) {
-        k_gdn_state_update_ro_gmem<<<Q4_SSM_NV, Q4_SSM_HD, 0, s>>>(
-            d_qkv_conv_out, d_qkvz, d_ba, d_a, d_dt_bias, d_ssm_norm,
-            d_ssm_state_ro, d_tmp_ssm, d_out_v, T, Q4_RMS_EPS);
-    } else {
-        std::fprintf(stderr, "[kernels_gdn_qsa] 64 KiB SMEM unavailable and d_tmp_ssm is null\n");
-    }
+    // 2. Read-only SSM state update
+    k_gdn_state_update_ro<Q4_SSM_HD><<<Q4_SSM_NV, dim3(Q4_SSM_HD, 4), 0, s>>>(
+        d_qkv_conv_out, d_qkvz, d_ba, d_a, d_dt_bias, d_ssm_norm,
+        d_ssm_state_ro, d_tmp_ssm, d_out_v, T, Q4_RMS_EPS);
 }
 
 void gdn_commit_one_layer(
@@ -1281,10 +1223,8 @@ void gdn_prefill_forward(
     cudaStream_t s
 ) {
     if (T <= 0) return;
-    k_gdn_conv1d_ro_batch<<<(Q4_SSM_CONV_CH + 255) / 256, 256, 0, s>>>(
-        d_qkvz, d_conv_w, d_conv_state, d_conv_state, d_qkv_conv_out, T);
-    k_gdn_l2_norm_batch<<<dim3(2 * Q4_SSM_NK, T), Q4_SSM_HD, 0, s>>>(
-        d_qkv_conv_out, Q4_RMS_EPS);
+    k_gdn_conv_l2_batch<<<Q4_SSM_CONV_CH / Q4_SSM_HD, Q4_SSM_HD, 0, s>>>(
+        d_qkvz, d_conv_w, d_conv_state, d_conv_state, d_qkv_conv_out, T, Q4_RMS_EPS);
     k_gdn_state_update_prefill<Q4_SSM_HD><<<Q4_SSM_NV, 512, 0, s>>>(
         d_qkv_conv_out, d_qkvz, d_ba, d_a, d_dt_bias, d_ssm_norm,
         d_ssm_state, d_out_v, T, Q4_RMS_EPS);
