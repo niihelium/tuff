@@ -975,6 +975,54 @@ __global__ void k_gemv_f32_t(
     d_gemv_f32_row<N_TOK>(W, X, Y, in_dim, n_rows, warp_id, lane);
 }
 
+__device__ __constant__ int8_t kD_dense_iq4Values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+template <int N_TOK>
+__global__ void k_gemv_iq4_nl_f32_t(
+    const uint8_t * __restrict__ W,
+    const float * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows
+) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    if (warp_id >= n_rows) return;
+    const int nb = in_dim / 32;
+    const uint8_t *row = W + static_cast<size_t>(warp_id) * static_cast<size_t>(nb) * 18;
+
+    float sum[N_TOK];
+#pragma unroll
+    for (int t = 0; t < N_TOK; ++t) sum[t] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t *p = row + static_cast<size_t>(b) * 18;
+        uint16_t dh;
+        memcpy(&dh, p, 2);
+        const float d = d_fp16(dh);
+        const uint8_t *qs = p + 2;
+        const int xoff = b * 32;
+#pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            const float *xp = X + static_cast<size_t>(t) * in_dim + xoff;
+            float s = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t qb = qs[j];
+                s += static_cast<float>(kD_dense_iq4Values[qb & 15]) * xp[j];
+                s += static_cast<float>(kD_dense_iq4Values[qb >> 4]) * xp[j + 16];
+            }
+            sum[t] += d * s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N_TOK; ++t) {
+        sum[t] = d_warp_sum(sum[t]);
+        if (lane == 0) Y[static_cast<size_t>(t) * n_rows + warp_id] = sum[t];
+    }
+}
+
 template <int N_TOK>
 static void dispatch_dense_gemv_t(
     const DevTensor &W,
@@ -1050,6 +1098,14 @@ static void dispatch_dense_gemv_t(
         case QT_Q5_K:
             k_gemv_q5_K_f32_t<N_TOK><<<grid, threads, 0, s>>>(
                 reinterpret_cast<const uint8_t *>(W.dev), d_x, d_y, W.in_dim, W.out_dim);
+            break;
+        case QT_IQ4_NL:
+            if ((W.in_dim & 31) == 0) {
+                k_gemv_iq4_nl_f32_t<N_TOK><<<grid, threads, 0, s>>>(
+                    reinterpret_cast<const uint8_t *>(W.dev), d_x, d_y, W.in_dim, W.out_dim);
+            } else {
+                std::fprintf(stderr, "[kernels_sm86_dense] IQ4_NL in_dim=%d not multiple of 32\n", W.in_dim);
+            }
             break;
         case QT_BF16:
             k_gemv_bf16_t<N_TOK><<<grid, threads, 0, s>>>(

@@ -9,6 +9,7 @@
 #include "core/runtime/env_flags.hpp"
 #include "suffix_drafter.hpp"
 #include "draft_policy.hpp"
+#include "iq_host_dequant.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -88,6 +89,12 @@ static void host_dequant_row(const uint8_t *base, uint32_t qt, int n, int64_t ro
             const int8_t *qs = (const int8_t *)(p + b * 34 + 2);
             for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float)qs[j];
         }
+    } else if (qt == QT_IQ4_NL) {
+        dequant_iq4_nl_row(base, n, row, out);
+    } else if (qt == QT_IQ3_S) {
+        dequant_iq3_s_row(base, n, row, out);
+    } else if (qt == QT_IQ4_XS) {
+        dequant_iq4_xs_row(base, n, row, out);
     } else {
         memset(out, 0, (size_t)n * 4);
     }

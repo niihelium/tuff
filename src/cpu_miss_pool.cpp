@@ -3,6 +3,7 @@
 #endif
 
 #include "cpu_miss_pool.hpp"
+#include "iq_host_dequant.hpp"
 #include "core/runtime/env_flags.hpp"
 
 #include <fcntl.h>
@@ -1078,6 +1079,95 @@ static inline bool q5k_rows_zen3(const uint8_t *row0, size_t stride, size_t up_o
     return true;
 }
 
+// Exact integer-based IQ dot kernels against block_q8_K activations.
+// IQ3_S / IQ4_XS / IQ4_NL weight codes and scales are unpacked from raw GGML
+// blocks; the activation dot uses the Q8_K block's int8 codes and FP32 scale.
+static inline float dot_iq3s_q8k_one(int n, const uint8_t *row, const block_q8_K *y) {
+    const int nb = n / kQK_K;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *p = row + static_cast<size_t>(b) * 110;
+        const float d = iq_fp16_at(p);
+        const float dy = y[b].d;
+        const int8_t *yq = y[b].qs;
+        const uint8_t *qs = p + 2;
+        const uint8_t *qh = p + 66;
+        const uint8_t *signs = p + 74;
+        const uint8_t *scales = p + 106;
+        for (int g = 0; g < 8; ++g) {
+            const int sc = ((g & 1) ? (scales[g / 2] >> 4) : (scales[g / 2] & 15));
+            const int mul = 1 + 2 * sc;
+            int isum = 0;
+            for (int c = 0; c < 8; ++c) {
+                const int i = g * 8 + c;
+                const int idx = qs[i] | (((qh[i / 8] >> (i & 7)) & 1) << 8);
+                const uint32_t grid = kIq3sGrid[idx];
+                const uint8_t sbyte = signs[i / 2];
+                const int sbase = (i & 1) * 4;
+                for (int j = 0; j < 4; ++j) {
+                    int v = static_cast<int>((grid >> (8 * j)) & 0xFFu);
+                    if (sbyte & kIqMask[sbase + j]) v = -v;
+                    isum += v * static_cast<int>(yq[i * 4 + j]);
+                }
+            }
+            acc += static_cast<float>(isum * mul) * (d * dy);
+        }
+    }
+    return acc;
+}
+
+static inline float dot_iq4_xs_q8k_one(int n, const uint8_t *row, const block_q8_K *y) {
+    const int nb = n / kQK_K;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *p = row + static_cast<size_t>(b) * 136;
+        const float d = iq_fp16_at(p);
+        const float dy = y[b].d;
+        const int8_t *yq = y[b].qs;
+        uint16_t sh;
+        memcpy(&sh, p + 2, 2);
+        const uint8_t *sl = p + 4;
+        const uint8_t *qs = p + 8;
+        for (int s = 0; s < 8; ++s) {
+            const int ls = ((sl[s / 2] >> (4 * (s & 1))) & 15) | (((sh >> (2 * s)) & 3) << 4);
+            const int scale = ls - 32;
+            const uint8_t *q = qs + 16 * s;
+            const int8_t *ya = yq + 32 * s;
+            int isum = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = q[j];
+                isum += static_cast<int>(kIq4Values[byte & 15]) * static_cast<int>(ya[j]);
+                isum += static_cast<int>(kIq4Values[byte >> 4]) * static_cast<int>(ya[j + 16]);
+            }
+            acc += static_cast<float>(isum * scale) * (d * dy);
+        }
+    }
+    return acc;
+}
+
+static inline float dot_iq4_nl_q8k_one(int n, const uint8_t *row, const block_q8_K *y) {
+    const int nb = n / kQK_K;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const float dy = y[b].d;
+        const int8_t *yq = y[b].qs;
+        for (int s = 0; s < 8; ++s) {
+            const uint8_t *p = row + (static_cast<size_t>(b) * 8 + s) * 18;
+            const float d = iq_fp16_at(p);
+            const uint8_t *q = p + 2;
+            const int8_t *ya = yq + 32 * s;
+            int isum = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = q[j];
+                isum += static_cast<int>(kIq4Values[byte & 15]) * static_cast<int>(ya[j]);
+                isum += static_cast<int>(kIq4Values[byte >> 4]) * static_cast<int>(ya[j + 16]);
+            }
+            acc += static_cast<float>(isum) * (d * dy);
+        }
+    }
+    return acc;
+}
+
 static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
                                     const block_q8_K *const *yk,
                                     const Q80Act *const *y0,
@@ -1191,6 +1281,15 @@ static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
             else              dot_q5_K_q8_K_avx2_t<4>(n, w, yk, out);
             break;
         }
+        case QT_IQ3_S:
+            for (int t = 0; t < nt; ++t) out[t] = dot_iq3s_q8k_one(n, row, yk[t]);
+            break;
+        case QT_IQ4_XS:
+            for (int t = 0; t < nt; ++t) out[t] = dot_iq4_xs_q8k_one(n, row, yk[t]);
+            break;
+        case QT_IQ4_NL:
+            for (int t = 0; t < nt; ++t) out[t] = dot_iq4_nl_q8k_one(n, row, yk[t]);
+            break;
         default:
             for (int t = 0; t < nt; ++t) out[t] = 0.0f;
             break;
