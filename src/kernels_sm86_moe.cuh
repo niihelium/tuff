@@ -19,10 +19,11 @@ void moe_launch_quant_q8_1(
 // Launch fused [gate_r, up_r] + SiLU(g)*u, masked Q8_1 activation quantization,
 // and deterministic weighted down accumulation into d_block_out [T * Q4_N_EMBD]
 // for all unique hit experts of a verify window (T in 1..Q4_MAX_VERIFY_T).
-// Supports QT_Q3_K, QT_Q2_K, QT_Q2_0 (planar SoA) and QT_Q4_K, QT_Q5_K (raw 16B-aligned).
-// When down_qtype consumes Q8_1 activations, quantization is fused into the GU
-// epilogue (32 rows/CTA) and d_act_q8 is written directly with no d_act round-trip;
-// d_act remains the FP32 path for QT_Q4_K/QT_Q5_K down projections.
+// Supports QT_Q3_K, QT_Q2_K, QT_Q2_0, QT_IQ3_S, QT_IQ4_XS, QT_IQ4_NL (planar SoA)
+// and QT_Q4_K, QT_Q5_K (raw 16B-aligned).
+// When down_qtype consumes Q8_1 activations (Q3_K/Q2_K/Q2_0/IQ3_S/IQ4_XS/IQ4_NL/Q4_K),
+// quantization is fused into the GU epilogue (32 rows/CTA) and d_act_q8 is written
+// directly with no d_act round-trip; QT_Q5_K down keeps the FP32 d_act path.
 void moe_launch_grouped_hits(
     const LayerExpDescGPU &desc,
     const uint8_t *const *d_gu_ptrs,   // [n_uniq]
@@ -78,7 +79,7 @@ void moe_launch_prefill_hits(
     const int *d_pair_tok,             // [n_pairs]
     const float *d_pair_w,             // [n_pairs]
     const MoeQ81Block *d_x_q8,         // [C * (Q4_N_EMBD/32)]
-    const float *d_x_f32,              // [C * Q4_N_EMBD] (QT_Q4_K/QT_Q5_K path)
+    const float *d_x_f32,              // [C * Q4_N_EMBD] (QT_Q4_K/QT_Q5_K GU path)
     float *d_act,                      // [n_pairs * Q4_INTER]
     MoeQ81Block *d_act_q8,             // [n_pairs * (Q4_INTER/32)]
     float *d_block_out,                // [C * Q4_N_EMBD], ADDED INTO
