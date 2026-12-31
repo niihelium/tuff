@@ -1,4 +1,6 @@
 #include "kernels_gdn_qsa.cuh"
+#include "core/ops/elementwise.cuh"
+#include "core/ops/gdn_delta.cuh"
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
@@ -12,10 +14,18 @@ namespace {
 // ----------------------------------------------------------------------------
 // Constants & KV block structs
 // ----------------------------------------------------------------------------
-constexpr int GDN_HIST        = Q4_SSM_CONV_K - 1; // 3
-constexpr int GDN_KEY_DIM     = Q4_SSM_NK * Q4_SSM_HD; // 2048
-constexpr int GDN_QKVZ_STRIDE = Q4_SSM_CONV_CH + Q4_SSM_Z_DIM; // 12288
-constexpr int GDN_BA_STRIDE   = 2 * Q4_SSM_NV; // 64
+using Qwen4GdnConfig = ops::GdnDeltaConfig<
+    Q4_SSM_NK, Q4_SSM_HD, Q4_SSM_NV, Q4_SSM_HD, Q4_SSM_CONV_K>;
+static_assert(Qwen4GdnConfig::kConvHist == Q4_SSM_CONV_K - 1, "GDN conv history");
+static_assert(Qwen4GdnConfig::kKeyDim == Q4_SSM_NK * Q4_SSM_HD, "GDN key dim");
+static_assert(Qwen4GdnConfig::kConvCh == Q4_SSM_CONV_CH, "GDN conv channels");
+static_assert(Qwen4GdnConfig::kValDim == Q4_SSM_Z_DIM, "GDN value/z dim");
+static_assert(Qwen4GdnConfig::kStateElems == Q4_SSM_NV * Q4_SSM_HD * Q4_SSM_HD, "GDN state");
+
+constexpr int GDN_HIST        = Qwen4GdnConfig::kConvHist; // 3
+constexpr int GDN_KEY_DIM     = Qwen4GdnConfig::kKeyDim; // 2048
+constexpr int GDN_QKVZ_STRIDE = Qwen4GdnConfig::kConvCh + Qwen4GdnConfig::kValDim; // 12288
+constexpr int GDN_BA_STRIDE   = 2 * Qwen4GdnConfig::HV; // 64
 
 constexpr int QSA_TOPK_BLOCKS     = Q4_IDX_TOPK / Q4_IDX_BLOCK; // 512
 constexpr int QSA_ATTN_TILE       = 8;
@@ -61,38 +71,7 @@ __device__ __forceinline__ uint16_t g_f32_to_fp16(float x) {
     return __half_as_ushort(__float2half(x));
 }
 
-__device__ __forceinline__ float g_silu(float x) {
-    return x / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float g_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float g_warp_sum(float v) {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, mask);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float g_warp_max(float v) {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, mask));
-    }
-    return v;
-}
-
-static_assert(Q4_SSM_HD == 128, "g_sum128 and its callers assume 128-wide GDN heads");
-
-// Sum of s[0..127], returned to every thread of the 4 warps d = 0..127.
-// Pairs at distance 64, 32, ..., 1: the same association as a shared-memory halving tree.
-__device__ __forceinline__ float g_sum128(const float *s, int d) {
-    const int l = d & 31;
-    return g_warp_sum((s[l] + s[l + 64]) + (s[l + 32] + s[l + 96]));
-}
+static_assert(Q4_SSM_HD == 128, "sum128_4warp and its callers assume 128-wide GDN heads");
 
 // Deterministic per-layer Rademacher sign s_d in {-1, +1} (zero VRAM tables).
 __device__ __forceinline__ float qsa_rademacher_sign(int layer_id, int d) {
@@ -125,14 +104,14 @@ __device__ __forceinline__ void qsa_quant_q8_nc_warp(
     QsaBlkQ8 * __restrict__ out_blocks
 ) {
     const int lane = d & 31;
-    const float amax = g_warp_max(fabsf(y));
+    const float amax = ops::warp_max(fabsf(y));
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int c = __float2int_rn(y * id);
     if (c > 127)  c = 127;
     if (c < -127) c = -127;
     const float cf = static_cast<float>(c);
-    const float y2 = g_warp_sum(y * y);
-    const float c2 = g_warp_sum(cf * cf);
+    const float y2 = ops::warp_sum(y * y);
+    const float c2 = ops::warp_sum(cf * cf);
     QsaBlkQ8 *blk = out_blocks + (d >> 5);
     blk->qs[lane] = static_cast<int8_t>(c);
     if (lane == 0) {
@@ -147,14 +126,14 @@ __device__ __forceinline__ void qsa_quant_q8_ls_warp(
     QsaBlkQ8 * __restrict__ out_blocks
 ) {
     const int lane = d & 31;
-    const float amax = g_warp_max(fabsf(y));
+    const float amax = ops::warp_max(fabsf(y));
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int c = __float2int_rn(y * id);
     if (c > 127)  c = 127;
     if (c < -127) c = -127;
     const float cf = static_cast<float>(c);
-    const float yc = g_warp_sum(y * cf);
-    const float c2 = g_warp_sum(cf * cf);
+    const float yc = ops::warp_sum(y * cf);
+    const float c2 = ops::warp_sum(cf * cf);
     QsaBlkQ8 *blk = out_blocks + (d >> 5);
     blk->qs[lane] = static_cast<int8_t>(c);
     if (lane == 0) {
@@ -169,14 +148,14 @@ __device__ __forceinline__ void qsa_quant_q4_ls_warp(
     QsaBlkQ4 * __restrict__ out_blocks
 ) {
     const int lane = d & 31;
-    const float amax = g_warp_max(fabsf(y));
+    const float amax = ops::warp_max(fabsf(y));
     const float id = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
     int c = __float2int_rn(y * id);
     if (c > 7)  c = 7;
     if (c < -7) c = -7;
     const float cf = static_cast<float>(c);
-    const float yc = g_warp_sum(y * cf);
-    const float c2 = g_warp_sum(cf * cf);
+    const float yc = ops::warp_sum(y * cf);
+    const float c2 = ops::warp_sum(cf * cf);
     const uint32_t nib = static_cast<uint32_t>(c + 8);
     const uint32_t nib_next = __shfl_down_sync(0xffffffffu, nib, 1);
     QsaBlkQ4 *blk = out_blocks + (d >> 5);
@@ -254,11 +233,11 @@ __global__ void k_gdn_conv_l2_batch(
     for (int t = 0; t < T; ++t) {
         const float xr = qkvz[static_cast<size_t>(t) * GDN_QKVZ_STRIDE + c];
         const float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xr;
-        float y = g_silu(acc);
+        float y = ops::silu(acc);
         if (is_qk) {
             s_sum[d] = y * y;
             __syncthreads();
-            y *= rsqrtf(g_sum128(s_sum, d) + eps);
+            y *= rsqrtf(ops::sum128_4warp(s_sum, d) + eps);
             __syncthreads(); // every thread must finish reading before the next t overwrites
         }
         qkv_conv_out[static_cast<size_t>(t) * Q4_SSM_CONV_CH + c] = y;
@@ -335,7 +314,7 @@ void k_gdn_state_update_ro(
             s_q[j] = qc_t[kh * HD + j] * rsqrtf(static_cast<float>(HD));
         }
         const float v        = qc_t[2 * GDN_KEY_DIM + h * HD + j];
-        const float beta     = g_sigmoid(ba_t[h]);
+        const float beta     = ops::sigmoid(ba_t[h]);
         const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + dt_b[h]));
         const float decay    = expf(alpha_sp * ssm_a[h]);
         __syncthreads();
@@ -357,10 +336,10 @@ void k_gdn_state_update_ro(
         __syncthreads();
 
         if (rg == 0) {
-            const float inv = rsqrtf(g_sum128(s_oh, j) * (1.0f / static_cast<float>(HD)) + eps);
+            const float inv = rsqrtf(ops::sum128_4warp(s_oh, j) * (1.0f / static_cast<float>(HD)) + eps);
             const float norm_v = oh * inv * sn_w[j];
             out_v[static_cast<size_t>(t) * Q4_SSM_Z_DIM + h * HD + j] =
-                norm_v * g_sigmoid(qkvz[static_cast<size_t>(t) * GDN_QKVZ_STRIDE + Q4_SSM_CONV_CH + h * HD + j]);
+                norm_v * ops::sigmoid(qkvz[static_cast<size_t>(t) * GDN_QKVZ_STRIDE + Q4_SSM_CONV_CH + h * HD + j]);
         }
     }
 
@@ -417,7 +396,7 @@ void k_gdn_state_update_prefill(
             s_v[tid] = qc_t[2 * GDN_KEY_DIM + h * HD + tid];
         }
         if (tid == 0) {
-            s_beta = g_sigmoid(ba_t[h]);
+            s_beta = ops::sigmoid(ba_t[h]);
             const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + dt_b[h]));
             s_decay = expf(alpha_sp * ssm_a[h]);
         }
@@ -448,15 +427,12 @@ void k_gdn_state_update_prefill(
 
         if (c == 0) s_oh[j] = oh * oh;
         __syncthreads();
-        for (int off = HD / 2; off > 0; off >>= 1) {
-            if (tid < off) s_oh[tid] += s_oh[tid + off];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(s_oh[0] * (1.0f / static_cast<float>(HD)) + eps);
+        ops::block_sum_halving<HD>(s_oh, tid);
+        const float inv = ops::rms_inv_from_sum<HD>(s_oh[0], eps);
         if (c == 0) {
             float *ov_t = out_v + static_cast<size_t>(t) * Q4_SSM_Z_DIM;
             const float norm_v = oh * inv * sn_w[j];
-            ov_t[h * HD + j] = norm_v * g_sigmoid(qkvz_t[Q4_SSM_CONV_CH + h * HD + j]);
+            ov_t[h * HD + j] = norm_v * ops::sigmoid(qkvz_t[Q4_SSM_CONV_CH + h * HD + j]);
         }
         __syncthreads();
     }
@@ -514,7 +490,7 @@ __device__ __forceinline__ void d_gdn_commit_impl(
         s_k[j] = qc_t[GDN_KEY_DIM + kh * HD + j];
         __syncthreads();
 
-        const float beta     = g_sigmoid(ba_t[h]);
+        const float beta     = ops::sigmoid(ba_t[h]);
         const float alpha_sp = log1pf(expf(ba_t[Q4_SSM_NV + h] + desc.d_dt_bias[h]));
         const float decay    = expf(alpha_sp * desc.d_a[h]);
 
@@ -604,19 +580,17 @@ __global__ void k_attn_prep_rope_kv(
         s_buf[d] = x;
         s_ss[d]  = x * x;
         __syncthreads();
-        for (int off = Q4_HEAD_DIM / 2; off > 0; off >>= 1) {
-            if (d < off) s_ss[d] += s_ss[d + off];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(s_ss[0] * (1.0f / static_cast<float>(Q4_HEAD_DIM)) + eps);
+        ops::block_sum_halving<Q4_HEAD_DIM>(s_ss, d);
+        const float inv = ops::rms_inv_from_sum<Q4_HEAD_DIM>(s_ss[0], eps);
         s_buf[d] = x * inv * qn_w[d];
         __syncthreads();
         if (d < QSA_HALF_ROT) {
-            const float freq = static_cast<float>(pos) / powf(rope_base, (2.0f * d) / static_cast<float>(Q4_ROPE_DIM));
-            const float cs = cosf(freq), sn = sinf(freq);
+            float cs, sn, r0, r1;
+            ops::rope_cos_sin<Q4_ROPE_DIM>(pos, d, rope_base, cs, sn);
             const float x0 = s_buf[d], x1 = s_buf[d + QSA_HALF_ROT];
-            qout[d]                = x0 * cs - x1 * sn;
-            qout[d + QSA_HALF_ROT] = x0 * sn + x1 * cs;
+            ops::rope_rotate_pair(cs, sn, x0, x1, r0, r1);
+            qout[d]                = r0;
+            qout[d + QSA_HALF_ROT] = r1;
         } else if (d >= Q4_ROPE_DIM) {
             qout[d] = s_buf[d];
         }
@@ -654,19 +628,17 @@ __global__ void k_attn_prep_rope_kv(
         s_buf[d] = x;
         s_ss[d]  = x * x;
         __syncthreads();
-        for (int off = Q4_HEAD_DIM / 2; off > 0; off >>= 1) {
-            if (d < off) s_ss[d] += s_ss[d + off];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(s_ss[0] * (1.0f / static_cast<float>(Q4_HEAD_DIM)) + eps);
+        ops::block_sum_halving<Q4_HEAD_DIM>(s_ss, d);
+        const float inv = ops::rms_inv_from_sum<Q4_HEAD_DIM>(s_ss[0], eps);
         s_buf[d] = x * inv * kn_w[d];
         __syncthreads();
         if (d < QSA_HALF_ROT) {
-            const float freq = static_cast<float>(pos) / powf(rope_base, (2.0f * d) / static_cast<float>(Q4_ROPE_DIM));
-            const float cs = cosf(freq), sn = sinf(freq);
+            float cs, sn, r0, r1;
+            ops::rope_cos_sin<Q4_ROPE_DIM>(pos, d, rope_base, cs, sn);
             const float x0 = s_buf[d], x1 = s_buf[d + QSA_HALF_ROT];
-            s_buf[d]                = x0 * cs - x1 * sn;
-            s_buf[d + QSA_HALF_ROT] = x0 * sn + x1 * cs;
+            ops::rope_rotate_pair(cs, sn, x0, x1, r0, r1);
+            s_buf[d]                = r0;
+            s_buf[d + QSA_HALF_ROT] = r1;
         }
         __syncthreads();
         QsaBlkQ8 *k_row = reinterpret_cast<QsaBlkQ8 *>(k_cache)
@@ -731,19 +703,17 @@ __global__ void k_attn_prep_rope_kv_only(
     s_buf[d] = x;
     s_ss[d]  = x * x;
     __syncthreads();
-    for (int off = Q4_HEAD_DIM / 2; off > 0; off >>= 1) {
-        if (d < off) s_ss[d] += s_ss[d + off];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(s_ss[0] * (1.0f / static_cast<float>(Q4_HEAD_DIM)) + eps);
+    ops::block_sum_halving<Q4_HEAD_DIM>(s_ss, d);
+    const float inv = ops::rms_inv_from_sum<Q4_HEAD_DIM>(s_ss[0], eps);
     s_buf[d] = x * inv * kn_w[d];
     __syncthreads();
     if (d < QSA_HALF_ROT) {
-        const float freq = static_cast<float>(pos) / powf(rope_base, (2.0f * d) / static_cast<float>(Q4_ROPE_DIM));
-        const float cs = cosf(freq), sn = sinf(freq);
+        float cs, sn, r0, r1;
+        ops::rope_cos_sin<Q4_ROPE_DIM>(pos, d, rope_base, cs, sn);
         const float x0 = s_buf[d], x1 = s_buf[d + QSA_HALF_ROT];
-        s_buf[d]                = x0 * cs - x1 * sn;
-        s_buf[d + QSA_HALF_ROT] = x0 * sn + x1 * cs;
+        ops::rope_rotate_pair(cs, sn, x0, x1, r0, r1);
+        s_buf[d]                = r0;
+        s_buf[d + QSA_HALF_ROT] = r1;
     }
     __syncthreads();
     QsaBlkQ8 *k_row = reinterpret_cast<QsaBlkQ8 *>(k_cache)
@@ -773,20 +743,18 @@ __global__ void k_qsa_ix_q_norm_rope(
     const float x = row[d];
     s_ss[d] = x * x;
     __syncthreads();
-    for (int off = Q4_IDX_DIM / 2; off > 0; off >>= 1) {
-        if (d < off) s_ss[d] += s_ss[d + off];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(s_ss[0] * (1.0f / static_cast<float>(Q4_IDX_DIM)) + eps);
+    ops::block_sum_halving<Q4_IDX_DIM>(s_ss, d);
+    const float inv = ops::rms_inv_from_sum<Q4_IDX_DIM>(s_ss[0], eps);
     const float y   = x * inv * gamma[d];
     s_y[d] = y;
     __syncthreads();
     if (d < 32) {
-        const float freq = static_cast<float>(pos) / powf(rope_base, (2.0f * d) / 64.0f);
-        const float cs = cosf(freq), sn = sinf(freq);
+        float cs, sn, r0, r1;
+        ops::rope_cos_sin<64>(pos, d, rope_base, cs, sn);
         const float a = s_y[d], z = s_y[d + 32];
-        row[d]      = a * cs - z * sn;
-        row[d + 32] = a * sn + z * cs;
+        ops::rope_rotate_pair(cs, sn, a, z, r0, r1);
+        row[d]      = r0;
+        row[d + 32] = r1;
     } else if (d >= 64) {
         row[d] = y;
     }
@@ -820,11 +788,8 @@ __global__ void k_qsa_indexer_append(
             const float mean = (tail[0 * Q4_IDX_DIM + d] +
                                 tail[1 * Q4_IDX_DIM + d] +
                                 tail[2 * Q4_IDX_DIM + d] + in) * 0.25f;
-            float ss = g_warp_sum(mean * mean);
-            if ((d & 31) == 0) s_red[d >> 5] = ss;
-            __syncthreads();
-            const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-            const float inv = rsqrtf(tot * (1.0f / static_cast<float>(Q4_IDX_DIM)) + eps);
+            const float tot = ops::block_sum_warp_slots<4>(mean * mean, s_red, d);
+            const float inv = ops::rms_inv_from_sum<Q4_IDX_DIM>(tot, eps);
             const float y   = mean * inv * gamma[d];
             s_y[d] = y;
             __syncthreads();
@@ -832,11 +797,12 @@ __global__ void k_qsa_indexer_append(
             float *prow = pooled + static_cast<size_t>(b) * Q4_IDX_DIM;
             if (d < 32) {
                 const int rot_pos = b * Q4_IDX_BLOCK;
-                const float freq = static_cast<float>(rot_pos) / powf(rope_base, (2.0f * d) / 64.0f);
-                const float cs = cosf(freq), sn = sinf(freq);
+                float cs, sn, r0, r1;
+                ops::rope_cos_sin<64>(rot_pos, d, rope_base, cs, sn);
                 const float a = s_y[d], z = s_y[d + 32];
-                prow[d]      = a * cs - z * sn;
-                prow[d + 32] = a * sn + z * cs;
+                ops::rope_rotate_pair(cs, sn, a, z, r0, r1);
+                prow[d]      = r0;
+                prow[d + 32] = r1;
             } else if (d >= 64) {
                 prow[d] = y;
             }
@@ -876,7 +842,7 @@ __global__ void k_qsa_block_scores(
         #pragma unroll
         for (int h = 0; h < Q4_IDX_HEADS; ++h) {
             float dot = k4.x * qv[h][0] + k4.y * qv[h][1] + k4.z * qv[h][2] + k4.w * qv[h][3];
-            dot = g_warp_sum(dot);
+            dot = ops::warp_sum(dot);
             if (dot > 0.0f) sum += dot;
         }
         if (lane == 0) srow[b] = sum;
@@ -1063,7 +1029,7 @@ __device__ __forceinline__ void qsa_attn_scan(
             for (int i = 0; i < 8; ++i) {
                 dot += qreg[i] * s_k[c * Q4_HEAD_DIM + i * 32 + lane];
             }
-            const float sc = g_warp_sum(dot) * scale;
+            const float sc = ops::warp_sum(dot) * scale;
             const float new_max = fmaxf(max_s, sc);
             const float exp_old = (j0 + c == j_begin) ? 0.0f : expf(max_s - new_max);
             const float exp_cur = expf(sc - new_max);
@@ -1098,7 +1064,7 @@ __device__ __forceinline__ void qsa_attn_scan(
         float dot = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) dot += qreg[i] * s_k[i * 32 + lane];
-        const float sc = g_warp_sum(dot) * scale;
+        const float sc = ops::warp_sum(dot) * scale;
         const float new_max = fmaxf(max_s, sc);
         const float exp_old = (j == j_begin) ? 0.0f : expf(max_s - new_max);
         const float exp_cur = expf(sc - new_max);
@@ -1132,7 +1098,7 @@ __device__ __forceinline__ void qsa_attn_finish(
 
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        orow[i * 32 + lane] = oreg[i] * g_sigmoid(grow[i * 32 + lane]);
+        orow[i * 32 + lane] = oreg[i] * ops::sigmoid(grow[i * 32 + lane]);
     }
 }
 
@@ -1285,13 +1251,18 @@ bool qsa_split_enabled() {
 
 // max_n_ids bounds every row's cell count; on the devpos (graph) path pos is unknown on the host.
 template <KvMode MODE>
-void qsa_launch_attn(
+void qsa_launch_attn_explicit(
     const void *k_cache, const void *v_cache, const float *q, const float *gate, const int *ids,
-    int pos0, int T, int layer_id, float *attn_pre, const int *d_pos0, int max_n_ids, cudaStream_t s
+    int pos0, int T, int layer_id, float *attn_pre, const int *d_pos0, int max_n_ids,
+    int requested_splits, cudaStream_t s
 ) {
     const unsigned grid_x = static_cast<unsigned>(T * Q4_N_KV_HEADS);
     constexpr unsigned block_threads = QSA_GQA_GROUP * 32; // 256
-    const int n = (qsa_split_enabled() && T <= Q4_MAX_VERIFY_T) ? qsa_n_splits(max_n_ids) : 1;
+    int n = requested_splits > 0
+        ? requested_splits
+        : ((qsa_split_enabled() && T <= Q4_MAX_VERIFY_T) ? qsa_n_splits(max_n_ids) : 1);
+    if (T > Q4_MAX_VERIFY_T || n < 1) n = 1;
+    if (n > QSA_MAX_SPLITS) n = QSA_MAX_SPLITS;
     if (n == 1) {
         k_qsa_attn_row_shared<MODE><<<grid_x, block_threads, 0, s>>>(
             k_cache, v_cache, q, gate, ids, pos0, T, layer_id, attn_pre, d_pos0);
@@ -1303,7 +1274,59 @@ void qsa_launch_attn(
         gate, pos0, T, layer_id, attn_pre, d_pos0);
 }
 
+// Qwen4 entry: preserves the existing auto split policy through the shared
+// parameterized contract in core/ops/attn_decode.cuh.
+template <KvMode MODE>
+void qsa_launch_attn(
+    const void *k_cache, const void *v_cache, const float *q, const float *gate, const int *ids,
+    int pos0, int T, int layer_id, float *attn_pre, const int *d_pos0, int max_n_ids, cudaStream_t s
+) {
+    const ops::AttnKvMode mode =
+        (MODE == KV_K8V4) ? ops::AttnKvMode::KV_K8V4 : ops::AttnKvMode::KV_INT8;
+    const ops::AttnDecodeSpec spec = ops::qwen4_attn_decode_spec(mode);
+    (void)ops::attn_decode_split_launch(
+        spec, k_cache, v_cache, q, gate, ids, pos0, T, layer_id, attn_pre, d_pos0, max_n_ids, s);
+}
+
 } // namespace
+
+namespace ops {
+
+bool attn_decode_split_launch(
+    const AttnDecodeSpec &spec,
+    const void *k_cache,
+    const void *v_cache,
+    const float *q,
+    const float *gate,
+    const int *ids,
+    int pos0,
+    int T,
+    int layer_id,
+    float *attn_pre,
+    const int *d_pos0,
+    int max_n_ids,
+    cudaStream_t stream
+) {
+    if (spec.head_dim != Q4_HEAD_DIM || spec.n_q_heads != Q4_N_HEADS ||
+        spec.n_kv_heads != Q4_N_KV_HEADS) {
+        return false;
+    }
+    if (spec.kv_mode == AttnKvMode::KV_K8V4) {
+        qsa_launch_attn_explicit<KV_K8V4>(
+            k_cache, v_cache, q, gate, ids, pos0, T, layer_id, attn_pre, d_pos0,
+            max_n_ids, spec.n_splits, stream);
+        return true;
+    }
+    if (spec.kv_mode == AttnKvMode::KV_INT8) {
+        qsa_launch_attn_explicit<KV_INT8>(
+            k_cache, v_cache, q, gate, ids, pos0, T, layer_id, attn_pre, d_pos0,
+            max_n_ids, spec.n_splits, stream);
+        return true;
+    }
+    return false;
+}
+
+} // namespace ops
 
 // ----------------------------------------------------------------------------
 // Host entry points
