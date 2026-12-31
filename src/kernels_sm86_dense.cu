@@ -1451,6 +1451,7 @@ void k_shexp_gu_q8_1_t(
         }
     }
     __syncthreads();
+    static_assert(N_TOK <= WARPS, "shexp epilogue requires N_TOK <= WARPS");
     if (wid < N_TOK) {
         d_quant_q8_1_lane(s_act[wid * 32 + lane], out + static_cast<size_t>(wid) * nb_out + blk, lane);
     }

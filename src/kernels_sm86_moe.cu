@@ -1245,12 +1245,14 @@ void launch_gu_t(const LayerExpDescGPU &desc,
                     desc.gu_qs_off, desc.gu_hm_off, desc.gu_sc_off, desc.gu_d_off,
                     n_uniq, d_n_uniq, t_stride, t_off);
                 break;
-            case QT_Q2_K:
-                moe_gu_q2k_q8_kernel<T, SLICED, kFusedWarps32><<<grid, block32, 0, stream>>>(
+            case QT_Q2_K: {
+                constexpr int kQ2kWarps = (T > 6) ? kFusedWarps16 : kFusedWarps32;
+                moe_gu_q2k_q8_kernel<T, SLICED, kQ2kWarps><<<grid, (T > 6) ? block16 : block32, 0, stream>>>(
                     d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
                     desc.gu_qs_off, desc.gu_sc_off, desc.gu_d_off,
                     n_uniq, d_n_uniq, t_stride, t_off);
                 break;
+            }
             case QT_Q2_0:
                 moe_gu_q20_q8_kernel<T, SLICED, kFusedWarps16><<<grid, block16, 0, stream>>>(
                     d_gu_ptrs, d_tok_mask, d_x_q8, d_act_q8,
