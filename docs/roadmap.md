@@ -12,6 +12,28 @@ prediction, gate and kill criterion before it is tried. Measured history lives i
 
 > **Deprecated:** `Qwen3.6-35B-A3B` weights were deleted (2026-12-20); code remains untouched as dead code while it compiles. Open hypotheses scoped originally to Qwen3.6 (`H24`, `H52`, `H54`, `H55`) are low-priority unless re-profiled on Qwen4.
 
+## Shared Engine Core (Cross-Model Reuse: Qwen4, Dory 2, LFM3)
+
+**Problem:** Optimizations currently do not propagate across models in `src/`:
+- `tuff_core` and `tuff_srv` already exist in `CMakeLists.txt` (`tuff-dory2` reuses `pack_format.h`, `vmm_arena.cuh`, `kernels_sm86_dense.cuh`).
+- However, **Dory 2** maintains separate `dory2_gemv.cu` (17 KB), `dory2_kernels.cu` (23 KB), and `dory2_engine.cu` (26 KB), so wins in `kernels_sm86_dense.cu` / `kernels_gdn_qsa.cu` do not automatically reach it.
+- **Qwen4** hardcodes `Q4_*` geometry inside `cpu_miss_pool.cpp`, `expert_cache.cpp`, and the monolithic `engine.cu` (160 KB).
+- **LFM3 / legacy models** live in `legacy/src/` in C with duplicated cache, CPU-pool, and GPU-kernel code.
+
+**Design constraint:** Keep a **thin, static / header-first 4-layer core** — **no** virtual `Tensor`/`Layer` dispatch graph (preserves CUDA Graph capture and 0-spill `sm_86` tuning).
+
+| Layer | Contents | Beneficiaries |
+|---|---|---|
+| 1. `core/quant/` | `QType`, block layouts, `iq_host_dequant.hpp`, `Q8_1` quant/dequant, parameterized dense GEMV/GEMM (`in_dim`, `out_dim`, `T` — no `Q4_*`) | Qwen4, Dory 2, LFM3 (new qtypes like `IQ3_S`/`IQ4_XS`/`IQ4_NL` and `Q6_K`/`Q8_0` wins apply everywhere) |
+| 2. `core/runtime/` | `vmm_arena.cu`; `expert_cache.cpp` parameterized by `CacheSpec`; `cpu_miss_pool.cpp` parameterized by `ModelSpec` (`n_embd`/`inter`/`qtypes`); `suffix_drafter.cpp`, `draft_policy.cpp`, CUDA Graph + doorbell harness | All MoE (`cpu_miss_pool` Opt 3 `+25.1%` prefill applies to Qwen4 & LFM3) + Dory 2 (graphs, speculation loop) |
+| 3. `core/ops/` | Templated `attn_decode` (Split-K, `n_splits`/`head_dim`/`n_kv_heads`), `gdn_delta` (fused register-state GDN parameterized by `HK/DK/HV/DV`), `moe_sm86` (fused GU+SiLU+`Q8_1` + grouped DN), `rmsnorm`/`rope`/`silu`/`conv1d` | Split-K attn (`11.7×` T=1 microbench): Qwen4, Dory 2, LFM3; GDN (`+6.8%`): Qwen4 + Dory 2 recurrent layers; MoE: Qwen4 + LFM3 |
+| 4. `models/{qwen4,dory2,lfm3}/` | Thin `config.h` + `forward_layer` (~300–600 LOC instead of 160 KB monolith) | Each model supplies only topology & dims |
+
+**Incremental migration order (no feature freeze, do not refactor `legacy/`):**
+1. **Highest ROI / smallest diff:** Replace `Q4_*` constants in `expert_cache.cpp` and `cpu_miss_pool.cpp` with `CacheSpec`/`ModelSpec`; move `dory2_gemv.cu` onto shared `dense_gemv`.
+2. **Kernel sharing:** Parameterize **Split-K decode attention** and **fused register-state GDN** under `core/ops/`.
+3. **Runner sharing:** Extract the doorbell / CUDA Graph / speculation verify loop from `engine.cu` into `core/runtime/`; bring up **LFM3** directly as a thin adapter over `core/`.
+
 ## Open levers, ranked by measured expected value
 
 > **Baseline gap on `Qwen4-35B-A3B` (`GSQ-RCO Q3_K + ngram-Q8_0`, 128k ctx, `q8_0`/`int8` KV, MTP, RTX 3070 8 GB):**

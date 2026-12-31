@@ -65,3 +65,20 @@ target_compile_options(tuff_srv PRIVATE -O3 -march=znver3 -Wno-unused-parameter 
 add_executable(tuff-server src/server_main.cpp)
 target_link_libraries(tuff-server PRIVATE tuff_core tuff_srv)
 target_compile_options(tuff-server PRIVATE -O3 -march=znver3 -mavx2 -mfma -mf16c -Wall -Wextra -Wno-unused-parameter)
+
+# Dory 2.0-4B runtime
+add_library(tuff_dory2 STATIC
+    src/dory2_kernels.cu
+    src/dory2_gemv.cu
+    src/dory2_engine.cu
+    src/dory2_cartridge.cpp
+)
+target_link_libraries(tuff_dory2 PUBLIC tuff_core)
+target_compile_options(tuff_dory2 PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver3 -mavx2 -mfma -mf16c -Wall -Wextra -Wno-unused-parameter>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_86 -Xcompiler=-march=znver3,-mavx2,-mfma,-mf16c>
+)
+
+add_executable(tuff-dory2 src/dory2_main.cpp)
+target_link_libraries(tuff-dory2 PRIVATE tuff_dory2)
+target_compile_options(tuff-dory2 PRIVATE -O3 -march=znver3 -mavx2 -mfma -mf16c -Wall -Wextra)
