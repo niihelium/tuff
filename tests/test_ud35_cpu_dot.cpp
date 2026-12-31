@@ -105,32 +105,62 @@ static void check_dot(uint32_t qt, int n, const uint8_t *rows, int nr, const cha
         }
     }
 
-    // dot_tile fallback (prefill path) must be bit-identical to per-token dot_row_dispatch.
-    const int tile_nr = std::min(nr, kPfRows);
-    for (int nt_tile : {4, 8}) {
-        std::vector<block_q8_K> yt(static_cast<size_t>(nt_tile) * (n / kQK_K));
-        for (int t = 0; t < nt_tile; ++t) {
-            std::memcpy(yt.data() + static_cast<size_t>(t) * (n / kQK_K),
-                        y.data() + static_cast<size_t>(t % nt) * (n / kQK_K),
-                        sizeof(block_q8_K) * (n / kQK_K));
+    // Multi-token dispatch (T=1..8) must be bit-identical to T=1 per token.
+    for (int nt_use : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const block_q8_K *ym[8];
+        const Q80Act *y0m[8];
+        for (int t = 0; t < nt_use; ++t) {
+            ym[t] = y.data() + static_cast<size_t>(t % nt) * (n / kQK_K);
+            y0m[t] = &y0[t % nt];
         }
-        std::vector<int> tok(nt_tile);
-        for (int t = 0; t < nt_tile; ++t) tok[t] = nt_tile - 1 - t;
-        std::vector<float> tile(static_cast<size_t>(tile_nr) * nt_tile);
-        std::vector<float> direct(tile.size());
-        dot_tile(qt, n, rows, rb, tile_nr, yt.data(), y0.data(), tok.data(), nt_tile,
-                 tile.data(), nt_tile);
-        for (int r = 0; r < tile_nr; ++r) {
-            for (int t = 0; t < nt_tile; ++t) {
-                const int s = tok[t];
-                const block_q8_K *yk1[1] = {yt.data() + static_cast<size_t>(s) * (n / kQK_K)};
-                const Q80Act *y01[1] = {&y0[s % nt]};
-                dot_row_dispatch(qt, n, rows + static_cast<size_t>(r) * rb, yk1, y01, 1,
-                                 &direct[static_cast<size_t>(r) * nt_tile + t]);
+        for (int r = 0; r < nr; ++r) {
+            const uint8_t *row = rows + static_cast<size_t>(r) * rb;
+            std::vector<float> gotm(nt_use), refm(nt_use);
+            dot_row_dispatch(qt, n, row, ym, y0m, nt_use, gotm.data());
+            for (int t = 0; t < nt_use; ++t) {
+                const block_q8_K *yk1[1] = {ym[t]};
+                const Q80Act *y01[1] = {y0m[t]};
+                dot_row_dispatch(qt, n, row, yk1, y01, 1, &refm[t]);
+            }
+            if (std::memcmp(gotm.data(), refm.data(), gotm.size() * sizeof(float)) != 0) {
+                if (n_bad++ < 10)
+                    printf("MULTI-T MISMATCH %s qt=%s n=%d r=%d nt=%d\n",
+                           what, kQtName(qt), n, r, nt_use);
             }
         }
-        if (std::memcmp(tile.data(), direct.data(), tile.size() * sizeof(float)) != 0) {
-            if (n_bad++ < 10) printf("TILE MISMATCH %s qt=%s n=%d nt=%d\n", what, kQtName(qt), n, nt_tile);
+    }
+
+    // dot_tile prefill path (1..4 rows, 1..64 tokens) must be bit-identical to
+    // per-token dot_row_dispatch.
+    const int tile_nr = std::min(nr, kPfRows);
+    for (int nr_tile = 1; nr_tile <= tile_nr; ++nr_tile) {
+        for (int nt_tile : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64}) {
+            std::vector<block_q8_K> yt(static_cast<size_t>(nt_tile) * (n / kQK_K));
+            for (int t = 0; t < nt_tile; ++t) {
+                std::memcpy(yt.data() + static_cast<size_t>(t) * (n / kQK_K),
+                            y.data() + static_cast<size_t>(t % nt) * (n / kQK_K),
+                            sizeof(block_q8_K) * (n / kQK_K));
+            }
+            std::vector<int> tok(nt_tile);
+            for (int t = 0; t < nt_tile; ++t) tok[t] = nt_tile - 1 - t;
+            std::vector<float> tile(static_cast<size_t>(nr_tile) * nt_tile);
+            std::vector<float> direct(tile.size());
+            dot_tile(qt, n, rows, rb, nr_tile, yt.data(), y0.data(), tok.data(), nt_tile,
+                     tile.data(), nt_tile);
+            for (int r = 0; r < nr_tile; ++r) {
+                for (int t = 0; t < nt_tile; ++t) {
+                    const int s = tok[t];
+                    const block_q8_K *yk1[1] = {yt.data() + static_cast<size_t>(s) * (n / kQK_K)};
+                    const Q80Act *y01[1] = {&y0[s % nt]};
+                    dot_row_dispatch(qt, n, rows + static_cast<size_t>(r) * rb, yk1, y01, 1,
+                                     &direct[static_cast<size_t>(r) * nt_tile + t]);
+                }
+            }
+            if (std::memcmp(tile.data(), direct.data(), tile.size() * sizeof(float)) != 0) {
+                if (n_bad++ < 10)
+                    printf("TILE MISMATCH %s qt=%s n=%d nr=%d nt=%d\n",
+                           what, kQtName(qt), n, nr_tile, nt_tile);
+            }
         }
     }
 }
