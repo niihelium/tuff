@@ -6,6 +6,7 @@
 #include "kernels_sm86_dense.cuh"
 #include "kernels_gdn_qsa.cuh"
 #include "core/runtime/graph_doorbell.cuh"
+#include "core/runtime/env_flags.hpp"
 #include "suffix_drafter.hpp"
 #include "draft_policy.hpp"
 
@@ -35,6 +36,22 @@ namespace leanlab {
 static inline double now_ms() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+// Opt4 host affinity map. CpuMissPool workers are pinned by CpuMissPool to
+// kPhysCores[1..7] = {2,4,6,8,10,12,14} (physical cores 1..7); its worker 0 is
+// the calling/main thread (physical core 0). Legacy PLE CPU 15 is the SMT sibling
+// of busy miss worker CPU 14, so TUFF_OPT4_AFF moves PLE to CPU 1 (SMT sibling of
+// main CPU 0, which is blocked waiting on PLE at layer 0) and pins main to CPU 0.
+static constexpr int kOpt4MainCpu   = 0;
+static constexpr int kOpt4PleCpu    = 1;
+static constexpr int kLegacyPleCpu  = 15;
+
+static inline void pin_current_thread_to_cpu(int cpu) {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(cpu, &cs);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 }
 
 static inline float fp16_to_f32(uint16_t h) {
@@ -546,9 +563,9 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
     float                  *ple_req_out = nullptr;
 
     void start_ple_thread() {
-        ple_thr = std::thread([this]() {
-            cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(15, &cs);
-            pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+        const bool opt4_aff = runtime::env_on(runtime::kEnvOpt4Aff, true);
+        ple_thr = std::thread([this, opt4_aff]() {
+            pin_current_thread_to_cpu(opt4_aff ? kOpt4PleCpu : kLegacyPleCpu);
             for (;;) {
                 const int32_t *toks = nullptr; int p0 = 0, T = 0;
                 {
@@ -713,6 +730,9 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     shutdown();
     impl_->cfg = cfg;
     Impl &d = *impl_;
+    if (runtime::env_on(runtime::kEnvOpt4Aff, true)) {
+        pin_current_thread_to_cpu(kOpt4MainCpu);
+    }
     if (d.cfg.spec_depth > Q4_MTP_MAX_T - 1) d.cfg.spec_depth = Q4_MTP_MAX_T - 1;
     if (d.cfg.spec_depth < 0) d.cfg.spec_depth = 0;
     if (d.cfg.lookup_max_t > Q4_MAX_VERIFY_T) d.cfg.lookup_max_t = Q4_MAX_VERIFY_T;
@@ -1527,6 +1547,28 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                             }
                         }
 
+                        const bool admit_overlap = runtime::env_on(runtime::kEnvAdmitOverlap, true);
+                        auto admit_top_misses = [&]() {
+                            const int max_admit = (d.cfg.admit_max <= 0) ? 0 : ((T >= 2) ? d.cfg.admit_max : 1);
+                            if (max_admit > 0) {
+                                for (int a = 0; a < max_admit && a < n_um; ++a) {
+                                    int bu = -1; float bw = -1.0f;
+                                    for (int u = 0; u < n_um; ++u) if (uniq_miss_ex[u] >= 0 && uniq_miss_w[u] > bw) { bw = uniq_miss_w[u]; bu = u; }
+                                    if (bu < 0) break;
+                                    int ex = uniq_miss_ex[bu]; uniq_miss_ex[bu] = -1;
+                                    if (!d.cache.admit_async(il, ex, d.copy_stream)) break;
+                                }
+                            }
+                        };
+                        if (admit_overlap) {
+                            // Queue admission DMAs after ev_pcie[0] is recorded (so
+                            // cudaEventSynchronize(ev_pcie[0]) waits only for the PCIe miss
+                            // copy) but before CPU miss evaluation, overlapping admission
+                            // DMA with CPU work. ExpertCache victim selection skips slots
+                            // touched in the current/previous tick, and wait_admits() orders
+                            // ev_admit_ before d.stream on the next tick.
+                            admit_top_misses();
+                        }
                         if (cpu_miss_total > 0) {
                             double tc0 = d.cfg.prof ? now_ms() : 0.0;
                             if (d.cfg.q8k_d2h && !d.layer_needs_q80[il]) {
@@ -1539,16 +1581,8 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         if (n_pcie_dispatched > 0) {
                             cudaEventSynchronize(d.ev_pcie[0]);
                         }
-
-                        const int max_admit = (d.cfg.admit_max <= 0) ? 0 : ((T >= 2) ? d.cfg.admit_max : 1);
-                        if (max_admit > 0) {
-                            for (int a = 0; a < max_admit && a < n_um; ++a) {
-                                int bu = -1; float bw = -1.0f;
-                                for (int u = 0; u < n_um; ++u) if (uniq_miss_ex[u] >= 0 && uniq_miss_w[u] > bw) { bw = uniq_miss_w[u]; bu = u; }
-                                if (bu < 0) break;
-                                int ex = uniq_miss_ex[bu]; uniq_miss_ex[bu] = -1;
-                                if (!d.cache.admit_async(il, ex, d.copy_stream)) break;
-                            }
+                        if (!admit_overlap) {
+                            admit_top_misses();
                         }
                     }
                     if (n_miss_total > 0) {

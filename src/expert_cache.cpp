@@ -1,4 +1,5 @@
 #include "expert_cache.hpp"
+#include "core/runtime/env_flags.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
@@ -102,7 +103,9 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     //   24B header: magic 'STRP', u32 version=1, u32 n_layers, u32 n_experts, u32 total_pairs, u32 n_ranked
     //   followed by n_ranked * (u16 layer, u16 expert) pairs, then optional u32 scores[n_ranked].
     // Falls back gracefully to legacy u32 (layer, expert) pairs if magic != 'STRP'.
+    const bool use_strp_scores = runtime::env_on(runtime::kEnvStrpScores, true);
     std::vector<std::pair<int,int>> ranked;
+    std::vector<uint32_t> ranked_scores;
     if (profile_path && profile_path[0]) {
         FILE *fp = fopen(profile_path, "rb");
         if (fp) {
@@ -118,8 +121,11 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                     memcpy(hdr_u32, raw.data(), 24);
                     uint32_t n_ranked = hdr_u32[5];
                     size_t max_pairs = (got - 24) / 4;
-                    if (n_ranked > max_pairs) n_ranked = (uint32_t)max_pairs;
-                    for (uint32_t i = 0; i < n_ranked; ++i) {
+                    uint32_t n_pairs = (n_ranked > max_pairs) ? (uint32_t)max_pairs : n_ranked;
+                    // Strict bounds for the optional trailing u32 scores[n_ranked].
+                    const bool scores_ok = use_strp_scores &&
+                        ((size_t)24 + (size_t)n_ranked * 4 + (size_t)n_ranked * 4 <= got);
+                    for (uint32_t i = 0; i < n_pairs; ++i) {
                         uint16_t pair[2];
                         memcpy(pair, raw.data() + 24 + (size_t)i * 4, 4);
                         if (pair[0] < spec_.n_total_layers && pair[1] < spec_.n_experts) {
@@ -127,6 +133,13 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                             if (!seen[key]) {
                                 seen[key] = 1;
                                 ranked.emplace_back((int)pair[0], (int)pair[1]);
+                                if (scores_ok) {
+                                    uint32_t score = 0;
+                                    memcpy(&score,
+                                           raw.data() + 24 + (size_t)n_ranked * 4 + (size_t)i * 4,
+                                           4);
+                                    ranked_scores.push_back(score);
+                                }
                             }
                         }
                     }
@@ -265,9 +278,14 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     used_bytes_ = cursor;
     active_slots_ = (int)slots_.size();
 
+    uint32_t max_profile_score = 0;
+    for (uint32_t sc : ranked_scores) {
+        if (sc > max_profile_score) max_profile_score = sc;
+    }
+
     // Pre-populate remaining slots using ranked profile first, then sequential 0..N-1
-    for (auto &pr : ranked) {
-        int l = pr.first, e = pr.second;
+    for (size_t ri = 0; ri < ranked.size(); ++ri) {
+        int l = ranked[ri].first, e = ranked[ri].second;
         if (mtp_pinned_ && l == spec_.mtp_layer_idx) continue;
         if (next_free[l] >= layer_slots_[l].size()) continue;
         if (map_[l * spec_.n_experts + e] >= 0) continue;
@@ -276,6 +294,13 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
         s.layer = l;
         s.expert_id = e;
         s.freq = 4;
+        if (ri < ranked_scores.size() && max_profile_score > 0) {
+            // Seed initial usage/eviction priority from the STRP profile score:
+            // linearly map [0, max_score] -> [4, 1024] so profile-hot experts start
+            // above the legacy freq=4 seed while cold/sequential slots stay at 4/1.
+            uint64_t seeded = 4u + (uint64_t)ranked_scores[ri] * 1020u / max_profile_score;
+            s.freq = (uint32_t)std::min<uint64_t>(seeded, 65535u);
+        }
         s.last_tick = tick_;
         map_[l * spec_.n_experts + e] = si;
         const uint8_t *src = host_base_ + hdr.layers[l].file_offset + (size_t)e * hdr.layers[l].slot_bytes;
