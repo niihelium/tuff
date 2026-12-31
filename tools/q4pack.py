@@ -43,6 +43,8 @@ QT_Q4_K = 12
 QT_Q5_K = 13
 QT_Q6_K = 14
 QT_IQ4_NL = 20
+QT_IQ3_S = 21
+QT_IQ4_XS = 23
 QT_BF16 = 30
 QT_Q2_0 = 42
 
@@ -57,6 +59,8 @@ QTYPE_NAMES = {
     QT_Q5_K: "Q5_K",
     QT_Q6_K: "Q6_K",
     QT_IQ4_NL: "IQ4_NL",
+    QT_IQ3_S: "IQ3_S",
+    QT_IQ4_XS: "IQ4_XS",
     QT_BF16: "BF16",
     QT_Q2_0: "Q2_0",
 }
@@ -143,6 +147,15 @@ def q4_ggml_row_bytes(qt: int, n: int) -> int:
     if qt == QT_Q6_K:
         assert n % 256 == 0
         return (n // 256) * 210
+    if qt == QT_IQ4_NL:
+        assert n % 32 == 0
+        return (n // 32) * 18
+    if qt == QT_IQ3_S:
+        assert n % 256 == 0
+        return (n // 256) * 110
+    if qt == QT_IQ4_XS:
+        assert n % 256 == 0
+        return (n // 256) * 136
     raise ValueError(f"Unsupported qtype {qt}")
 
 
@@ -235,6 +248,28 @@ def compute_slot_layout(qtype: int, rows: int, in_dim: int) -> Tuple[int, int, i
         d_off = align_up(sc_off + rows * n_sb * 16, Q4P_ALIGN)
         slot_bytes = align_up(d_off + rows * n_sb * 4, Q4P_ALIGN)
         return slot_bytes, qs_off, hm_off, sc_off, d_off
+    if qtype == QT_IQ3_S:
+        n_sb = in_dim // 256
+        qs_off = 0
+        hm_off = align_up(qs_off + rows * n_sb * 64, Q4P_ALIGN)  # qh
+        signs_off = iq3s_signs_off(hm_off, rows, n_sb)
+        sc_off = align_up(signs_off + rows * n_sb * 32, Q4P_ALIGN)
+        d_off = align_up(sc_off + rows * n_sb * 8, Q4P_ALIGN)
+        slot_bytes = align_up(d_off + rows * n_sb * 2, Q4P_ALIGN)
+        return slot_bytes, qs_off, hm_off, sc_off, d_off
+    if qtype == QT_IQ4_XS:
+        n_sb = in_dim // 256
+        qs_off = 0
+        hm_off = 0
+        sc_off = align_up(qs_off + rows * n_sb * 128, Q4P_ALIGN)
+        d_off = align_up(sc_off + rows * n_sb * 8, Q4P_ALIGN)
+        slot_bytes = align_up(d_off + rows * n_sb * 2, Q4P_ALIGN)
+        return slot_bytes, qs_off, hm_off, sc_off, d_off
+    if qtype == QT_IQ4_NL:
+        n_blk = in_dim // 32
+        d_off = align_up(rows * n_blk * 16, Q4P_ALIGN)
+        slot_bytes = align_up(d_off + rows * n_blk * 2, Q4P_ALIGN)
+        return slot_bytes, 0, 0, 0, d_off
     if qtype == QT_Q2_0:
         n_blk = in_dim // 64
         qs_off = 0
@@ -249,6 +284,26 @@ def compute_slot_layout(qtype: int, rows: int, in_dim: int) -> Tuple[int, int, i
         slot_bytes = align_up(rows * row_stride, Q4P_ALIGN)
         return slot_bytes, 0, 0, 0, 0
     raise ValueError(f"Unsupported expert qtype {qtype}")
+
+
+def iq3s_signs_off(hm_off: int, rows: int, n_sb: int) -> int:
+    """IQ3_S has five planes but the desc has four offsets: signs follow qh."""
+    return align_up(hm_off + rows * n_sb * 8, Q4P_ALIGN)
+
+
+def iq3s_unpack_scales_vec(sc4: np.ndarray) -> np.ndarray:
+    """(..., 4) uint8 -> (..., 8) int8 multipliers 1 + 2*nibble, low nibble first (one per 32 elems)."""
+    nib = np.stack([sc4 & 0x0F, sc4 >> 4], axis=-1).reshape(*sc4.shape[:-1], 8)
+    return (1 + 2 * nib).astype(np.int8)
+
+
+def iq4xs_unpack_scales_vec(hdr: np.ndarray) -> np.ndarray:
+    """(..., 6) uint8 [scales_h u16 | scales_l[4]] -> (..., 8) int8 ls - 32 (one per 32 elems)."""
+    h = hdr[..., 0].astype(np.uint16) | (hdr[..., 1].astype(np.uint16) << 8)
+    lo = hdr[..., 2:6]
+    lo = np.stack([lo & 0x0F, lo >> 4], axis=-1).reshape(*lo.shape[:-1], 8)
+    hi = (h[..., None] >> (2 * np.arange(8, dtype=np.uint16))) & 3
+    return ((lo | (hi << 4)).astype(np.int16) - 32).astype(np.int8)
 
 
 def q3k_unpack_scales_vec(sc12: np.ndarray) -> np.ndarray:
@@ -327,6 +382,39 @@ def pack_planar_batch(src: np.ndarray, qtype: int, rows: int, in_dim: int, layou
         out[:, d_off : d_off + n_dd] = dd.reshape(e_cnt, n_dd)
         return out
 
+    if qtype == QT_IQ3_S:
+        n_sb = in_dim // 256
+        blk = src.reshape(e_cnt, rows, n_sb, 110)  # d[2] qs[64] qh[8] signs[32] scales[4]
+        for off, plane in (
+            (qs_off, blk[..., 2:66]),
+            (hm_off, blk[..., 66:74]),
+            (iq3s_signs_off(hm_off, rows, n_sb), blk[..., 74:106]),
+            (sc_off, iq3s_unpack_scales_vec(blk[..., 106:110]).view(np.uint8)),
+            (d_off, blk[..., 0:2]),
+        ):
+            flat = plane.reshape(e_cnt, -1)
+            out[:, off : off + flat.shape[1]] = flat
+        return out
+
+    if qtype == QT_IQ4_XS:
+        n_sb = in_dim // 256
+        blk = src.reshape(e_cnt, rows, n_sb, 136)  # d[2] scales_h[2] scales_l[4] qs[128]
+        for off, plane in (
+            (qs_off, blk[..., 8:136]),
+            (sc_off, iq4xs_unpack_scales_vec(blk[..., 2:8]).view(np.uint8)),
+            (d_off, blk[..., 0:2]),
+        ):
+            flat = plane.reshape(e_cnt, -1)
+            out[:, off : off + flat.shape[1]] = flat
+        return out
+
+    if qtype == QT_IQ4_NL:
+        blk = src.reshape(e_cnt, rows, in_dim // 32, 18)
+        for off, plane in ((qs_off, blk[..., 2:18]), (d_off, blk[..., 0:2])):
+            flat = plane.reshape(e_cnt, -1)
+            out[:, off : off + flat.shape[1]] = flat
+        return out
+
     if qtype == QT_Q2_0:
         n_blk = in_dim // 64
         blk = src.reshape(e_cnt, rows, n_blk, 18)
@@ -384,6 +472,9 @@ def pack_dense(s1: Dict, s2: Dict, out_path: Path) -> Tuple[int, List[Dict]]:
     assert ple_embd is not None, "per_layer_token_embd.weight missing from shard 2"
     ple_embd_gguf_off = s2["data_off"] + ple_embd["offset"]
     ple_embd_qtype = ple_embd["qtype"]
+    # offsets only are recorded for these two, so reject unknown qtypes here
+    tensor_nbytes(tok_embd_qtype, tok_embd["dims"])
+    tensor_nbytes(ple_embd_qtype, ple_embd["dims"])
 
     n_tensors = len(dense_tensors)
     data_offset = align_up(DENSE_HDR_SIZE + n_tensors * TENSOR_DESC_SIZE, Q4P_ALIGN)
@@ -629,6 +720,79 @@ def pack_experts_gpu(s1_mm: np.memmap, data_off: int, layers: List[Dict], out_pa
 # ---------------------------------------------------------------------------
 # Round-trip verification against raw GGUF
 # ---------------------------------------------------------------------------
+def verify_slot(slot: np.ndarray, raw_rows: np.ndarray, qt: int, rows: int, in_dim: int, offs: Tuple[int, int, int, int], tag: str):
+    qs_off, hm_off, sc_off, d_off = offs
+    if qt == QT_Q3_K:
+        n_sb = in_dim // 256
+        raw_blk = raw_rows.reshape(rows, n_sb, 110)
+        hm_got = slot[hm_off : hm_off + rows * n_sb * 32].reshape(rows, n_sb, 32)
+        qs_got = slot[qs_off : qs_off + rows * n_sb * 64].reshape(rows, n_sb, 64)
+        sc_got = slot[sc_off : sc_off + rows * n_sb * 16].view(np.int8).reshape(rows, n_sb, 16)
+        d_got = slot[d_off : d_off + rows * n_sb * 2].reshape(rows, n_sb, 2)
+        assert np.array_equal(hm_got, raw_blk[:, :, 0:32]), f"{tag} Q3_K hmask mismatch"
+        assert np.array_equal(qs_got, raw_blk[:, :, 32:96]), f"{tag} Q3_K qs mismatch"
+        assert np.array_equal(d_got, raw_blk[:, :, 108:110]), f"{tag} Q3_K d mismatch"
+        # Verify against literal scalar d_q3k_unpack_scales - 32 on sampled rows
+        for r in (0, 1, 2, rows // 2, rows - 2, rows - 1):
+            for sb in range(n_sb):
+                ref_sc = q3k_unpack_scales_scalar_ref(raw_blk[r, sb, 96:108].tobytes())
+                assert sc_got[r, sb].tolist() == ref_sc, f"{tag} Q3_K scale mismatch at r={r} sb={sb}"
+    elif qt == QT_Q2_K:
+        n_sb = in_dim // 256
+        raw_blk = raw_rows.reshape(rows, n_sb, 84)
+        sc_got = slot[sc_off : sc_off + rows * n_sb * 16].reshape(rows, n_sb, 16)
+        qs_got = slot[qs_off : qs_off + rows * n_sb * 64].reshape(rows, n_sb, 64)
+        dd_got = slot[d_off : d_off + rows * n_sb * 4].reshape(rows, n_sb, 4)
+        assert np.array_equal(sc_got, raw_blk[:, :, 0:16]), f"{tag} Q2_K sc mismatch"
+        assert np.array_equal(qs_got, raw_blk[:, :, 16:80]), f"{tag} Q2_K qs mismatch"
+        assert np.array_equal(dd_got, raw_blk[:, :, 80:84]), f"{tag} Q2_K d/dmin mismatch"
+    elif qt == QT_Q2_0:
+        n_blk = in_dim // 64
+        raw_blk = raw_rows.reshape(rows, n_blk, 18)
+        qs_got = slot[qs_off : qs_off + rows * n_blk * 16].reshape(rows, n_blk, 16)
+        d_got = slot[d_off : d_off + rows * n_blk * 2].reshape(rows, n_blk, 2)
+        assert np.array_equal(qs_got, raw_blk[:, :, 2:18]), f"{tag} Q2_0 qs mismatch"
+        assert np.array_equal(d_got, raw_blk[:, :, 0:2]), f"{tag} Q2_0 d mismatch"
+    elif qt == QT_IQ3_S:
+        n_sb = in_dim // 256
+        raw_blk = raw_rows.reshape(rows, n_sb, 110)
+        signs_off = iq3s_signs_off(hm_off, rows, n_sb)
+        for off, width, lo, tag2 in ((qs_off, 64, 2, "qs"), (hm_off, 8, 66, "qh"), (signs_off, 32, 74, "signs"), (d_off, 2, 0, "d")):
+            got = slot[off : off + rows * n_sb * width].reshape(rows, n_sb, width)
+            assert np.array_equal(got, raw_blk[:, :, lo : lo + width]), f"{tag} IQ3_S {tag2} mismatch"
+        sc_got = slot[sc_off : sc_off + rows * n_sb * 8].view(np.int8).reshape(rows, n_sb, 8)
+        for r in (0, 1, 2, rows // 2, rows - 2, rows - 1):
+            for sb in range(n_sb):
+                ref_sc = [1 + 2 * n for b in raw_blk[r, sb, 106:110].tolist() for n in (b & 15, b >> 4)]
+                assert sc_got[r, sb].tolist() == ref_sc, f"{tag} IQ3_S scale mismatch at r={r} sb={sb}"
+    elif qt == QT_IQ4_XS:
+        n_sb = in_dim // 256
+        raw_blk = raw_rows.reshape(rows, n_sb, 136)
+        for off, width, lo, tag2 in ((qs_off, 128, 8, "qs"), (d_off, 2, 0, "d")):
+            got = slot[off : off + rows * n_sb * width].reshape(rows, n_sb, width)
+            assert np.array_equal(got, raw_blk[:, :, lo : lo + width]), f"{tag} IQ4_XS {tag2} mismatch"
+        sc_got = slot[sc_off : sc_off + rows * n_sb * 8].view(np.int8).reshape(rows, n_sb, 8)
+        for r in (0, 1, 2, rows // 2, rows - 2, rows - 1):
+            for sb in range(n_sb):
+                _, h, *lows = struct.unpack("<HH4B", raw_blk[r, sb, 0:8].tobytes())
+                ref_sc = [(((lows[i // 2] >> (4 * (i % 2))) & 15) | (((h >> (2 * i)) & 3) << 4)) - 32 for i in range(8)]
+                assert sc_got[r, sb].tolist() == ref_sc, f"{tag} IQ4_XS scale mismatch at r={r} sb={sb}"
+    elif qt == QT_IQ4_NL:
+        n_blk = in_dim // 32
+        raw_blk = raw_rows.reshape(rows, n_blk, 18)
+        qs_got = slot[qs_off : qs_off + rows * n_blk * 16].reshape(rows, n_blk, 16)
+        d_got = slot[d_off : d_off + rows * n_blk * 2].reshape(rows, n_blk, 2)
+        assert np.array_equal(qs_got, raw_blk[:, :, 2:18]), f"{tag} IQ4_NL qs mismatch"
+        assert np.array_equal(d_got, raw_blk[:, :, 0:2]), f"{tag} IQ4_NL d mismatch"
+    elif qt in (QT_Q4_K, QT_Q5_K):
+        raw_row = q4_ggml_row_bytes(qt, in_dim)
+        row_stride = align_up(raw_row, 16)
+        got = slot[: rows * row_stride].reshape(rows, row_stride)[:, :raw_row]
+        assert np.array_equal(got, raw_rows), f"{tag} {QTYPE_NAMES[qt]} mismatch"
+    else:
+        raise ValueError(f"Unknown qt {qt}")
+
+
 def verify_bundle(s1: Dict, s2: Dict, out_dir: Path, layers: List[Dict]) -> None:
     t0 = time.perf_counter()
     s1_mm = np.memmap(s1["path"], dtype=np.uint8, mode="r")
@@ -652,7 +816,7 @@ def verify_bundle(s1: Dict, s2: Dict, out_dir: Path, layers: List[Dict]) -> None
         assert ple_vocs == tuple(s1["kv"]["qwen4exp.ple.head_vocab_sizes"])
         assert tok_off == s1["data_off"] + next(t["offset"] for t in s1["tensors"] if t["name"] == "token_embd.weight")
         assert ple_off == s2["data_off"] + s2["tensors"][0]["offset"]
-        assert ple_qt == QT_Q8_0
+        assert ple_qt == s2["tensors"][0]["qtype"]
 
         tmap = {}
         for _ in range(n_tensors):
@@ -728,47 +892,6 @@ def verify_bundle(s1: Dict, s2: Dict, out_dir: Path, layers: List[Dict]) -> None
         gpu_descs = [struct.unpack(LAYER_EXP_GPU_FMT, f.read(LAYER_EXP_GPU_SIZE)) for _ in range(nl)]
     assert gpu_descs[-1][4] + Q4_N_EXPERTS * gpu_descs[-1][7] == gpu_path.stat().st_size
 
-    def verify_slot(slot: np.ndarray, raw_rows: np.ndarray, qt: int, rows: int, in_dim: int, offs: Tuple[int, int, int, int], tag: str):
-        qs_off, hm_off, sc_off, d_off = offs
-        if qt == QT_Q3_K:
-            n_sb = in_dim // 256
-            raw_blk = raw_rows.reshape(rows, n_sb, 110)
-            hm_got = slot[hm_off : hm_off + rows * n_sb * 32].reshape(rows, n_sb, 32)
-            qs_got = slot[qs_off : qs_off + rows * n_sb * 64].reshape(rows, n_sb, 64)
-            sc_got = slot[sc_off : sc_off + rows * n_sb * 16].view(np.int8).reshape(rows, n_sb, 16)
-            d_got = slot[d_off : d_off + rows * n_sb * 2].reshape(rows, n_sb, 2)
-            assert np.array_equal(hm_got, raw_blk[:, :, 0:32]), f"{tag} Q3_K hmask mismatch"
-            assert np.array_equal(qs_got, raw_blk[:, :, 32:96]), f"{tag} Q3_K qs mismatch"
-            assert np.array_equal(d_got, raw_blk[:, :, 108:110]), f"{tag} Q3_K d mismatch"
-            # Verify against literal scalar d_q3k_unpack_scales - 32 on sampled rows
-            for r in (0, 1, 2, rows // 2, rows - 2, rows - 1):
-                for sb in range(n_sb):
-                    ref_sc = q3k_unpack_scales_scalar_ref(raw_blk[r, sb, 96:108].tobytes())
-                    assert sc_got[r, sb].tolist() == ref_sc, f"{tag} Q3_K scale mismatch at r={r} sb={sb}"
-        elif qt == QT_Q2_K:
-            n_sb = in_dim // 256
-            raw_blk = raw_rows.reshape(rows, n_sb, 84)
-            sc_got = slot[sc_off : sc_off + rows * n_sb * 16].reshape(rows, n_sb, 16)
-            qs_got = slot[qs_off : qs_off + rows * n_sb * 64].reshape(rows, n_sb, 64)
-            dd_got = slot[d_off : d_off + rows * n_sb * 4].reshape(rows, n_sb, 4)
-            assert np.array_equal(sc_got, raw_blk[:, :, 0:16]), f"{tag} Q2_K sc mismatch"
-            assert np.array_equal(qs_got, raw_blk[:, :, 16:80]), f"{tag} Q2_K qs mismatch"
-            assert np.array_equal(dd_got, raw_blk[:, :, 80:84]), f"{tag} Q2_K d/dmin mismatch"
-        elif qt == QT_Q2_0:
-            n_blk = in_dim // 64
-            raw_blk = raw_rows.reshape(rows, n_blk, 18)
-            qs_got = slot[qs_off : qs_off + rows * n_blk * 16].reshape(rows, n_blk, 16)
-            d_got = slot[d_off : d_off + rows * n_blk * 2].reshape(rows, n_blk, 2)
-            assert np.array_equal(qs_got, raw_blk[:, :, 2:18]), f"{tag} Q2_0 qs mismatch"
-            assert np.array_equal(d_got, raw_blk[:, :, 0:2]), f"{tag} Q2_0 d mismatch"
-        elif qt in (QT_Q4_K, QT_Q5_K):
-            raw_row = q4_ggml_row_bytes(qt, in_dim)
-            row_stride = align_up(raw_row, 16)
-            got = slot[: rows * row_stride].reshape(rows, row_stride)[:, :raw_row]
-            assert np.array_equal(got, raw_rows), f"{tag} {QTYPE_NAMES[qt]} mismatch"
-        else:
-            raise ValueError(f"Unknown qt {qt}")
-
     qtypes_seen = set()
     for il in sample_layers:
         d = gpu_descs[il]
@@ -795,7 +918,8 @@ def verify_bundle(s1: Dict, s2: Dict, out_dir: Path, layers: List[Dict]) -> None
             verify_slot(gu_slot, gu_raw, gqt, 2 * Q4_INTER, Q4_N_EMBD, gu_offs, f"L{il:02d} E{eid} GU")
             verify_slot(dn_slot, dn_raw, dqt, Q4_N_EMBD, Q4_INTER, dn_offs, f"L{il:02d} E{eid} DN")
 
-    assert qtypes_seen == {QT_Q2_0, QT_Q2_K, QT_Q3_K, QT_Q4_K, QT_Q5_K}, f"Missing qtypes in verification: {qtypes_seen}"
+    all_qtypes = {info[k]["qtype"] for info in layers for k in ("gate", "down")}
+    assert qtypes_seen == all_qtypes, f"Missing qtypes in verification: {qtypes_seen}"
     dt = time.perf_counter() - t0
     print(f"[verify] ALL checks PASSED (dense 160/160 trunk hc_* Q8_0, CPU+GPU exact round-trip across {[QTYPE_NAMES[q] for q in sorted(qtypes_seen)]}, scalar Q3_K scale match) in {dt:.2f}s")
 
