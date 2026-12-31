@@ -1547,7 +1547,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                             }
                         }
 
-                        const bool admit_overlap = runtime::env_on(runtime::kEnvAdmitOverlap, true);
+                        const bool admit_overlap = runtime::env_on(runtime::kEnvAdmitOverlap, false);
                         auto admit_top_misses = [&]() {
                             const int max_admit = (d.cfg.admit_max <= 0) ? 0 : ((T >= 2) ? d.cfg.admit_max : 1);
                             if (max_admit > 0) {

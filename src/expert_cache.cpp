@@ -103,7 +103,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     //   24B header: magic 'STRP', u32 version=1, u32 n_layers, u32 n_experts, u32 total_pairs, u32 n_ranked
     //   followed by n_ranked * (u16 layer, u16 expert) pairs, then optional u32 scores[n_ranked].
     // Falls back gracefully to legacy u32 (layer, expert) pairs if magic != 'STRP'.
-    const bool use_strp_scores = runtime::env_on(runtime::kEnvStrpScores, true);
+    const bool use_strp_scores = runtime::env_on(runtime::kEnvStrpScores, false);
     std::vector<std::pair<int,int>> ranked;
     std::vector<uint32_t> ranked_scores;
     if (profile_path && profile_path[0]) {
