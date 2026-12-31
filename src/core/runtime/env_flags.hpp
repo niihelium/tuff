@@ -19,6 +19,7 @@ inline constexpr const char *kEnvZen3Q45k  = "TUFF_ZEN3_Q45K";    // default ON 
 inline constexpr const char *kEnvZen3Iq    = "TUFF_ZEN3_IQ";      // default ON (Zen 3 multi-token/prefill IQ3_S/IQ4_XS)
 inline constexpr const char *kEnvOpt8CpuSpin = "TUFF_OPT8_CPU_SPIN"; // default ON (Opt 8 CPU worker spin + AVX2 q8_K quant)
 inline constexpr const char *kEnvCpuSpinMs = "TUFF_CPU_SPIN_MS";    // default 2 ms (Opt 8 worker spin window)
+inline constexpr const char *kEnvOpt9Cache = "TUFF_OPT9_CACHE";    // default ON (Opt 9 cache policy)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;
@@ -31,6 +32,7 @@ inline constexpr const char *kZen3Kq    = kEnvZen3Kq;
 inline constexpr const char *kZen3Q45k  = kEnvZen3Q45k;
 inline constexpr const char *kZen3Iq    = kEnvZen3Iq;
 inline constexpr const char *kOpt8CpuSpin = kEnvOpt8CpuSpin;
+inline constexpr const char *kOpt9Cache = kEnvOpt9Cache;
 
 inline bool env_on(const char *name, bool default_on = true) {
     if (!name) return default_on;

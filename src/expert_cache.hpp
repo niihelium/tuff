@@ -69,6 +69,7 @@ private:
         uint32_t bytes       = 0;
         uint32_t freq        = 0;
         uint64_t last_tick   = 0;
+        uint32_t prof_rank   = 0xffffffffu; // STRP inverse rank (lower=hotter, max=unranked)
     };
 
     const ExpertsGPUHeader *hdr_ = nullptr;
@@ -84,6 +85,8 @@ private:
 
     // map_[layer * 256 + expert_id] -> slot index or -1
     std::vector<int32_t> map_;
+    // Profile inverse rank for (layer, expert): lower=hotter, 0xffffffff=unranked.
+    std::vector<uint32_t> prof_rank_;
     // Per-layer list of slot indices (open_sized: each slot matches its layer's exact byte size!)
     std::vector<std::vector<int>> layer_slots_;
     std::vector<Slot> slots_;
@@ -103,6 +106,7 @@ private:
     void    *ev_use_   = nullptr; // cudaEvent_t ensuring compute finished reading victim
     bool     admit_queued_ = false;
     bool     admit_event_recorded_ = false;
+    bool     opt9_ = false;
 
     bool mtp_pinned_ = false;
     const uint8_t **d_mtp_gu_table_ = nullptr; // [spec_.n_experts]
