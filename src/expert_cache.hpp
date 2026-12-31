@@ -16,7 +16,8 @@ public:
 
     // Reserve a single contiguous VRAM slab of `budget_bytes` (aligned 128B) and carve
     // variable-sized slots per layer according to `hdr.layers[il].slot_bytes`.
-    // If `profile_path` exists (Strata expert-profile.bin format), pre-populate hottest pairs.
+    // If `profile_path` exists (Strata STRP expert-profile.bin format), pre-populate
+    // hottest pairs and (TUFF_STRP_SCORES=1) seed eviction priority from trailing scores.
     bool init(const ExpertsGPUHeader &hdr,
               const uint8_t *gpu_pack_base,
               size_t budget_bytes,
