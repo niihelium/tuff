@@ -53,6 +53,11 @@ static inline bool zen3_kq_enabled() {
     return on;
 }
 
+static inline bool zen3_q45k_enabled() {
+    static const bool on = env_on(runtime::kEnvZen3Q45k, true);
+    return on;
+}
+
 struct block_q2_0 {
     uint16_t d;
     uint8_t  qs[kQK2_0 / 4]; // 16 B
@@ -724,13 +729,363 @@ static inline void dot_q5_K_q8_K_avx2_t(int n, const block_q5_K *__restrict x,
     for (int t = 0; t < T; ++t) out[t] = hsum_float_8(acc[t]) + hsum_float_4(accm[t]);
 }
 
+// -----------------------------------------------------------------------------
+// Zen 3 short-batch Q4_K / Q5_K expert rows, ported from Strata v0.2.48
+// (75c636b1f, 48165b2a8, e88f2f608). The FP32 accumulation order and the
+// four-lane minimum tree stay identical to the AVX2 kernels above, so
+// TUFF_ZEN3_Q45K=0 and =1 are bit-for-bit identical.
+// -----------------------------------------------------------------------------
+static inline __m256i q45k_madd_group(__m256i u8, __m256i s8, __m256i scale16) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), scale16);
+}
+
+static inline __m128i q45k_unpack_scales(const uint8_t *scales) {
+    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(scales));
+    const __m128i n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
+    const __m128i hi = _mm_or_si128(_mm_and_si128(n, _mm_set1_epi8(15)),
+                                    _mm_and_si128(_mm_srli_epi16(h, 2), _mm_set1_epi8(48)));
+    return _mm_unpacklo_epi32(_mm_and_si128(h, _mm_set1_epi8(63)), hi);
+}
+
+static inline __m128i q45k_unpack_min_pairs(const block_q8_K &y) {
+    if (y.d == 0.0f) return _mm_setzero_si128();
+    const __m256i sums = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y.bsums));
+    const __m256i s = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+    return _mm_packs_epi32(_mm256_castsi256_si128(s),
+                           _mm256_extracti128_si256(s, 1));
+}
+
+template <int NT>
+struct alignas(32) Zen3Q4KStrip {
+    static constexpr int max_blocks = kPfMaxNb;
+    __m256i codes[max_blocks][8][NT];
+    __m128i pairs[max_blocks][NT];
+    float da[max_blocks][NT];
+
+    void pack(int nb, const block_q8_K *const *act) {
+        for (int i = 0; i < nb; ++i) {
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_K &y = act[t][i];
+                da[i][t] = y.d;
+                pairs[i][t] = q45k_unpack_min_pairs(y);
+                for (int g = 0; g < 8; ++g)
+                    codes[i][g][t] = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(y.qs + g * 32));
+            }
+        }
+    }
+};
+
+template <int NT>
+static inline void q4k_strip_dot_zen3(const uint8_t *xr, int nb,
+                                      const Zen3Q4KStrip<NT> &y, float *result) {
+    __m256 acc[NT] = {};
+    __m128 accm[NT] = {};
+    const __m256i lowmask = _mm256_set1_epi8(15);
+    for (int i = 0; i < nb; ++i) {
+        const block_q4_K &xb = reinterpret_cast<const block_q4_K *>(xr)[i];
+        const __m128i sm = q45k_unpack_scales(xb.scales);
+        const __m256i sc = _mm256_broadcastsi128_si256(sm);
+        const __m128i mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const float dw = fp16_to_fp32(xb.d);
+        const float dm = -fp16_to_fp32(xb.dmin);
+        __m256i s[NT] = {};
+        for (int g = 0; g < 4; ++g) {
+            const __m256i raw = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xb.qs + 32 * g));
+            const __m256i w0 = _mm256_and_si256(raw, lowmask);
+            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+            const __m256i s0 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const __m256i s1 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                const __m256i a = q45k_madd_group(w0, y.codes[i][2 * g][t], s0);
+                const __m256i b = q45k_madd_group(w1, y.codes[i][2 * g + 1][t], s1);
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(a, b));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.da[i][t];
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * da),
+                                     _mm256_cvtepi32_ps(s[t]), acc[t]);
+            const __m128i p = _mm_madd_epi16(y.pairs[i][t], mm);
+            accm[t] = _mm_fmadd_ps(_mm_set1_ps(dm * da),
+                                   _mm_cvtepi32_ps(p), accm[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t)
+        result[t] = hsum_float_8(acc[t]) + hsum_float_4(accm[t]);
+}
+
+template <int NT>
+static inline void q4k_dot_zen3_t(int n, const block_q4_K *__restrict x,
+                                  const block_q8_K *const *__restrict y,
+                                  float *__restrict res) {
+    const int nb = n / kQK_K;
+    __m256 acc[NT] = {};
+    __m128 accm[NT] = {};
+    const __m256i lowmask = _mm256_set1_epi8(15);
+    for (int i = 0; i < nb; ++i) {
+        const block_q4_K &xb = x[i];
+        const __m128i sm = q45k_unpack_scales(xb.scales);
+        const __m256i sc = _mm256_broadcastsi128_si256(sm);
+        const __m128i mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const float dw = fp16_to_fp32(xb.d);
+        const float dm = -fp16_to_fp32(xb.dmin);
+        __m256i s[NT] = {};
+        for (int g = 0; g < 4; ++g) {
+            const __m256i raw = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xb.qs + 32 * g));
+            const __m256i w0 = _mm256_and_si256(raw, lowmask);
+            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+            const __m256i s0 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const __m256i s1 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                const int8_t *a = y[t][i].qs + 64 * g;
+                const __m256i av0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(a));
+                const __m256i av1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(a + 32));
+                const __m256i p0 = q45k_madd_group(w0, av0, s0);
+                const __m256i p1 = q45k_madd_group(w1, av1, s1);
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(p0, p1));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K &yb = y[t][i];
+            const float da = yb.d;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * da),
+                                     _mm256_cvtepi32_ps(s[t]), acc[t]);
+            const __m128i p = _mm_madd_epi16(q45k_unpack_min_pairs(yb), mm);
+            accm[t] = _mm_fmadd_ps(_mm_set1_ps(dm * da),
+                                   _mm_cvtepi32_ps(p), accm[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t)
+        res[t] = hsum_float_8(acc[t]) + hsum_float_4(accm[t]);
+}
+
+template <int NT, int NB>
+struct alignas(32) Zen3Q5KInputs {
+    static constexpr bool stage_codes = NT > 2;
+    __m256i codes[stage_codes ? NB : 1][stage_codes ? 8 : 1][NT];
+    __m128i pairs[NB][NT];
+    float scale[NB][NT];
+    const block_q8_K *const *source;
+
+    explicit Zen3Q5KInputs(const block_q8_K *const *act) : source(act) {
+        for (int i = 0; i < NB; ++i) {
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_K &y = act[t][i];
+                scale[i][t] = y.d;
+                pairs[i][t] = q45k_unpack_min_pairs(y);
+                if constexpr (stage_codes)
+                    for (int g = 0; g < 8; ++g)
+                        codes[i][g][t] = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(y.qs + g * 32));
+            }
+        }
+    }
+
+    __m256i code(int i, int g, int t) const {
+        if constexpr (stage_codes) return codes[i][g][t];
+        return _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(source[t][i].qs + 32 * g));
+    }
+};
+
+template <int NT, int NB>
+static inline void q5k_dot_zen3(const uint8_t *row, const Zen3Q5KInputs<NT, NB> &y,
+                                float *result) {
+    static_assert(sizeof(block_q5_K) == 176, "block_q5_K must be 176 bytes");
+    __m256 acc[NT] = {};
+    __m128 accm[NT] = {};
+    const __m256i low = _mm256_set1_epi8(15);
+    const __m256i fifth = _mm256_set1_epi8(16);
+    for (int i = 0; i < NB; ++i) {
+        const block_q5_K &xb = reinterpret_cast<const block_q5_K *>(row)[i];
+        const __m128i sm = q45k_unpack_scales(xb.scales);
+        const __m256i sc = _mm256_broadcastsi128_si256(sm);
+        const __m128i mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const float dw = fp16_to_fp32(xb.d);
+        const float dm = -fp16_to_fp32(xb.dmin);
+        __m256i s[NT] = {};
+        __m256i high = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i *>(xb.qh));
+        for (int g = 0; g < 4; ++g) {
+            const __m256i q = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(xb.qs + 32 * g));
+            const __m256i w0 = _mm256_or_si256(
+                _mm256_and_si256(q, low),
+                _mm256_and_si256(_mm256_slli_epi16(high, 4), fifth));
+            const __m256i w1 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q, 4), low),
+                _mm256_and_si256(_mm256_slli_epi16(high, 3), fifth));
+            high = _mm256_srli_epi16(high, 2);
+            const __m256i s0 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const __m256i s1 = _mm256_shuffle_epi8(
+                sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                const __m256i a = q45k_madd_group(w0, y.code(i, 2 * g, t), s0);
+                const __m256i b = q45k_madd_group(w1, y.code(i, 2 * g + 1, t), s1);
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(a, b));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.scale[i][t];
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * da),
+                                     _mm256_cvtepi32_ps(s[t]), acc[t]);
+            const __m128i p = _mm_madd_epi16(y.pairs[i][t], mm);
+            accm[t] = _mm_fmadd_ps(_mm_set1_ps(dm * da),
+                                   _mm_cvtepi32_ps(p), accm[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t)
+        result[t] = hsum_float_8(acc[t]) + hsum_float_4(accm[t]);
+}
+
+template <int NT>
+static inline bool q5k_dot_row_zen3(int n, const uint8_t *row,
+                                    const block_q8_K *const *act, float *out) {
+    if (n == Q4_N_EMBD) {
+        Zen3Q5KInputs<NT, Q4_N_EMBD / kQK_K> inputs(act);
+        q5k_dot_zen3<NT, Q4_N_EMBD / kQK_K>(row, inputs, out);
+        return true;
+    }
+    if (n == Q4_INTER && NT >= 2) {
+        Zen3Q5KInputs<NT, Q4_INTER / kQK_K> inputs(act);
+        q5k_dot_zen3<NT, Q4_INTER / kQK_K>(row, inputs, out);
+        return true;
+    }
+    return false;
+}
+
+template <int NT>
+static inline void q4k_gu_strip_zen3(const uint8_t *gw, const uint8_t *uw,
+                                     size_t gate_rb, size_t up_rb, int nb,
+                                     const block_q8_K *const *act,
+                                     float *const *ff, int r0, int r1) {
+    Zen3Q4KStrip<NT> packed;
+    packed.pack(nb, act);
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        if (r + 2 < r1) {
+            prefetch_row_t0(gw + static_cast<size_t>(r + 2) * gate_rb, gate_rb);
+            prefetch_row_t0(uw + static_cast<size_t>(r + 2) * up_rb, up_rb);
+        }
+        q4k_strip_dot_zen3<NT>(gw + static_cast<size_t>(r) * gate_rb, nb, packed, g);
+        q4k_strip_dot_zen3<NT>(uw + static_cast<size_t>(r) * up_rb, nb, packed, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = silu_f32(g[t]) * u[t];
+    }
+}
+
+static inline bool q4k_gu_rows_strip_zen3(const uint8_t *gw, const uint8_t *uw,
+                                          size_t gate_rb, size_t up_rb, int n,
+                                          const block_q8_K *const *act, int nt,
+                                          float *const *ff, int r0, int r1) {
+    const int nb = n / kQK_K;
+    if (n != Q4_N_EMBD || nb <= 0 || nb > Zen3Q4KStrip<1>::max_blocks ||
+        r1 - r0 < 8 || nt < 1 || nt > 4)
+        return false;
+    switch (nt) {
+        case 1: q4k_gu_strip_zen3<1>(gw, uw, gate_rb, up_rb, nb, act, ff, r0, r1); break;
+        case 2: q4k_gu_strip_zen3<2>(gw, uw, gate_rb, up_rb, nb, act, ff, r0, r1); break;
+        case 3: q4k_gu_strip_zen3<3>(gw, uw, gate_rb, up_rb, nb, act, ff, r0, r1); break;
+        default: q4k_gu_strip_zen3<4>(gw, uw, gate_rb, up_rb, nb, act, ff, r0, r1); break;
+    }
+    return true;
+}
+
+template <int NT>
+static inline void q4k_rows_chunk_zen3(const uint8_t *w, size_t row_bytes, int n,
+                                       const block_q8_K *const *act,
+                                       float *const *out, int r0, int r1) {
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        if (r + 4 < r1)
+            prefetch_row_t0(w + static_cast<size_t>(r + 4) * row_bytes, row_bytes);
+        q4k_dot_zen3_t<NT>(n, reinterpret_cast<const block_q4_K *>(
+            w + static_cast<size_t>(r) * row_bytes), act, res);
+        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    }
+}
+
+static inline bool q4k_rows_zen3(const uint8_t *w, size_t row_bytes, int n,
+                                 const block_q8_K *const *act, int nt,
+                                 float *const *out, int r0, int r1) {
+    if (n != Q4_INTER || nt < 2 || nt > 4) return false;
+    switch (nt) {
+        case 2: q4k_rows_chunk_zen3<2>(w, row_bytes, n, act, out, r0, r1); break;
+        case 3: q4k_rows_chunk_zen3<3>(w, row_bytes, n, act, out, r0, r1); break;
+        default: q4k_rows_chunk_zen3<4>(w, row_bytes, n, act, out, r0, r1); break;
+    }
+    return true;
+}
+
+template <int NT, int NB>
+static inline void q5k_chunk_zen3(const uint8_t *row0, size_t stride, size_t up_off,
+                                  const block_q8_K *const *act,
+                                  float *const *out, int r0, int r1) {
+    Zen3Q5KInputs<NT, NB> inputs(act);
+    float dot[NT], up[NT];
+    for (int r = r0; r < r1; ++r) {
+        if (r + 4 < r1)
+            prefetch_row_t0(row0 + static_cast<size_t>(r + 4) * stride, stride);
+        const uint8_t *row = row0 + static_cast<size_t>(r) * stride;
+        q5k_dot_zen3<NT, NB>(row, inputs, dot);
+        if constexpr (NB == Q4_N_EMBD / kQK_K) {
+            q5k_dot_zen3<NT, NB>(row + up_off, inputs, up);
+            for (int t = 0; t < NT; ++t) out[t][r] = silu_f32(dot[t]) * up[t];
+        } else {
+            for (int t = 0; t < NT; ++t) out[t][r] = dot[t];
+        }
+    }
+}
+
+static inline bool q5k_rows_zen3(const uint8_t *row0, size_t stride, size_t up_off,
+                                 int n, const block_q8_K *const *act, int nt,
+                                 float *const *out, int r0, int r1) {
+    if (n != (up_off ? Q4_N_EMBD : Q4_INTER) || r1 - r0 < 8 ||
+        nt < (up_off ? 1 : 2) || nt > 4)
+        return false;
+    switch (nt) {
+        case 1:
+            q5k_chunk_zen3<1, Q4_N_EMBD / kQK_K>(row0, stride, up_off, act, out, r0, r1);
+            break;
+        case 2:
+            if (up_off)
+                q5k_chunk_zen3<2, Q4_N_EMBD / kQK_K>(row0, stride, up_off, act, out, r0, r1);
+            else
+                q5k_chunk_zen3<2, Q4_INTER / kQK_K>(row0, stride, 0, act, out, r0, r1);
+            break;
+        case 3:
+            if (up_off)
+                q5k_chunk_zen3<3, Q4_N_EMBD / kQK_K>(row0, stride, up_off, act, out, r0, r1);
+            else
+                q5k_chunk_zen3<3, Q4_INTER / kQK_K>(row0, stride, 0, act, out, r0, r1);
+            break;
+        default:
+            if (up_off)
+                q5k_chunk_zen3<4, Q4_N_EMBD / kQK_K>(row0, stride, up_off, act, out, r0, r1);
+            else
+                q5k_chunk_zen3<4, Q4_INTER / kQK_K>(row0, stride, 0, act, out, r0, r1);
+            break;
+    }
+    return true;
+}
+
 static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
                                     const block_q8_K *const *yk,
                                     const Q80Act *const *y0,
                                     int nt, float *out) {
     // Zen3 multi-token paths only where they beat the existing 1xT kernels on
-    // real Zen 3 rows: Q3_K NT>=4 and Q2_K NT>=5. Everything else stays on the
-    // exact previous code path (including TUFF_ZEN3_KQ=0).
+    // real Zen 3 rows: Q3_K NT>=4 and Q2_K NT>=5 (TUFF_ZEN3_KQ); Q4_K NT=2..4
+    // and Q5_K NT=1..4 (TUFF_ZEN3_Q45K). Everything else stays on the exact
+    // previous code path.
     if (((qt == QT_Q3_K && nt >= 4) || (qt == QT_Q2_K && nt >= 5)) && zen3_kq_enabled()) {
         for (int p = 0; p < nt; p += 8) {
             const int nc = std::min(8, nt - p);
@@ -767,6 +1122,33 @@ static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
             }
         }
         return;
+    }
+    if (zen3_q45k_enabled() && nt >= 2 && nt <= 4) {
+        if (qt == QT_Q4_K) {
+            const auto *w = reinterpret_cast<const block_q4_K *>(row);
+            switch (nt) {
+                case 2: q4k_dot_zen3_t<2>(n, w, yk, out); break;
+                case 3: q4k_dot_zen3_t<3>(n, w, yk, out); break;
+                default: q4k_dot_zen3_t<4>(n, w, yk, out); break;
+            }
+            return;
+        }
+    }
+    if (zen3_q45k_enabled() && nt >= 1 && nt <= 4 && qt == QT_Q5_K) {
+        switch (nt) {
+            case 1:
+                if (q5k_dot_row_zen3<1>(n, row, yk, out)) return;
+                break;
+            case 2:
+                if (q5k_dot_row_zen3<2>(n, row, yk, out)) return;
+                break;
+            case 3:
+                if (q5k_dot_row_zen3<3>(n, row, yk, out)) return;
+                break;
+            default:
+                if (q5k_dot_row_zen3<4>(n, row, yk, out)) return;
+                break;
+        }
     }
     switch (qt) {
         case QT_Q3_K: {
@@ -865,6 +1247,12 @@ static void run_job_worker(JobCtx *c) {
         (c->desc.down_qtype == QT_Q3_K || c->desc.down_qtype == QT_Q2_K);
     const int gu_tok_chunk = zen3_gu ? 8 : 4;
     const int dn_tok_chunk = zen3_dn ? 8 : 4;
+    const bool zen3_q45k = zen3_q45k_enabled();
+    const bool zen3_gu45k = zen3_q45k && n_embd == Q4_N_EMBD &&
+        inter == Q4_INTER && c->desc.gate_qtype == c->desc.up_qtype &&
+        (c->desc.gate_qtype == QT_Q4_K || c->desc.gate_qtype == QT_Q5_K) &&
+        c->desc.gate_bytes == c->desc.up_bytes;
+    alignas(32) float zen3_down_buf[4][kMaxMoEEmbd];
 
     // Phase A: Gate + Up + SiLU (1 weight load reused across all nt tokens of expert u)
     for (;;) {
@@ -888,25 +1276,48 @@ static void run_job_worker(JobCtx *c) {
             y0[p] = &c->x_q80[um.tok[p]];
         }
 
-        float g_out[kMaxMoEVerifyT];
-        float u_out[kMaxMoEVerifyT];
-        for (int r = r0; r < r1; ++r) {
-            if (r + kGuPrefetchRows < r1) {
-                const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
-                prefetch_row_t0(gw + pr * c->gate_rb, c->gate_rb);
-                prefetch_row_t0(uw + pr * c->up_rb, c->up_rb);
+        bool gu_fast = false;
+        if (zen3_gu45k && r1 - r0 >= 8) {
+            bool ok = true;
+            for (int p0 = 0; p0 < nt && ok; p0 += 4) {
+                const int nc = std::min(4, nt - p0);
+                const block_q8_K *act_chunk[4];
+                float *ff[4];
+                for (int p = 0; p < nc; ++p) {
+                    act_chunk[p] = yk[p0 + p];
+                    ff[p] = c->acts + static_cast<size_t>(um.off + p0 + p) * inter;
+                }
+                if (c->desc.gate_qtype == QT_Q4_K) {
+                    ok = q4k_gu_rows_strip_zen3(gw, uw, c->gate_rb, c->up_rb, n_embd,
+                                                act_chunk, nc, ff, r0, r1);
+                } else {
+                    ok = q5k_rows_zen3(gw, c->gate_rb, c->desc.gate_bytes, n_embd,
+                                       act_chunk, nc, ff, r0, r1);
+                }
             }
-            const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
-            const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
-            for (int p0 = 0; p0 < nt; p0 += gu_tok_chunk) {
-                const int nc = std::min(gu_tok_chunk, nt - p0);
-                dot_row_dispatch(c->desc.gate_qtype, n_embd, g_row,
-                                 yk + p0, y0 + p0, nc, g_out + p0);
-                dot_row_dispatch(c->desc.up_qtype, n_embd, u_row,
-                                 yk + p0, y0 + p0, nc, u_out + p0);
-            }
-            for (int p = 0; p < nt; ++p) {
-                c->acts[static_cast<size_t>(um.off + p) * inter + r] = silu_f32(g_out[p]) * u_out[p];
+            gu_fast = ok;
+        }
+        if (!gu_fast) {
+            float g_out[kMaxMoEVerifyT];
+            float u_out[kMaxMoEVerifyT];
+            for (int r = r0; r < r1; ++r) {
+                if (r + kGuPrefetchRows < r1) {
+                    const size_t pr = static_cast<size_t>(r + kGuPrefetchRows);
+                    prefetch_row_t0(gw + pr * c->gate_rb, c->gate_rb);
+                    prefetch_row_t0(uw + pr * c->up_rb, c->up_rb);
+                }
+                const uint8_t *g_row = gw + static_cast<size_t>(r) * c->gate_rb;
+                const uint8_t *u_row = uw + static_cast<size_t>(r) * c->up_rb;
+                for (int p0 = 0; p0 < nt; p0 += gu_tok_chunk) {
+                    const int nc = std::min(gu_tok_chunk, nt - p0);
+                    dot_row_dispatch(c->desc.gate_qtype, n_embd, g_row,
+                                     yk + p0, y0 + p0, nc, g_out + p0);
+                    dot_row_dispatch(c->desc.up_qtype, n_embd, u_row,
+                                     yk + p0, y0 + p0, nc, u_out + p0);
+                }
+                for (int p = 0; p < nt; ++p) {
+                    c->acts[static_cast<size_t>(um.off + p) * inter + r] = silu_f32(g_out[p]) * u_out[p];
+                }
             }
         }
 
@@ -962,6 +1373,25 @@ static void run_job_worker(JobCtx *c) {
                 const int pidx = um.off + p;
                 yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K);
                 y0[p] = &c->acts_q80[pidx];
+            }
+
+            if (zen3_q45k && n_embd == Q4_N_EMBD && inter == Q4_INTER &&
+                (c->desc.down_qtype == QT_Q4_K || c->desc.down_qtype == QT_Q5_K) &&
+                nt >= 2 && nt <= 4) {
+                float *dptr[4] = {zen3_down_buf[0], zen3_down_buf[1],
+                                  zen3_down_buf[2], zen3_down_buf[3]};
+                const bool ok = c->desc.down_qtype == QT_Q4_K
+                    ? q4k_rows_zen3(dw, c->down_rb, inter, yk, nt, dptr, r0, r1)
+                    : q5k_rows_zen3(dw, c->down_rb, 0, inter, yk, nt, dptr, r0, r1);
+                if (ok) {
+                    for (int r = r0; r < r1; ++r) {
+                        for (int p = 0; p < nt; ++p) {
+                            c->out_accum[static_cast<size_t>(um.tok[p]) * n_embd + r] +=
+                                um.w[p] * dptr[p][r];
+                        }
+                    }
+                    continue;
+                }
             }
 
             float d_out[kMaxMoEVerifyT];
