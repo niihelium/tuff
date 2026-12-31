@@ -1,10 +1,14 @@
 #include "kernels_sm86_moe.cuh"
+#include "core/ops/moe_sm86.cuh"
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 namespace leanlab {
+
+static_assert(ops::moe_spec_supported(qwen4_moe_spec()),
+              "compiled sm_86 MoE kernels must match the active MoESpec");
 
 namespace {
 

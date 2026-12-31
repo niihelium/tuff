@@ -1,6 +1,7 @@
 #pragma once
 #include "kernels_sm86_dense.cuh"
 #include "pack_format.h"
+#include "core/ops/attn_decode.cuh"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>

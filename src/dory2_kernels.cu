@@ -1,4 +1,6 @@
 #include "dory2_kernels.cuh"
+#include "core/ops/elementwise.cuh"
+#include "core/ops/gdn_delta.cuh"
 #include <cuda_fp16.h>
 #include <algorithm>
 
@@ -8,13 +10,14 @@ namespace {
 constexpr int H = D2_HIDDEN;
 constexpr int KV_DIM = D2_KV_DIM;
 
-__device__ __forceinline__ float d_warp_sum(float v) {
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
-}
-__device__ __forceinline__ float d_silu(float x) { return x / (1.0f + expf(-x)); }
-__device__ __forceinline__ float d_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+// Shared GDN/GDP geometry contract (math stays model-specific; see header).
+using Dory2GdnConfig = ops::GdnDeltaConfig<
+    D2_GDP_HK, D2_GDP_DK, D2_GDP_HV, D2_GDP_DV, D2_CONV_K>;
+static_assert(Dory2GdnConfig::kKeyDim == D2_CONV_KEY / D2_GDP_M, "GDP key dim");
+static_assert(Dory2GdnConfig::kKeyDim == D2_CONV_Q, "GDP query dim");
+static_assert(Dory2GdnConfig::kValDim == D2_CONV_V / D2_GDP_M, "GDP value dim");
+static_assert(Dory2GdnConfig::kStateElems ==
+              D2_GDP_HV * D2_GDP_DK * D2_GDP_DV, "GDP state size");
 
 __global__ void k_embed(const uint8_t *table, uint32_t qtype, const int32_t *ids, float *out) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -41,17 +44,13 @@ __global__ void k_group_norm(const float *x, const float *gate, const float *w, 
     const float *wg = w + static_cast<size_t>(blockIdx.x) * group;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < group; i += blockDim.x) {
-        const float v = gate ? x[base + i] * d_silu(gate[base + i]) : x[base + i];
+        const float v = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
         sum += v * v;
     }
-    sum = d_warp_sum(sum);
-    if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    float total = 0.0f;
-    for (int i = 0; i < 8; ++i) total += s_sum[i];
+    const float total = ops::block_sum_warp_slots<8>(sum, s_sum, threadIdx.x);
     const float inv = rsqrtf(total / group + D2_RMS_EPS);
     for (int i = threadIdx.x; i < group; i += blockDim.x) {
-        const float v = gate ? x[base + i] * d_silu(gate[base + i]) : x[base + i];
+        const float v = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
         y[base + i] = v * inv * wg[i];
     }
 }
@@ -80,7 +79,7 @@ __global__ void k_state_update(float *state, const float *xr, const float *p, co
     if (i >= H) return;
     const size_t o = static_cast<size_t>(blockIdx.y) * H + i;
     const float s = state[o];
-    state[o] = s + g[i] * d_sigmoid(p[o] + bias[i]) * (xr[o] - s);
+    state[o] = s + g[i] * ops::sigmoid(p[o] + bias[i]) * (xr[o] - s);
 }
 
 __global__ void k_conv(const float *x, const float *w, float *hist, float *out, int out_stride, int n, int T) {
@@ -90,7 +89,7 @@ __global__ void k_conv(const float *x, const float *w, float *hist, float *out, 
     float h0 = hist[c], h1 = hist[n + c], h2 = hist[2 * n + c];
     for (int t = 0; t < T; ++t) {
         const float v = x[static_cast<size_t>(t) * n + c];
-        out[static_cast<size_t>(t) * out_stride + c] = d_silu(wc.w * v + wc.z * h2 + wc.y * h1 + wc.x * h0);
+        out[static_cast<size_t>(t) * out_stride + c] = ops::silu(wc.w * v + wc.z * h2 + wc.y * h1 + wc.x * h0);
         h0 = h1; h1 = h2; h2 = v;
     }
     hist[c] = h0; hist[n + c] = h1; hist[2 * n + c] = h2;
@@ -99,7 +98,7 @@ __global__ void k_conv(const float *x, const float *w, float *hist, float *out, 
 __global__ void k_l2norm(float *x, int stride, float scale) {
     float *p = x + static_cast<size_t>(blockIdx.y) * stride + blockIdx.x * 64 + threadIdx.x;
     const float a = p[0], b = p[32];
-    const float m = rsqrtf(d_warp_sum(a * a + b * b) + D2_L2_EPS) * scale;
+    const float m = rsqrtf(ops::warp_sum(a * a + b * b) + D2_L2_EPS) * scale;
     p[0] = a * m;
     p[32] = b * m;
 }
@@ -131,7 +130,7 @@ __global__ void __launch_bounds__(32) k_gdp(const float *__restrict__ conv, cons
             #pragma unroll
             for (int i = 0; i < D2_GDP_DK; ++i) { k[i] = kp[i]; pred += k[i] * s[i]; }
             const float v = ct[(m * D2_GDP_HV + h) * D2_GDP_DV + lane];
-            const float err = (v - pred) * d_sigmoid(b[(static_cast<size_t>(t) * D2_GDP_M + m) * D2_GDP_HV + h]);
+            const float err = (v - pred) * ops::sigmoid(b[(static_cast<size_t>(t) * D2_GDP_M + m) * D2_GDP_HV + h]);
             #pragma unroll
             for (int i = 0; i < D2_GDP_DK; ++i) s[i] += k[i] * err;
         }
@@ -200,11 +199,11 @@ __global__ void k_kv_encode(const float *x, uint8_t *cache, const int *d_past) {
         int c = d2_mid_rise(BITS) ? __float2int_rd(u) + (1 << (BITS - 1)) : __float2int_rn(u) + (1 << (BITS - 1));
         c = c < 0 ? 0 : (c > (1 << BITS) - 1 ? (1 << BITS) - 1 : c);
         const float level = c - kHalf;
-        const float yc = d_warp_sum(y * level), cc = d_warp_sum(level * level);
+        const float yc = ops::warp_sum(y * level), cc = ops::warp_sum(level * level);
         const float score = cc > 0.0f ? yc * fabsf(yc) / cc : 0.0f;
         if (score > best) { best = score; best_yc = yc; best_cc = cc; code = c; }
     }
-    const float yy = d_warp_sum(y * y);
+    const float yy = ops::warp_sum(y * y);
     const float d = best_cc > 0.0f ? (NC ? sqrtf(yy / best_cc) : best_yc / best_cc) : 0.0f;
     constexpr int kHead = 8 + 16 * BITS;
     uint8_t *row = cache + static_cast<size_t>(past + blockIdx.y) * (D2_N_KV_HEADS * kHead) + (g >> 2) * kHead;
@@ -312,7 +311,7 @@ __global__ void __launch_bounds__(kAttnThreads) k_attention(
                 const float4 vv = s_v[i * 32 + lane];
                 b0 += pi * vv.x; b1 += pi * vv.y; b2 += pi * vv.z; b3 += pi * vv.w;
             }
-            sum = sum * f + d_warp_sum(p);
+            sum = sum * f + ops::warp_sum(p);
             a0 = a0 * f + b0; a1 = a1 * f + b1; a2 = a2 * f + b2; a3 = a3 * f + b3;
             m = new_m;
         }
