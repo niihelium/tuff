@@ -783,12 +783,12 @@ __global__ void k_qsa_indexer_append(
         const int slot = pos & (Q4_IDX_BLOCK - 1);
         const float in = raw[static_cast<size_t>(t) * Q4_IDX_DIM + d];
         if (slot < Q4_IDX_BLOCK - 1) {
-            tail[static_cast<size_t>(slot) * Q4_IDX_DIM + d] = in;
+            tail[static_cast<size_t>(pos & (Q4_IDX_TAIL_RING - 1)) * Q4_IDX_DIM + d] = in;
         }
         if (slot == Q4_IDX_BLOCK - 1) {
-            const float mean = (tail[0 * Q4_IDX_DIM + d] +
-                                tail[1 * Q4_IDX_DIM + d] +
-                                tail[2 * Q4_IDX_DIM + d] + in) * 0.25f;
+            const float mean = (tail[((pos - 3) & (Q4_IDX_TAIL_RING - 1)) * Q4_IDX_DIM + d] +
+                                tail[((pos - 2) & (Q4_IDX_TAIL_RING - 1)) * Q4_IDX_DIM + d] +
+                                tail[((pos - 1) & (Q4_IDX_TAIL_RING - 1)) * Q4_IDX_DIM + d] + in) * 0.25f;
             const float tot = ops::block_sum_warp_slots<4>(mean * mean, s_red, d);
             const float inv = ops::rms_inv_from_sum<Q4_IDX_DIM>(tot, eps);
             const float y   = mean * inv * gamma[d];

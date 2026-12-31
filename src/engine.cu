@@ -937,7 +937,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         d.vmm_k[i].reserve((size_t)cfg.max_ctx * kv_k_row);
         d.vmm_v[i].reserve((size_t)cfg.max_ctx * kv_v_row);
         d.vmm_ix_pooled[i].reserve((size_t)(max_blks + 16) * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
-        cudaMalloc(&d.d_ix_raw_tail[i], (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float));
+        cudaMalloc(&d.d_ix_raw_tail[i], (size_t)Q4_IDX_TAIL_RING * Q4_IDX_DIM * sizeof(float));
     }
     const int init_pos = std::max(1, std::min(cfg.max_ctx, cfg.init_ctx > 0 ? cfg.init_ctx : 2048));
     if (!d.ensure_kv_pos(init_pos)) return false;
@@ -1165,7 +1165,7 @@ void LeanLabEngine::reset() {
         if (d.vmm_ix_pooled[i].committed_bytes() > 0) {
             cudaMemsetAsync(d.vmm_ix_pooled[i].ptr(), 0, d.vmm_ix_pooled[i].committed_bytes(), d.stream);
         }
-        cudaMemsetAsync(d.d_ix_raw_tail[i], 0, (size_t)Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float), d.stream);
+        cudaMemsetAsync(d.d_ix_raw_tail[i], 0, (size_t)Q4_IDX_TAIL_RING * Q4_IDX_DIM * sizeof(float), d.stream);
     }
     cudaStreamSynchronize(d.stream);
     // Elastic KV + indexer shrink on reset: release upper slabs and return VRAM back to ExpertCache!
