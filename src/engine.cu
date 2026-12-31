@@ -5,6 +5,7 @@
 #include "kernels_sm86_moe.cuh"
 #include "kernels_sm86_dense.cuh"
 #include "kernels_gdn_qsa.cuh"
+#include "core/runtime/graph_doorbell.cuh"
 #include "suffix_drafter.hpp"
 #include "draft_policy.hpp"
 
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <pthread.h>
 #include <sched.h>
 
@@ -339,7 +341,7 @@ struct PfScratch {
     PfScratch &operator=(const PfScratch &) = delete;
 };
 
-struct LeanLabEngine::Impl {
+struct LeanLabEngine::Impl : runtime::StreamContext {
     EngineConfig cfg{};
     DenseHeader dense_hdr{};
     ExpertsGPUHeader expg_hdr{};
@@ -355,13 +357,7 @@ struct LeanLabEngine::Impl {
     ExpertCache cache;
     CpuMissPool cpu_pool;
 
-    // Streams
-    cudaStream_t stream = nullptr;
-    cudaStream_t copy_stream = nullptr;
-    cudaEvent_t  ev_router = nullptr;
-
     // Whole-model verify CUDA Graph + mapped zero-copy doorbell mailbox (Phase 1.5 / 1.7)
-    static constexpr int PCIE_SLOTS = 2;
     struct alignas(64) VerifyMailbox {
         volatile int   pos0;
         volatile int   abort_flag;
@@ -396,8 +392,8 @@ struct LeanLabEngine::Impl {
     VerifyMailbox  *h_mb = nullptr;
     VerifyMailbox  *d_mb = nullptr;
     // Two graph slots per T: head-in-graph (greedy argmax) and no-head (prefill chunks / sampled logits).
-    cudaGraphExec_t g_verify_head[Q4_MAX_VERIFY_T + 1]{};
-    cudaGraphExec_t g_verify_nohead[Q4_MAX_VERIFY_T + 1]{};
+    runtime::GraphHandle g_verify_head[Q4_MAX_VERIFY_T + 1]{};
+    runtime::GraphHandle g_verify_nohead[Q4_MAX_VERIFY_T + 1]{};
     bool            g_verify_head_warm[Q4_MAX_VERIFY_T + 1]{};
     bool            g_verify_nohead_warm[Q4_MAX_VERIFY_T + 1]{};
     bool            g_verify_head_fail[Q4_MAX_VERIFY_T + 1]{};
@@ -405,7 +401,7 @@ struct LeanLabEngine::Impl {
     bool            layer_needs_q80[Q4_N_LAYERS]{};
 
     // Graphed MTP blk.40 state (requires cache.mtp_pinned())
-    cudaGraphExec_t g_mtp_draft = nullptr;
+    runtime::GraphHandle g_mtp_draft{};
     bool            g_mtp_warm  = false;
     bool            g_mtp_fail  = false;
     int             g_mtp_vocab = -1;
@@ -419,7 +415,6 @@ struct LeanLabEngine::Impl {
     static constexpr size_t PCIE_STAGE_BYTES = 2ULL << 20;
     uint8_t    *d_pcie_scratch[PCIE_SLOTS]{};
     uint8_t    *h_pcie_stage[PCIE_SLOTS]{};
-    cudaEvent_t ev_pcie[PCIE_SLOTS]{};
 
     // Suffix lookup + adaptive DraftPolicy
     SuffixDrafter suffix_drafter{3, 32, 1u << 17};
@@ -431,59 +426,17 @@ struct LeanLabEngine::Impl {
     int           last_mtp_pos = -1;
 
     // Per-(il, T) CUDA graphs for GDN pre-router (!L.is_attn) and shared expert (all trunk layers)
-    cudaGraphExec_t g_pre[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
-    cudaGraphExec_t g_shexp[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    runtime::GraphHandle g_pre[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
+    runtime::GraphHandle g_shexp[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
     bool            g_pre_warm[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
     bool            g_shexp_warm[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
     bool            g_pre_fail[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
     bool            g_shexp_fail[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
 
     template <typename Fn>
-    void launch_or_capture(cudaGraphExec_t &exec, bool &warm, bool &fail, Fn &&fn) {
-        if (!cfg.use_graph || fail) {
-            fn();
-            return;
-        }
-        if (exec) {
-            cudaGraphLaunch(exec, stream);
-            return;
-        }
-        if (!warm) {
-            warm = true;
-            fn();
-            return;
-        }
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
-            fn();
-            return;
-        }
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            (void)cudaGetLastError();
-            fail = true;
-            fn();
-            return;
-        }
-        fn();
-        cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
-        if (end_err != cudaSuccess || !graph) {
-            if (graph) cudaGraphDestroy(graph);
-            (void)cudaGetLastError();
-            fail = true;
-            fn();
-            return;
-        }
-        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
-        cudaGraphDestroy(graph);
-        if (inst_err != cudaSuccess || !exec) {
-            exec = nullptr;
-            (void)cudaGetLastError();
-            fail = true;
-            fn();
-            return;
-        }
-        cudaGraphLaunch(exec, stream);
+    void launch_or_capture(runtime::GraphHandle &exec, bool &warm, bool &fail, Fn &&fn) {
+        runtime::GraphHandle::launch_or_capture(
+            exec, warm, fail, stream, cfg.use_graph, std::forward<Fn>(fn));
     }
 
     // Persistent GDN state (30 layers — NEVER copied during verify!)
@@ -803,9 +756,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         return false;
     }
 
-    cudaStreamCreate(&d.stream);
-    cudaStreamCreate(&d.copy_stream);
-    cudaEventCreateWithFlags(&d.ev_router, cudaEventDisableTiming);
+    if (!d.initialize()) return false;
     cudaEventCreate(&d.ev_t0);
     cudaEventCreate(&d.ev_t1);
     cudaEventCreate(&d.ev_t2);
@@ -1060,7 +1011,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         for (int i = 0; i < Impl::PCIE_SLOTS; ++i) {
             cudaMalloc(&d.d_pcie_scratch[i], Impl::PCIE_STAGE_BYTES);
             cudaMallocHost(&d.h_pcie_stage[i], Impl::PCIE_STAGE_BYTES);
-            cudaEventCreateWithFlags(&d.ev_pcie[i], cudaEventDisableTiming);
+            (void)d.initialize_pcie_event(i);
         }
     }
 
@@ -1095,32 +1046,30 @@ void LeanLabEngine::shutdown() {
     if (d.d_mtp_warm_eh_in) { cudaFree(d.d_mtp_warm_eh_in); d.d_mtp_warm_eh_in = nullptr; }
     if (d.d_mtp_warm_res_hc) { cudaFree(d.d_mtp_warm_res_hc); d.d_mtp_warm_res_hc = nullptr; }
     if (d.d_mtp_warm_xq8) { cudaFree(d.d_mtp_warm_xq8); d.d_mtp_warm_xq8 = nullptr; }
-    if (d.g_mtp_draft) { cudaGraphExecDestroy(d.g_mtp_draft); d.g_mtp_draft = nullptr; }
+    if (d.g_mtp_draft) { d.g_mtp_draft.reset(); }
     d.g_mtp_warm = false;
     d.g_mtp_fail = false;
     d.g_mtp_vocab = -1;
     for (int i = 0; i < Impl::PCIE_SLOTS; ++i) {
-        if (d.ev_pcie[i]) { cudaEventDestroy(d.ev_pcie[i]); d.ev_pcie[i] = nullptr; }
+        d.destroy_pcie_event(i);
         if (d.d_pcie_scratch[i]) { cudaFree(d.d_pcie_scratch[i]); d.d_pcie_scratch[i] = nullptr; }
         if (d.h_pcie_stage[i]) { cudaFreeHost(d.h_pcie_stage[i]); d.h_pcie_stage[i] = nullptr; }
     }
     for (int t = 1; t <= Q4_MAX_VERIFY_T; ++t) {
-        if (d.g_verify_head[t])   { cudaGraphExecDestroy(d.g_verify_head[t]);   d.g_verify_head[t] = nullptr; }
-        if (d.g_verify_nohead[t]) { cudaGraphExecDestroy(d.g_verify_nohead[t]); d.g_verify_nohead[t] = nullptr; }
+        if (d.g_verify_head[t])   { d.g_verify_head[t].reset(); }
+        if (d.g_verify_nohead[t]) { d.g_verify_nohead[t].reset(); }
         d.g_verify_head_warm[t] = d.g_verify_nohead_warm[t] = false;
         d.g_verify_head_fail[t] = d.g_verify_nohead_fail[t] = false;
     }
     for (int il = 0; il < Q4_N_LAYERS; ++il) {
         for (int t = 0; t <= Q4_MAX_VERIFY_T; ++t) {
-            if (d.g_pre[il][t])   { cudaGraphExecDestroy(d.g_pre[il][t]);   d.g_pre[il][t] = nullptr; }
-            if (d.g_shexp[il][t]) { cudaGraphExecDestroy(d.g_shexp[il][t]); d.g_shexp[il][t] = nullptr; }
+            if (d.g_pre[il][t])   { d.g_pre[il][t].reset(); }
+            if (d.g_shexp[il][t]) { d.g_shexp[il][t].reset(); }
             d.g_pre_warm[il][t] = d.g_shexp_warm[il][t] = false;
             d.g_pre_fail[il][t] = d.g_shexp_fail[il][t] = false;
         }
     }
-    if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
-    if (d.copy_stream) { cudaStreamSynchronize(d.copy_stream); cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
-    if (d.ev_router) { cudaEventDestroy(d.ev_router); d.ev_router = nullptr; }
+    d.destroy();
     if (d.ev_t0) { cudaEventDestroy(d.ev_t0); d.ev_t0 = nullptr; }
     if (d.ev_t1) { cudaEventDestroy(d.ev_t1); d.ev_t1 = nullptr; }
     if (d.ev_t2) { cudaEventDestroy(d.ev_t2); d.ev_t2 = nullptr; }
@@ -1247,7 +1196,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
 
     // Phase 1.5: Whole-model verify CUDA Graph + mapped zero-copy doorbell
     if (d.cfg.use_graph && d.cfg.use_doorbell && d.h_mb && d.d_mb && !hooks && !graph_fail) {
-        cudaGraphExec_t &gexec = head_in_graph ? d.g_verify_head[T] : d.g_verify_nohead[T];
+        runtime::GraphHandle &gexec = head_in_graph ? d.g_verify_head[T] : d.g_verify_nohead[T];
         bool &gwarm = head_in_graph ? d.g_verify_head_warm[T] : d.g_verify_nohead_warm[T];
         bool &gfail = head_in_graph ? d.g_verify_head_fail[T] : d.g_verify_nohead_fail[T];
         if (!gwarm) {
@@ -1424,12 +1373,12 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                     dense_ring_doorbell(&dm->done_flag, 1, d.stream);
 
                     cudaError_t ee = cudaStreamEndCapture(d.stream, &graph);
-                    if (ee == cudaSuccess && graph && cudaGraphInstantiate(&gexec, graph, 0) == cudaSuccess) {
+                    if (ee == cudaSuccess && graph && gexec.instantiate(graph)) {
                         cudaGraphDestroy(graph);
                     } else {
                         if (graph) cudaGraphDestroy(graph);
                         (void)cudaGetLastError();
-                        gexec = nullptr;
+                        gexec.reset();
                         gfail = true;
                         fprintf(stderr, "[leanlab] g_verify_%s[%d] capture failed; using per-layer fallback\n",
                                 head_in_graph ? "head" : "nohead", T);
@@ -1460,23 +1409,10 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                 std::atomic_thread_fence(std::memory_order_release);
                 if (d.cfg.prof) d.prof_calls++;
 
-                cudaGraphLaunch(gexec, d.stream);
+                (void)gexec.launch(d.stream);
 
                 auto spin_wait = [&](volatile int *flag, int val) -> bool {
-                    double ts0 = now_ms();
-                    while (*flag < val) {
-                        #if defined(__x86_64__)
-                        asm volatile("pause" ::: "memory");
-                        #endif
-                        if ((now_ms() - ts0) > 5000.0) {
-                            d.h_mb->abort_flag = 1;
-                            std::atomic_thread_fence(std::memory_order_release);
-                            fprintf(stderr, "[leanlab] Doorbell timeout (want %d got %d)\n", val, (int)*flag);
-                            return false;
-                        }
-                    }
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    return true;
+                    return runtime::DoorbellSpin::wait(flag, val, &d.h_mb->abort_flag);
                 };
 
                 for (int il = 0; il < Q4_N_LAYERS; ++il) {
@@ -1994,8 +1930,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
     // Fast path: 100% VRAM-pinned blk.40 single-graph draft step (ZERO host round-trips!)
     if (use_mtp_graph) {
         if (d.g_mtp_draft && d.g_mtp_vocab != draft_vocab) {
-            cudaGraphExecDestroy(d.g_mtp_draft);
-            d.g_mtp_draft = nullptr;
+            d.g_mtp_draft.reset();
             d.g_mtp_warm = false;
         }
         auto emit_mtp_step_body = [&](auto *dm_ptr) {
@@ -2089,13 +2024,13 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
                     if (cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                         emit_mtp_step_body(d.d_mb);
                         cudaError_t ee = cudaStreamEndCapture(d.stream, &graph);
-                        if (ee == cudaSuccess && graph && cudaGraphInstantiate(&d.g_mtp_draft, graph, 0) == cudaSuccess) {
+                        if (ee == cudaSuccess && graph && d.g_mtp_draft.instantiate(graph)) {
                             cudaGraphDestroy(graph);
                             d.g_mtp_vocab = draft_vocab;
                         } else {
                             if (graph) cudaGraphDestroy(graph);
                             (void)cudaGetLastError();
-                            d.g_mtp_draft = nullptr;
+                            d.g_mtp_draft.reset();
                             d.g_mtp_fail = true;
                             fprintf(stderr, "[leanlab] g_mtp_draft capture failed; using eager fallback\n");
                         }
@@ -2105,7 +2040,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
                     }
                 }
                 if (d.g_mtp_draft) {
-                    cudaGraphLaunch(d.g_mtp_draft, d.stream);
+                    (void)d.g_mtp_draft.launch(d.stream);
                 } else {
                     emit_mtp_step_body(d.d_mb);
                 }

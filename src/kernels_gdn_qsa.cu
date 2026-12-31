@@ -1,6 +1,7 @@
 #include "kernels_gdn_qsa.cuh"
 #include "core/ops/elementwise.cuh"
 #include "core/ops/gdn_delta.cuh"
+#include "core/runtime/env_flags.hpp"
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
@@ -1242,10 +1243,7 @@ __global__ void k_qsa_attn_merge(
 }
 
 bool qsa_split_enabled() {
-    static const bool on = [] {
-        const char *e = std::getenv("TUFF_SPLIT_K_ATTN");
-        return !e || std::atoi(e) != 0;
-    }();
+    static const bool on = runtime::env_on(runtime::kEnvSplitKAttn, true);
     return on;
 }
 

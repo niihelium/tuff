@@ -1,5 +1,6 @@
 #include "kernels_sm86_moe.cuh"
 #include "core/ops/moe_sm86.cuh"
+#include "core/runtime/env_flags.hpp"
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
@@ -2005,10 +2006,7 @@ static void moe_launch_grouped_hits_impl(
     }
 
     // Multi-slice dispatch for T = 5..Q4_MAX_VERIFY_T (static unroll at CUDA graph capture time).
-    static const bool wide = [] {
-        const char *e = std::getenv("TUFF_WIDE_T");
-        return e && std::atoi(e) != 0;
-    }();
+    static const bool wide = runtime::env_on(runtime::kEnvWideT, false);
     const int step = wide ? 8 : 4;
     for (int t0 = 0; t0 < T; t0 += step) {
         const int c = (T - t0 > step) ? step : (T - t0);

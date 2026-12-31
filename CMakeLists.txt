@@ -26,6 +26,7 @@ add_library(tuff_core STATIC
     src/kernels_sm86_dense.cu
     src/kernels_gdn_qsa.cu
     src/engine.cu
+    src/models/config_check.cpp
 )
 
 target_include_directories(tuff_core PUBLIC

@@ -1,5 +1,6 @@
 #include "kernels_sm86_dense.cuh"
 #include "core/quant/block_layouts.cuh"
+#include "core/runtime/env_flags.hpp"
 #include <cuda_fp16.h>
 #include <cstdio>
 #include <cstring>
@@ -2157,16 +2158,8 @@ static void dispatch_dense_gemv_wide_t(
     }
 }
 
-static bool env_on(const char *name) {
-    const char *e = std::getenv(name);
-    return !e || std::atoi(e) != 0;
-}
-
 static bool wide_on() {
-    static const bool on = [] {
-        const char *e = std::getenv("TUFF_WIDE_T");
-        return e && std::atoi(e) != 0;
-    }();
+    static const bool on = runtime::env_on(runtime::kEnvWideT, false);
     return on;
 }
 
@@ -2566,7 +2559,7 @@ bool dense_shexp_fused(
     const float *d_x, const DenseQ81Block *d_q8, DenseQ81Block *d_act_q8,
     float *d_sdot, float *d_block_out, int T, cudaStream_t s
 ) {
-    static const bool on = env_on("TUFF_FUSED_SHEXP");
+    static const bool on = runtime::env_on(runtime::kEnvFusedShexp, true);
     if (!on || !d_q8 || gate.qtype != QT_Q8_0 || up.qtype != QT_Q8_0 || down.qtype != QT_Q8_0 ||
         gate_inp.qtype != QT_F32 || gate.in_dim != Q4_N_EMBD || gate.out_dim != Q4_INTER ||
         down.in_dim != Q4_INTER || down.out_dim != Q4_N_EMBD) {
