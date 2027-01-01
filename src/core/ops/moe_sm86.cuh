@@ -9,7 +9,7 @@ namespace ops {
 //
 // kernels_sm86_moe.cu compiles its hot kernels for the active MoESpec geometry;
 // other models validate their MoESpec here before reusing the same launcher.
-// TUFF_WIDE_T=0/1 (default-OFF) and the Q2_K 16-warp T>6 zero-spill
+// TUFF_WIDE_T=0/1 (default ON) and the Q2_K 16-warp T>6 zero-spill
 // specialization remain inside the proven kernels untouched.
 inline constexpr bool moe_spec_supported(const MoESpec &spec) {
     return spec.n_embd == Q4_N_EMBD && spec.inter == Q4_INTER &&

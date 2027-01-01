@@ -9,7 +9,7 @@ namespace runtime {
 // same semantics: unset => default_on; set => atoi(value) != 0.
 inline constexpr const char *kEnvSplitKAttn = "TUFF_SPLIT_K_ATTN"; // default ON
 inline constexpr const char *kEnvFusedShexp = "TUFF_FUSED_SHEXP"; // default ON
-inline constexpr const char *kEnvWideT      = "TUFF_WIDE_T";      // default OFF
+inline constexpr const char *kEnvWideT      = "TUFF_WIDE_T";      // default ON (T >= 5: one weight pass per up to 8/12 tokens, bit-identical)
 inline constexpr const char *kEnvFusedGdn   = "TUFF_FUSED_GDN";   // reserved (default ON)
 inline constexpr const char *kEnvOpt4Aff    = "TUFF_OPT4_AFF";    // default ON (+13.6% prefill, +13.9% agg DEC)
 inline constexpr const char *kEnvAdmitOverlap = "TUFF_ADMIT_OVERLAP"; // default OFF (opt-in for synergy tests)
@@ -19,6 +19,7 @@ inline constexpr const char *kEnvZen3Q45k  = "TUFF_ZEN3_Q45K";    // default ON 
 inline constexpr const char *kEnvZen3Iq    = "TUFF_ZEN3_IQ";      // default ON (Zen 3 multi-token/prefill IQ3_S/IQ4_XS)
 inline constexpr const char *kEnvOpt8CpuSpin = "TUFF_OPT8_CPU_SPIN"; // default ON (Opt 8 CPU worker spin + AVX2 q8_K quant)
 inline constexpr const char *kEnvCpuSpinMs = "TUFF_CPU_SPIN_MS";    // default 2 ms (Opt 8 worker spin window)
+inline constexpr const char *kEnvCpuPoolV2 = "TUFF_CPU_POOL_V2";   // default OFF (decode misses: chunks sized to the miss count, any-order down, no lock while workers spin; bit-identical, faster at 1 and 3 misses only, +0% on the suite)
 inline constexpr const char *kEnvOpt9Cache = "TUFF_OPT9_CACHE";    // default ON (Opt 9 cache policy)
 inline constexpr const char *kEnvIter1Nosync = "TUFF_ITER1_NOSYNC"; // default ON (skip stream sync in commit_verify)
 inline constexpr const char *kEnvIter2DnQ4k = "TUFF_ITER2_DN_Q4K"; // default ON (Q4_K down, Q8_1 act: vector loads, chunks of 8 for T>4)

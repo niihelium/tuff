@@ -41,6 +41,8 @@ constexpr int kMaxMoEVerifyT = 12;
 constexpr int kMaxMoETopK = 8;
 constexpr int kMaxMoEPfChunk = 512;
 constexpr int kMaxPairs = kMaxMoEVerifyT * kMaxMoETopK; // 96
+constexpr int kMinDnChunks = 16;
+constexpr int kMaxDnRows = kMaxMoEEmbd / kMinDnChunks;
 constexpr int kPfMaxNb = kMaxMoEEmbd / kQK_K;
 static_assert(kMaxMoEEmbd % kQK8_0 == 0, "kMaxMoEEmbd must be a multiple of 32");
 static_assert(kMaxMoEInter % kQK8_0 == 0, "kMaxMoEInter must be a multiple of 32");
@@ -74,6 +76,12 @@ static inline bool zen3_iq_enabled() {
 static inline bool opt8_cpu_spin_enabled() {
     static const bool on = env_on(runtime::kEnvOpt8CpuSpin, true);
     return on;
+}
+
+// Gate/up chunks per missing expert: 8 when 4 would leave threads idle in the last round (1, 3, 5... misses).
+// 16 measured no better.
+static inline int gu_chunks_for(int n_uniq, int n_threads) {
+    return n_uniq * 4 % n_threads != 0 ? 8 : 4;
 }
 
 static inline int opt8_cpu_spin_ms() {
@@ -1816,8 +1824,8 @@ struct JobCtx {
     float                 *out_accum = nullptr; // [T * spec.n_embd]
     int                    gu_chunks_per_exp = 4;
     int                    dn_chunks = 16;
-    std::atomic<int>       phase_gu{0};
-    std::atomic<int>       phase_dn{0};
+    bool                   v2 = false;          // TUFF_CPU_POOL_V2
+    std::atomic<int>       next{0};             // one queue: gate/up tasks, then down tasks
     std::atomic<int>       exp_gu_done[kMaxPairs]{};
     std::atomic<int>       exp_ready[kMaxPairs]{};
 };
@@ -1854,8 +1862,9 @@ static void run_job_worker(JobCtx *c) {
     alignas(32) float zen3_down_buf[8][kMaxMoEEmbd];
 
     // Phase A: Gate + Up + SiLU (1 weight load reused across all nt tokens of expert u)
+    int task;
     for (;;) {
-        const int task = c->phase_gu.fetch_add(1, std::memory_order_relaxed);
+        task = c->next.fetch_add(1, std::memory_order_relaxed);
         if (task >= total_gu) break;
         const int u = task / gu_chunks;
         const int ch = task % gu_chunks;
@@ -1940,76 +1949,97 @@ static void run_job_worker(JobCtx *c) {
     const int dn_rows_per_chunk = (n_embd + dn_chunks - 1) / dn_chunks;
     const size_t dn_off = c->desc.gate_bytes + c->desc.up_bytes;
 
-    for (;;) {
-        const int ch = c->phase_dn.fetch_add(1, std::memory_order_relaxed);
-        if (ch >= dn_chunks) break;
-        const int r0 = ch * dn_rows_per_chunk;
+    // emit(p, r, v): value v of down row r for the p-th token of expert u.
+    const auto down_rows = [&](int u, int r0, int r1, auto &&emit) {
+        const UniqMiss &um = c->uniq[u];
+        const int nt = um.nt;
+        const uint8_t *dw = c->layer_base
+                          + static_cast<size_t>(um.expert_id) * c->desc.expert_stride
+                          + dn_off;
+        // Warm L2 with the first rows of the next random expert while this one computes.
+        if (u + 1 < c->n_uniq) {
+            const UniqMiss &umn = c->uniq[u + 1];
+            const uint8_t *dwn = c->layer_base
+                               + static_cast<size_t>(umn.expert_id) * c->desc.expert_stride
+                               + dn_off;
+            for (int k = 0; k < kDnPrefetchRows && r0 + k < r1; ++k) {
+                prefetch_row_t1(dwn + static_cast<size_t>(r0 + k) * c->down_rb, c->down_rb);
+            }
+        }
+
+        const block_q8_K *yk[kMaxMoEVerifyT];
+        const Q80Act *y0[kMaxMoEVerifyT];
+        for (int p = 0; p < nt; ++p) {
+            const int pidx = um.off + p;
+            yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K);
+            y0[p] = &c->acts_q80[pidx];
+        }
+
+        if (zen3_q45k && n_embd == Q4_N_EMBD && inter == Q4_INTER &&
+            (c->desc.down_qtype == QT_Q4_K || c->desc.down_qtype == QT_Q5_K) &&
+            (q4k_dn8 ? nt <= 8 : nt >= 2 && nt <= 4)) {
+            float *dptr[8] = {zen3_down_buf[0], zen3_down_buf[1],
+                              zen3_down_buf[2], zen3_down_buf[3],
+                              zen3_down_buf[4], zen3_down_buf[5],
+                              zen3_down_buf[6], zen3_down_buf[7]};
+            const bool ok = c->desc.down_qtype == QT_Q4_K
+                ? q4k_rows_zen3(dw, c->down_rb, inter, yk, nt, dptr, r0, r1)
+                : q5k_rows_zen3(dw, c->down_rb, 0, inter, yk, nt, dptr, r0, r1);
+            if (ok) {
+                for (int r = r0; r < r1; ++r)
+                    for (int p = 0; p < nt; ++p) emit(p, r, dptr[p][r]);
+                return;
+            }
+        }
+
+        float d_out[kMaxMoEVerifyT];
+        for (int r = r0; r < r1; ++r) {
+            if (r + kDnPrefetchRows < r1) {
+                const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
+                prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
+            }
+            const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
+            for (int p0 = 0; p0 < nt; p0 += dn_tok_chunk) {
+                const int nc = std::min(dn_tok_chunk, nt - p0);
+                dot_row_dispatch(c->desc.down_qtype, inter, d_row,
+                                 yk + p0, y0 + p0, nc, d_out + p0);
+            }
+            for (int p = 0; p < nt; ++p) emit(p, r, d_out[p]);
+        }
+    };
+
+    for (; task < total_gu + dn_chunks; task = c->next.fetch_add(1, std::memory_order_relaxed)) {
+        const int r0 = (task - total_gu) * dn_rows_per_chunk;
         const int r1 = std::min(n_embd, r0 + dn_rows_per_chunk);
-
+        if (!c->v2) {
+            for (int u = 0; u < c->n_uniq; ++u) {
+                while (c->exp_ready[u].load(std::memory_order_acquire) == 0) _mm_pause();
+                const UniqMiss &um = c->uniq[u];
+                down_rows(u, r0, r1, [&](int p, int r, float v) {
+                    c->out_accum[static_cast<size_t>(um.tok[p]) * n_embd + r] += um.w[p] * v;
+                });
+            }
+            continue;
+        }
+        // Take experts as they become ready, then sum in expert order so the result does not depend on timing.
+        alignas(32) float rows[kMaxPairs][kMaxDnRows];
+        bool done[kMaxPairs] = {};
+        for (int left = c->n_uniq; left > 0;) {
+            const int before = left;
+            for (int u = 0; u < c->n_uniq; ++u) {
+                if (done[u] || c->exp_ready[u].load(std::memory_order_acquire) == 0) continue;
+                const int off = c->uniq[u].off;
+                down_rows(u, r0, r1, [&](int p, int r, float v) { rows[off + p][r - r0] = v; });
+                done[u] = true;
+                --left;
+            }
+            if (left == before) _mm_pause();
+        }
         for (int u = 0; u < c->n_uniq; ++u) {
-            while (c->exp_ready[u].load(std::memory_order_acquire) == 0) {
-                _mm_pause();
-            }
             const UniqMiss &um = c->uniq[u];
-            const int nt = um.nt;
-            const uint8_t *dw = c->layer_base
-                              + static_cast<size_t>(um.expert_id) * c->desc.expert_stride
-                              + dn_off;
-            // Warm L2 with the first rows of the next random expert while this one computes.
-            if (u + 1 < c->n_uniq) {
-                const UniqMiss &umn = c->uniq[u + 1];
-                const uint8_t *dwn = c->layer_base
-                                   + static_cast<size_t>(umn.expert_id) * c->desc.expert_stride
-                                   + dn_off;
-                for (int k = 0; k < kDnPrefetchRows && r0 + k < r1; ++k) {
-                    prefetch_row_t1(dwn + static_cast<size_t>(r0 + k) * c->down_rb, c->down_rb);
-                }
-            }
-
-            const block_q8_K *yk[kMaxMoEVerifyT];
-            const Q80Act *y0[kMaxMoEVerifyT];
-            for (int p = 0; p < nt; ++p) {
-                const int pidx = um.off + p;
-                yk[p] = c->acts_q8k + static_cast<size_t>(pidx) * (inter / kQK_K);
-                y0[p] = &c->acts_q80[pidx];
-            }
-
-            if (zen3_q45k && n_embd == Q4_N_EMBD && inter == Q4_INTER &&
-                (c->desc.down_qtype == QT_Q4_K || c->desc.down_qtype == QT_Q5_K) &&
-                (q4k_dn8 ? nt <= 8 : nt >= 2 && nt <= 4)) {
-                float *dptr[8] = {zen3_down_buf[0], zen3_down_buf[1],
-                                  zen3_down_buf[2], zen3_down_buf[3],
-                                  zen3_down_buf[4], zen3_down_buf[5],
-                                  zen3_down_buf[6], zen3_down_buf[7]};
-                const bool ok = c->desc.down_qtype == QT_Q4_K
-                    ? q4k_rows_zen3(dw, c->down_rb, inter, yk, nt, dptr, r0, r1)
-                    : q5k_rows_zen3(dw, c->down_rb, 0, inter, yk, nt, dptr, r0, r1);
-                if (ok) {
-                    for (int r = r0; r < r1; ++r) {
-                        for (int p = 0; p < nt; ++p) {
-                            c->out_accum[static_cast<size_t>(um.tok[p]) * n_embd + r] +=
-                                um.w[p] * dptr[p][r];
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            float d_out[kMaxMoEVerifyT];
-            for (int r = r0; r < r1; ++r) {
-                if (r + kDnPrefetchRows < r1) {
-                    const size_t pr = static_cast<size_t>(r + kDnPrefetchRows);
-                    prefetch_row_t0(dw + pr * c->down_rb, c->down_rb);
-                }
-                const uint8_t *d_row = dw + static_cast<size_t>(r) * c->down_rb;
-                for (int p0 = 0; p0 < nt; p0 += dn_tok_chunk) {
-                    const int nc = std::min(dn_tok_chunk, nt - p0);
-                    dot_row_dispatch(c->desc.down_qtype, inter, d_row,
-                                     yk + p0, y0 + p0, nc, d_out + p0);
-                }
-                for (int p = 0; p < nt; ++p) {
-                    c->out_accum[static_cast<size_t>(um.tok[p]) * n_embd + r] += um.w[p] * d_out[p];
-                }
+            for (int p = 0; p < um.nt; ++p) {
+                float *out = c->out_accum + static_cast<size_t>(um.tok[p]) * n_embd;
+                for (int r = r0; r < r1; ++r) out[r] += um.w[p] * rows[um.off + p][r - r0];
             }
         }
     }
@@ -2640,6 +2670,9 @@ struct CpuMissPool::Impl {
     std::atomic<uint64_t> job_gen{0};
     std::atomic<int> workers_done{0};
     std::atomic<bool> stop{false};
+    bool v2 = false;                  // TUFF_CPU_POOL_V2, read once per pool
+    std::atomic<int>  sleepers{0};    // workers in cv_work.wait
+    std::atomic<bool> waiting{false}; // dispatcher in cv_done.wait
 
     // Heap-allocated 64B-aligned scratch buffers reused across calls
     alignas(64) block_q8_K x_q8k[kMaxMoEVerifyT * (kMaxMoEEmbd / kQK_K)]{};
@@ -2679,6 +2712,7 @@ struct CpuMissPool::Impl {
 
     void start(int nt) {
         n_threads = std::max(1, std::min(kMaxThreads, nt));
+        v2 = env_on(runtime::kEnvCpuPoolV2, false);
         if (n_threads == 1) return;
         const bool opt8_spin = opt8_cpu_spin_enabled();
         const int spin_ms = opt8_cpu_spin_ms();
@@ -2719,16 +2753,17 @@ struct CpuMissPool::Impl {
                     }
                     if (cur == seen && !stop.load(std::memory_order_acquire)) {
                         std::unique_lock<std::mutex> lk(mu);
+                        sleepers.fetch_add(1); // seq_cst, paired with dispatch(): it sees us or we see its job
                         cv_work.wait(lk, [&]() {
-                            return job_gen.load(std::memory_order_acquire) != seen ||
-                                   stop.load(std::memory_order_acquire);
+                            return job_gen.load() != seen || stop.load(std::memory_order_acquire);
                         });
+                        sleepers.fetch_sub(1);
                         cur = job_gen.load(std::memory_order_acquire);
                     }
                     if (stop.load(std::memory_order_acquire) && cur == seen) break;
                     seen = cur;
                     run_job(job_kind.load(std::memory_order_acquire));
-                    if (workers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads - 1) {
+                    if (workers_done.fetch_add(1) + 1 == n_threads - 1 && (!v2 || waiting.load())) {
                         std::lock_guard<std::mutex> lk(mu);
                         cv_done.notify_one();
                     }
@@ -2744,7 +2779,13 @@ struct CpuMissPool::Impl {
             return;
         }
         workers_done.store(0, std::memory_order_relaxed);
-        {
+        if (v2) {
+            job_gen.fetch_add(1);
+            if (sleepers.load() > 0) {
+                std::lock_guard<std::mutex> lk(mu);
+                cv_work.notify_all();
+            }
+        } else {
             std::lock_guard<std::mutex> lk(mu);
             job_gen.fetch_add(1, std::memory_order_release);
             cv_work.notify_all();
@@ -2755,9 +2796,9 @@ struct CpuMissPool::Impl {
             _mm_pause();
         }
         std::unique_lock<std::mutex> lk(mu);
-        cv_done.wait(lk, [&]() {
-            return workers_done.load(std::memory_order_acquire) == n_threads - 1;
-        });
+        waiting.store(true);
+        cv_done.wait(lk, [&]() { return workers_done.load() == n_threads - 1; });
+        waiting.store(false);
     }
 
     void shutdown() {
@@ -2875,10 +2916,10 @@ struct CpuMissPool::Impl {
         job.acts_q8k = acts_q8k;
         job.acts_q80 = acts_q80;
         job.out_accum = out_accum;
-        job.gu_chunks_per_exp = 4;
-        job.dn_chunks = std::max(n_threads, 16);
-        job.phase_gu.store(0, std::memory_order_relaxed);
-        job.phase_dn.store(0, std::memory_order_relaxed);
+        job.v2 = v2;
+        job.gu_chunks_per_exp = v2 ? gu_chunks_for(job.n_uniq, n_threads) : 4;
+        job.dn_chunks = std::max(n_threads, kMinDnChunks);
+        job.next.store(0, std::memory_order_relaxed);
         for (int u = 0; u < job.n_uniq; ++u) {
             job.exp_gu_done[u].store(0, std::memory_order_relaxed);
             job.exp_ready[u].store(0, std::memory_order_relaxed);
