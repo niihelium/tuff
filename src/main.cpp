@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -29,6 +30,8 @@ int main(int argc, char **argv) {
 
     std::vector<int32_t> prompt = {7734, 264, 4101, 12654, 709, 310, 12204, 76938, 4947, 5199, 7638, 321, 2830, 264, 4479, 889, 321, 3010, 10121, 13};
     std::string prompts_file;
+    std::string record_path;
+    bool profile_given = false;
     int n_gen = 64;
     int warmup = 8;
 
@@ -38,7 +41,8 @@ int main(int argc, char **argv) {
         if (a == "--pack" && i + 1 < argc) cfg.pack_dir = argv[++i];
         else if (a == "--shard1" && i + 1 < argc) cfg.shard1_gguf = argv[++i];
         else if (a == "--ple-gguf" && i + 1 < argc) cfg.ple_gguf = argv[++i];
-        else if (a == "--profile" && i + 1 < argc) cfg.profile_path = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) { cfg.profile_path = argv[++i]; profile_given = true; }
+        else if (a == "--record-profile" && i + 1 < argc) { record_path = argv[++i]; cfg.record_profile = true; }
         else if (a == "-c" && i + 1 < argc) cfg.max_ctx = atoi(argv[++i]);
         else if (a == "--init-ctx" && i + 1 < argc) cfg.init_ctx = atoi(argv[++i]);
         else if (a == "-n" && i + 1 < argc) n_gen = atoi(argv[++i]);
@@ -78,11 +82,25 @@ int main(int argc, char **argv) {
         }
     }
 
+    const std::string pack_profile = cfg.pack_dir + "/expert-profile.bin";
+    std::error_code ec;
+    if (!profile_given && std::filesystem::is_regular_file(pack_profile, ec)) {
+        cfg.profile_path = pack_profile;
+        fprintf(stderr, "[leanlab] Using pack profile %s\n", pack_profile.c_str());
+    }
+
     leanlab::LeanLabEngine eng;
     if (!eng.init(cfg)) {
         fprintf(stderr, "[leanlab] Engine init failed\n");
         return 1;
     }
+
+    auto save_profile = [&]() -> bool {
+        if (!cfg.record_profile) return true;
+        if (!eng.save_profile(record_path.c_str())) return false;
+        fprintf(stderr, "[leanlab] Saved expert profile %s\n", record_path.c_str());
+        return true;
+    };
 
     if (!prompts_file.empty()) {
         std::ifstream ifs(prompts_file);
@@ -141,7 +159,7 @@ int main(int argc, char **argv) {
                (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots(),
                eng.mtp_pinned() ? " (mtp_pinned)" : "");
         if (cfg.prof) printf("[policy] %s\n", eng.policy_summary().c_str());
-        return 0;
+        return save_profile() ? 0 : 1;
     }
 
     fprintf(stderr, "[leanlab] Prefilling %zu tokens (ctx=%d, kv=%s, spec=%d, mtp_v=%d, slots=%d)...\n",
@@ -198,5 +216,5 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[leanlab] FATAL CUDA error during run: %s\n", eng.last_cuda_error().c_str());
         return 2;
     }
-    return 0;
+    return save_profile() ? 0 : 1;
 }

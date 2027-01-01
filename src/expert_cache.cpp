@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
+#include <string>
 
 namespace leanlab {
 
@@ -76,6 +78,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     map_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, -1);
     prof_rank_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0xffffffffu);
     miss_cnt_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0);
+    route_counts_.assign(static_cast<size_t>(spec_.n_moe_layers) * spec_.n_experts, 0);
     layer_slots_.assign(spec_.n_total_layers, {});
 
     if (budget_bytes_ < (64ULL << 20)) return false;
@@ -480,6 +483,46 @@ int ExpertCache::lookup_slot(int layer, int expert_id, bool touch) {
         misses_++;
     }
     return si;
+}
+
+void ExpertCache::record_routes(int layer, const int *expert_ids, int n) {
+    if (layer < 0 || layer >= spec_.n_moe_layers) return;
+    uint64_t *counts = route_counts_.data() + (size_t)layer * spec_.n_experts;
+    for (int i = 0; i < n; ++i) {
+        if (expert_ids[i] >= 0 && expert_ids[i] < spec_.n_experts) counts[expert_ids[i]]++;
+    }
+}
+
+bool ExpertCache::save_profile(const char *path) const {
+    const uint32_t n = (uint32_t)route_counts_.size();
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    // Keys start in (layer, expert) order, so a stable sort gives the tie-break.
+    std::stable_sort(order.begin(), order.end(),
+                     [&](uint32_t a, uint32_t b) { return route_counts_[a] > route_counts_[b]; });
+
+    std::vector<uint32_t> out(6 + 2 * (size_t)n);
+    memcpy(out.data(), "STRP", 4);
+    out[1] = 1;
+    out[2] = (uint32_t)spec_.n_moe_layers;
+    out[3] = (uint32_t)spec_.n_experts;
+    out[4] = n;
+    out[5] = n;
+    for (uint32_t r = 0; r < n; ++r) {
+        const uint16_t pair[2] = {(uint16_t)(order[r] / spec_.n_experts), (uint16_t)(order[r] % spec_.n_experts)};
+        memcpy(&out[6 + r], pair, 4);
+        out[6 + n + order[r]] = r;
+    }
+
+    // Write then rename, so a failed write never truncates an existing profile.
+    const std::string tmp = std::string(path) + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    bool ok = fp && fwrite(out.data(), 4, out.size(), fp) == out.size();
+    if (fp && fclose(fp) != 0) ok = false;
+    if (ok && rename(tmp.c_str(), path) == 0) return true;
+    perror(path);
+    if (fp) remove(tmp.c_str());
+    return false;
 }
 
 const uint8_t *ExpertCache::slot_gu(int slot_idx) const {

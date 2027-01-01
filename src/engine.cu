@@ -1457,6 +1457,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         if (d.cfg.prof) d.prof_ple_ms += (now_ms() - tp0);
                     }
 
+                    if (d.cfg.record_profile) d.cache.record_routes(il, d.h_mb->top_idx, T * Q4_K_USED);
                     int n_uniq_hits = 0, n_miss_total = 0;
                     int miss_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
                     float miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
@@ -1801,6 +1802,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
         cudaEventSynchronize(d.ev_router);
         if (d.cfg.prof) d.prof_rw_ms += (now_ms() - tr0);
 
+        if (d.cfg.record_profile) d.cache.record_routes(il, d.h_top_idx, T * Q4_K_USED);
         int n_uniq_hits = 0;
         int miss_ids[Q4_MAX_VERIFY_T * Q4_K_USED];
         float miss_w[Q4_MAX_VERIFY_T * Q4_K_USED];
@@ -2773,6 +2775,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
 
             cudaEventSynchronize(scr.ev_router);
 
+            if (d.cfg.record_profile) d.cache.record_routes(il, scr.h_top_idx, C * Q4_K_USED);
             // Host grouped routing over all C tokens.
             for (int e = 0; e < Q4_N_EXPERTS; ++e) scr.h_hit_map[e] = -1;
             int n_hit_uniq = 0, n_hit_pairs = 0, n_miss_pairs = 0;
@@ -3006,6 +3009,7 @@ void LeanLabEngine::reset_stats() {
     impl_->prof_gpu_pre_ms = impl_->prof_gpu_moe_ms = impl_->prof_gpu_head_ms = 0.0;
     impl_->prof_calls = 0;
 }
+bool LeanLabEngine::save_profile(const char *path) const { return impl_->cache.save_profile(path); }
 double LeanLabEngine::cache_hit_rate() const {
     uint64_t h = impl_->cache.hits(), m = impl_->cache.misses();
     return (h + m) ? (100.0 * (double)h / (double)(h + m)) : 0.0;
