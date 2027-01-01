@@ -28,6 +28,10 @@ inline constexpr const char *kEnvMtpCatchup = "TUFF_MTP_CATCHUP"; // default ON 
 inline constexpr const char *kEnvPrecapture = "TUFF_PRECAPTURE"; // default ON (capture verify graphs at init)
 inline constexpr const char *kEnvMtpSlotQuota = "TUFF_MTP_SLOT_QUOTA"; // default 0 (min cache slots for the unpinned MTP layer, Opt 9 only)
 inline constexpr const char *kEnvLmPrefill = "TUFF_LM_PREFILL"; // default ON (layer-major prefill, GPU streaming of missed experts; 1.47x UD3.5 / 1.25x Q3_K)
+inline constexpr const char *kEnvPfDenseFast = "TUFF_PF_DENSE_FAST"; // default ON (prefill: int8 tensor-core Q8_0 GEMM, tiled F32/BF16/Q4_K GEMM)
+inline constexpr const char *kEnvPfMoeBigtile = "TUFF_PF_MOE_BIGTILE"; // default ON (prefill: int8 tensor-core expert kernels, 32-token tiles)
+inline constexpr const char *kEnvPfQsaFast = "TUFF_PF_QSA_FAST"; // default ON (prefill attention: each K/V cell read once per 8 query heads)
+inline constexpr const char *kEnvPfGdnFast = "TUFF_PF_GDN_FAST"; // default ON (prefill GDN state scan: 4 tokens per step)
 inline constexpr const char *kEnvLmSuperChunk = "TUFF_LM_SUPER_CHUNK"; // default 4096 tokens (clamped to 512..8192)
 inline constexpr const char *kEnvLmRingSlots = "TUFF_LM_RING_SLOTS"; // default 32 experts (clamped to 16..128, multiple of 8)
 

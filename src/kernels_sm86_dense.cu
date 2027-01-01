@@ -1,5 +1,6 @@
 #include "kernels_sm86_dense.cuh"
 #include "core/quant/block_layouts.cuh"
+#include "core/ops/mma.cuh"
 #include "core/runtime/env_flags.hpp"
 #include <cuda_fp16.h>
 #include <cstdio>
@@ -2244,6 +2245,183 @@ void k_gemm_q8_0_q8_1_tile_t(
     }
 }
 
+// Tensor-core version of k_gemm_q8_0_q8_1_tile_t with the same integer sums and float order (bit-identical).
+// One warp = 16 rows x 8 * TG tokens; CTA = RW row warps x CW token warps. Grid x = tokens, so that
+// CTAs reading the same weights run together and share them through L2.
+template <int RW, int CW, int TG>
+__global__ __launch_bounds__(RW * CW * 32, 2)
+void k_gemm_q8_0_q8_1_mma_t(
+    const uint8_t * __restrict__ W,
+    const DenseQ81Block * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    int T
+) {
+    constexpr int M = CW * TG * 8;
+    constexpr int KS = 4; // blocks staged per round
+    const int nb   = in_dim >> 5;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    const int s    = lane & 3;
+    const int tok_tile = blockIdx.x * M;
+    const int tg0  = (wid / RW) * TG;
+    const int row  = blockIdx.y * RW * 16 + (wid % RW) * 16 + (lane >> 2);
+    const bool ok0 = row < n_rows, ok1 = row + 8 < n_rows;
+
+    __shared__ uint32_t s_x[KS * M * 8]; // [kb][token group][half][lane]
+    __shared__ float s_xd[KS * M];
+    constexpr int RS = 36; // words per staged row: 4 blocks = 34 words, which are 8-byte aligned in W
+    __shared__ uint32_t s_w[RW * 16 * RS];
+
+    float acc[TG][4];
+    #pragma unroll
+    for (int g = 0; g < TG; ++g)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g][i] = 0.0f;
+
+    for (int kb0 = 0; kb0 < nb; kb0 += KS) {
+        for (int j = tid; j < KS * M * 8; j += RW * CW * 32) {
+            const int kb = kb0 + j / (M * 8);
+            const int tok = tok_tile + ((j % (M * 8)) >> 6) * 8 + ((j & 31) >> 2);
+            const int seg = ((j >> 5) & 1) * 4 + (j & 3);
+            s_x[j] = (tok < T && kb < nb)
+                ? reinterpret_cast<const uint32_t *>(X[static_cast<size_t>(tok) * nb + kb].qs)[seg] : 0u;
+        }
+        for (int j = tid; j < KS * M; j += RW * CW * 32) {
+            const int kb = kb0 + j / M, tok = tok_tile + j % M;
+            s_xd[j] = (tok < T && kb < nb) ? X[static_cast<size_t>(tok) * nb + kb].d : 0.0f;
+        }
+        for (int j = tid; j < RW * 16 * 17; j += RW * CW * 32) {
+            const int rl = j / 17, p = j % 17, rg = blockIdx.y * RW * 16 + rl;
+            uint2 v = make_uint2(0u, 0u);
+            if (rg < n_rows) v = reinterpret_cast<const uint2 *>(W + (static_cast<size_t>(rg) * nb + kb0) * sizeof(BlkQ8_0))[p];
+            *reinterpret_cast<uint2 *>(s_w + rl * RS + 2 * p) = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < KS; ++k) {
+            if (kb0 + k >= nb) break;
+            const uint32_t *r0 = s_w + ((wid % RW) * 16 + (lane >> 2)) * RS + (k * 34) / 4, *r1 = r0 + 8 * RS;
+            uint32_t a0, a1, a2, a3; float d0, d1;
+            if (k & 1) {
+                a0 = r0[1 + s]; a2 = r0[5 + s]; a1 = r1[1 + s]; a3 = r1[5 + s];
+                d0 = d_fp16(r0[0] >> 16); d1 = d_fp16(r1[0] >> 16);
+            } else {
+                a0 = __funnelshift_r(r0[s], r0[s + 1], 16); a2 = __funnelshift_r(r0[s + 4], r0[s + 5], 16);
+                a1 = __funnelshift_r(r1[s], r1[s + 1], 16); a3 = __funnelshift_r(r1[s + 4], r1[s + 5], 16);
+                d0 = d_fp16(r0[0] & 0xffff); d1 = d_fp16(r1[0] & 0xffff);
+            }
+            #pragma unroll
+            for (int g = 0; g < TG; ++g) {
+                const uint32_t *xp = s_x + ((k * (M / 8) + tg0 + g) * 2) * 32 + lane;
+                const float2 xd = *reinterpret_cast<const float2 *>(s_xd + k * M + (tg0 + g) * 8 + 2 * s);
+                int c[4];
+                ops::mma_m16n8k32_biased(c, a0, a1, a2, a3, xp[0], xp[32]);
+                acc[g][0] += (d0 * xd.x) * ops::mma_f32(c[0]);
+                acc[g][1] += (d0 * xd.y) * ops::mma_f32(c[1]);
+                acc[g][2] += (d1 * xd.x) * ops::mma_f32(c[2]);
+                acc[g][3] += (d1 * xd.y) * ops::mma_f32(c[3]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < TG; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int tok = tok_tile + (tg0 + g) * 8 + 2 * s + i;
+            if (tok >= T) continue;
+            float *y = Y + static_cast<size_t>(tok) * n_rows + row;
+            if (ok0) y[0] = acc[g][i];
+            if (ok1) y[8] = acc[g][2 + i];
+        }
+    }
+}
+
+// FP32 GEMM for chunked prefill, weights F32, BF16 or Q4_K (dequantized while staging).
+// CTA = 64 tokens x 64 rows, thread tile 4 x 4; 32 columns of k staged per round.
+template <int QT>
+__global__ __launch_bounds__(256, 3)
+void k_gemm_f32_tile_t(
+    const uint8_t * __restrict__ W,
+    const float * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    int T
+) {
+    constexpr int M = 64, KS = 32;
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int tok_tile = blockIdx.x * M, row_tile = blockIdx.y * M;
+
+    __shared__ float s_w[KS * M], s_x[KS * M]; // [k][row or token]
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) acc[r][t] = 0.0f;
+
+    for (int k0 = 0; k0 < in_dim; k0 += KS) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int j = tid + i * 256;
+            const int l = j >> 3, k4 = (j & 7) * 4; // row or token, first of 4 columns
+            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f), w = x;
+            if (tok_tile + l < T) {
+                x = *reinterpret_cast<const float4 *>(X + static_cast<size_t>(tok_tile + l) * in_dim + k0 + k4);
+            }
+            if (row_tile + l < n_rows) {
+                const size_t row = row_tile + l;
+                if constexpr (QT == QT_F32) {
+                    w = *reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(W) + row * in_dim + k0 + k4);
+                } else if constexpr (QT == QT_BF16) {
+                    const uint2 v = *reinterpret_cast<const uint2 *>(
+                        reinterpret_cast<const uint16_t *>(W) + row * in_dim + k0 + k4);
+                    w = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                                    __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+                } else {
+                    const BlkQ4_K *b = reinterpret_cast<const BlkQ4_K *>(W) + row * (in_dim / QK_K) + k0 / QK_K;
+                    const int is = (k0 / 32) & 7;
+                    uint8_t sc, mn;
+                    d_qk_sc_min(is, b->scales, &sc, &mn);
+                    const float d = d_fp16(b->d) * sc, m = d_fp16(b->dmin) * mn;
+                    const uint8_t *q = b->qs + (is >> 1) * 32 + k4;
+                    const int sh = (is & 1) * 4;
+                    w = make_float4(d * static_cast<float>((q[0] >> sh) & 15) - m, d * static_cast<float>((q[1] >> sh) & 15) - m,
+                                    d * static_cast<float>((q[2] >> sh) & 15) - m, d * static_cast<float>((q[3] >> sh) & 15) - m);
+                }
+            }
+            float *sx = s_x + k4 * M + l, *sw = s_w + k4 * M + l;
+            sx[0] = x.x; sx[M] = x.y; sx[2 * M] = x.z; sx[3 * M] = x.w;
+            sw[0] = w.x; sw[M] = w.y; sw[2 * M] = w.z; sw[3 * M] = w.w;
+        }
+        __syncthreads();
+        #pragma unroll 8
+        for (int k = 0; k < KS; ++k) {
+            const float4 w = reinterpret_cast<const float4 *>(s_w + k * M)[ty];
+            const float4 x = reinterpret_cast<const float4 *>(s_x + k * M)[tx];
+            const float wv[4] = {w.x, w.y, w.z, w.w}, xv[4] = {x.x, x.y, x.z, x.w};
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) acc[r][t] += wv[r] * xv[t];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int tok = tok_tile + tx * 4 + t;
+        if (tok >= T) break;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = row_tile + ty * 4 + r;
+            if (row < n_rows) Y[static_cast<size_t>(tok) * n_rows + row] = acc[r][t];
+        }
+    }
+}
+
 template <int NT, int ROWS, bool IS_BF16>
 __global__ __launch_bounds__(ROWS * 32, 2)
 void k_gemv_16_32_blk_t(
@@ -2469,6 +2647,34 @@ void dense_gemv_prefill(
     cudaStream_t s
 ) {
     if (T <= 0 || W.in_dim <= 0 || W.out_dim <= 0 || !W.dev) return;
+    if (T >= 8 && (W.in_dim & 127) == 0 && runtime::env_on(runtime::kEnvPfDenseFast, true)) {
+        const uint8_t *w = reinterpret_cast<const uint8_t *>(W.dev);
+        const int gx = (T + 63) / 64;
+        if (W.qtype == QT_Q8_0 && d_q8) {
+            if (W.out_dim >= 512) {
+                k_gemm_q8_0_q8_1_mma_t<8, 1, 8><<<dim3(gx, (W.out_dim + 127) / 128), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
+            } else {
+                k_gemm_q8_0_q8_1_mma_t<4, 2, 4><<<dim3(gx, (W.out_dim + 63) / 64), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
+            }
+            return;
+        }
+        // The FP32 tile needs several token tiles to beat the row kernels below.
+        if (T >= 128 && W.out_dim >= 64) {
+            const dim3 grid(gx, (W.out_dim + 63) / 64);
+            if (W.qtype == QT_F32) {
+                k_gemm_f32_tile_t<QT_F32><<<grid, 256, 0, s>>>(w, d_x, d_y, W.in_dim, W.out_dim, T);
+                return;
+            }
+            if (W.qtype == QT_BF16) {
+                k_gemm_f32_tile_t<QT_BF16><<<grid, 256, 0, s>>>(w, d_x, d_y, W.in_dim, W.out_dim, T);
+                return;
+            }
+            if (W.qtype == QT_Q4_K && W.in_dim % QK_K == 0) {
+                k_gemm_f32_tile_t<QT_Q4_K><<<grid, 256, 0, s>>>(w, d_x, d_y, W.in_dim, W.out_dim, T);
+                return;
+            }
+        }
+    }
     if (W.qtype == QT_Q8_0 && d_q8 && (W.in_dim & 31) == 0 && W.in_dim >= 256 && T >= 8) {
         constexpr int N = 64;
         const int grid_x = (W.out_dim + N - 1) / N;
