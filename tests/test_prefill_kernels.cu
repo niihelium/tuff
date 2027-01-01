@@ -47,7 +47,7 @@ static std::vector<uint8_t> random_weights(uint32_t qt, int in, int out) {
     return w;
 }
 
-static void dense(const char *name, uint32_t qt, int in, int out, int T, bool exact) {
+static void dense(const char *name, uint32_t qt, int in, int out, int T, bool exact, const char *flag = runtime::kEnvPfDenseFast) {
     std::vector<uint8_t> hw = random_weights(qt, in, out);
     std::vector<float> hx((size_t)T * in), y[2];
     std::normal_distribution<float> nd;
@@ -62,7 +62,7 @@ static void dense(const char *name, uint32_t qt, int in, int out, int T, bool ex
     dense_quant_q8_1(dx, dq, in, T, S);
     double ms[2];
     for (int fast = 0; fast < 2; ++fast) {
-        setenv(runtime::kEnvPfDenseFast, fast ? "1" : "0", 1);
+        setenv(flag, fast ? "1" : "0", 1);
         cudaMemset(dy, 0xff, (size_t)T * out * 4);
         ms[fast] = best_ms([&] { dense_gemv_prefill(W, dx, qt == QT_Q8_0 ? dq : nullptr, dy, T, S); });
         y[fast].resize((size_t)T * out);
@@ -214,30 +214,51 @@ static void qsa(const char *name, KvMode mode, int pos0, int T) {
                     (void *)wq, (void *)wk, (void *)pooled, (void *)tail, (void *)ixq, (void *)ixs, (void *)ids}) cudaFree(p);
 }
 
-static void gdn(int T) {
+static void gdn(int T, const char *flag) {
     const size_t ns = (size_t)Q4_SSM_NV * Q4_SSM_HD * Q4_SSM_HD;
     float *qkvz = dev(normal((size_t)T * (Q4_SSM_CONV_CH + Q4_SSM_Z_DIM))), *ba = dev(normal((size_t)T * 2 * Q4_SSM_NV));
     float *cw = dev(normal((size_t)Q4_SSM_CONV_CH * Q4_SSM_CONV_K, 0.5f));
     std::vector<float> ha(Q4_SSM_NV), hs = normal(ns, 0.1f);
     for (int i = 0; i < Q4_SSM_NV; ++i) ha[i] = i == 0 ? -200.0f : -0.01f * (i + 1); // head 0: decay underflows to 0
-    float *a = dev(ha), *dt = dev(normal(Q4_SSM_NV)), *nw = dev(std::vector<float>(Q4_SSM_HD, 1.0f));
-    float *cs = dev(std::vector<float>((size_t)Q4_SSM_CONV_CH * 3)), *st = dev(hs);
+    float *a = dev(ha), *dt = dev(normal(Q4_SSM_NV)), *nw = dev(normal(Q4_SSM_HD));
+    float *cs = dev(std::vector<float>((size_t)Q4_SSM_CONV_CH * 3)), *st = dev(hs), *st0 = dev(hs);
     float *conv = dev(std::vector<float>((size_t)T * Q4_SSM_CONV_CH)), *out = dev(std::vector<float>((size_t)T * Q4_SSM_Z_DIM));
     double ms[2];
     std::vector<float> y[2], s[2];
     for (int fast = 0; fast < 2; ++fast) {
-        setenv(runtime::kEnvPfGdnFast, fast ? "1" : "0", 1);
+        setenv(flag, fast ? "1" : "0", 1);
         ms[fast] = best_ms([&] {
-            cudaMemcpyAsync(st, hs.data(), ns * 4, cudaMemcpyHostToDevice, S);
+            cudaMemcpyAsync(st, st0, ns * 4, cudaMemcpyDeviceToDevice, S);
             cudaMemsetAsync(cs, 0, (size_t)Q4_SSM_CONV_CH * 12, S);
             gdn_prefill_forward(0, qkvz, ba, cw, a, dt, nw, cs, st, conv, out, T, S);
         });
         y[fast] = host(out, (size_t)T * Q4_SSM_Z_DIM);
         s[fast] = host(st, ns);
     }
-    report(("GDN out T=" + std::to_string(T)).c_str(), ms, y[0], y[1], 1e-4);
-    report(("GDN state T=" + std::to_string(T)).c_str(), ms, s[0], s[1], 1e-4);
-    for (float *p : {qkvz, ba, cw, a, dt, nw, cs, st, conv, out}) cudaFree(p);
+    report((std::string(flag) + " out T=" + std::to_string(T)).c_str(), ms, y[0], y[1], 1e-4);
+    report((std::string(flag) + " state T=" + std::to_string(T)).c_str(), ms, s[0], s[1], 1e-4);
+    for (float *p : {qkvz, ba, cw, a, dt, nw, cs, st, st0, conv, out}) cudaFree(p);
+}
+
+// Indexer block scorer alone, on a simulated context: rows must match bit for bit, also where a row is left unwritten.
+static void qsa_scores(int n_kv, int T, bool devpos) {
+    const int nb = (n_kv + 3) / 4, pos0 = n_kv - T;
+    float *pooled = dev(normal((size_t)nb * Q4_IDX_DIM)), *q = dev(normal((size_t)T * Q4_IDX_HEADS * Q4_IDX_DIM));
+    float *sc = dev(std::vector<float>((size_t)T * nb));
+    int *dp = dev(std::vector<int>{pos0});
+    double ms[2];
+    std::vector<float> y[2];
+    for (int fast = 0; fast < 2; ++fast) {
+        setenv(runtime::kEnvQsaRows, fast ? "1" : "0", 1);
+        cudaMemset(sc, 0xff, (size_t)T * nb * 4);
+        ms[fast] = best_ms([&] { qsa_block_scores(pooled, q, devpos ? 0 : pos0, devpos ? dp : nullptr, T, nb, nb, sc, S); });
+        y[fast] = host(sc, (size_t)T * nb);
+    }
+    const bool ok = cudaGetLastError() == cudaSuccess && memcmp(y[0].data(), y[1].data(), y[0].size() * 4) == 0;
+    pass = pass && ok;
+    printf("QSA scores n_kv=%-6d T=%-3d %-8s old %7.3f ms  new %7.3f ms  %5.2fx  %s\n", n_kv, T, devpos ? "devpos" : "", ms[0], ms[1], ms[0] / ms[1],
+           ok ? "bit-exact" : "FAIL");
+    cudaFree(pooled); cudaFree(q); cudaFree(sc); cudaFree(dp);
 }
 
 int main() {
@@ -258,6 +279,17 @@ int main() {
         dense("Q4_K eh_proj", QT_Q4_K, 4096, 2048, T, false);
         dense("Q4_K hc_down", QT_Q4_K, 8192, 260, T, false);
     }
+    for (int T : {512, 65, 45, 9}) {
+        const char *pipe = runtime::kEnvPfQ80Pipe;
+        dense("pipe qkv_gate", QT_Q8_0, 2048, 12288, T, true, pipe);
+        dense("pipe attn_q", QT_Q8_0, 2048, 8192, T, true, pipe);
+        dense("pipe out", QT_Q8_0, 4096, 2048, T, true, pipe);
+        dense("pipe hc_down", QT_Q8_0, 8192, 260, T, true, pipe);
+        dense("pipe hc_up", QT_Q8_0, 256, 8192, T, true, pipe);
+        dense("pipe shexp gu", QT_Q8_0, 2048, 512, T, true, pipe);
+        dense("pipe shexp down", QT_Q8_0, 512, 2048, T, true, pipe);
+        dense("pipe beta_alpha", QT_Q8_0, 2048, 64, T, true, pipe);
+    }
     // Act differs by rounding only; that flips a few int8 steps when it is quantized for the down projection.
     moe("IQ3_S/Q4_K", QT_IQ3_S, QT_Q4_K, 3e-4);
     moe("IQ4_XS/Q4_K", QT_IQ4_XS, QT_Q4_K, 3e-4);
@@ -271,9 +303,12 @@ int main() {
         qsa(m == KV_INT8 ? "int8" : "k8v4", m, 1900, 300);
         qsa(m == KV_INT8 ? "int8" : "k8v4", m, 4000, 512);
     }
-    gdn(512);
-    gdn(45);
-    gdn(3);
+    for (int T : {512, 256, 45, 17, 3}) { gdn(T, runtime::kEnvPfGdnFast); gdn(T, runtime::kEnvPfGdnChunk); }
+    for (int n_kv : {2054, 4096, 32768, 131072}) {
+        for (int T : {2, 3, 4, 5, 8, 12}) qsa_scores(n_kv, T, true);
+        qsa_scores(n_kv, 300, false);
+        qsa_scores(n_kv, 512, false);
+    }
     printf("%s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
