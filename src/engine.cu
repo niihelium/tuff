@@ -2855,7 +2855,8 @@ struct LmScratch {
     static constexpr int GROUP = 8; // experts streamed and launched together
     static constexpr int MAX_TASKS_SLACK = Q4_N_EXPERTS;
     size_t stride = 0;
-    int n_groups = 0;
+    int n_groups = 0; // device ring
+    int n_stage = 0;  // pinned staging ring: kept short, pinning 96 experts would add about 80 ms to every prefill
     uint8_t *dev = nullptr, *host = nullptr;
     // Device (carved from dev)
     PfRows rows{};
@@ -2866,6 +2867,8 @@ struct LmScratch {
     int *h_top_idx = nullptr;
     uint8_t *h_meta = nullptr, *h_ring = nullptr;
     std::vector<cudaEvent_t> ev_dma, ev_done; // per ring group: upload finished / kernels finished reading
+    std::vector<cudaEvent_t> ev_stage;        // per staging group: upload has left it
+    std::vector<cudaEvent_t> ev_router;       // per Pass A sub-chunk: top-k is on the host
 
     static size_t max_tasks(int S) { return (size_t)S * Q4_K_USED / Q4_PF_MOE_TILE + MAX_TASKS_SLACK; }
     static size_t meta_bytes(int S) {
@@ -2893,10 +2896,10 @@ struct LmScratch {
         h_top_w   = reinterpret_cast<float *>(carve((size_t)S * Q4_K_USED * sizeof(float)));
         h_top_idx = reinterpret_cast<int *>(carve((size_t)S * Q4_K_USED * sizeof(int)));
         h_meta    = carve(meta_bytes(S));
-        h_ring    = carve((size_t)n_groups * GROUP * stride);
+        h_ring    = carve((size_t)n_stage * GROUP * stride);
         return off;
     }
-    bool alloc(int S, bool need_f32) {
+    bool alloc(int S, int n_sub, bool need_f32) {
         bool ok = cudaMalloc(&dev, carve_dev(S, need_f32)) == cudaSuccess &&
                   cudaMallocHost(&host, carve_host(S)) == cudaSuccess;
         ev_dma.resize(n_groups, nullptr);
@@ -2905,6 +2908,10 @@ struct LmScratch {
             ok = cudaEventCreateWithFlags(&ev_dma[g], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&ev_done[g], cudaEventDisableTiming) == cudaSuccess;
         }
+        ev_stage.resize(n_stage, nullptr);
+        for (cudaEvent_t &e : ev_stage) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+        ev_router.resize(n_sub, nullptr);
+        for (cudaEvent_t &e : ev_router) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) { (void)cudaGetLastError(); return false; }
         (void)carve_dev(S, need_f32);
         (void)carve_host(S);
@@ -2916,6 +2923,8 @@ struct LmScratch {
     ~LmScratch() {
         for (cudaEvent_t e : ev_dma) if (e) cudaEventDestroy(e);
         for (cudaEvent_t e : ev_done) if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : ev_stage) if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : ev_router) if (e) cudaEventDestroy(e);
         cudaFree(dev);
         if (host) cudaFreeHost(host);
     }
@@ -2964,7 +2973,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     LmTimer tm;
     tm.on = d.cfg.prof;
     std::vector<uint32_t> uses((size_t)Q4_TOTAL_LAYERS * Q4_N_EXPERTS, 0); // routed pairs per (layer, expert)
-    int n_chunks = 0, n_streamed = 0, n_resident = 0, ring_slots = 0;
+    const bool early = runtime::env_on(runtime::kEnvLmEarlyDma, true) && S_max > cap; // one sub-chunk: nothing to overlap
+    int n_chunks = 0, n_streamed = 0, n_early = 0, n_staged = 0, n_resident = 0, ring_slots = 0;
     const size_t free0 = vmm_query_free_vram();
     size_t released = 0;
     bool ok = false;
@@ -2984,13 +2994,16 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             lm.stride = std::max(lm.stride, (size_t)q4_align_up(ld.slot_bytes, 128));
             need_f32 |= ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
         }
-        lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, 32), 2 * GROUP, 128) / GROUP;
-        ring_slots = lm.n_groups * GROUP;
+        lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, early ? 96 : 32), 2 * GROUP, 128) / GROUP;
 
         size_t need = lm.carve_dev(S_max, need_f32) + (64ULL << 20); // keep 64 MiB free for the driver
         (void)scr.alloc(cap, d.cfg.max_ctx, &need);
         if (free0 < need) released = d.cache.release_tail_bytes(need - free0, d.stream, d.copy_stream);
-        ok = scr.alloc(cap, d.cfg.max_ctx) && lm.alloc(S_max, need_f32);
+        // The cache is at its floor and VRAM is still short: a 32-slot ring is enough to run.
+        for (const size_t avail = free0 + released; lm.n_groups > 32 / GROUP && avail < need; --lm.n_groups) need -= GROUP * lm.stride;
+        ring_slots = lm.n_groups * GROUP;
+        lm.n_stage = std::min(lm.n_groups, 32 / GROUP);
+        ok = scr.alloc(cap, d.cfg.max_ctx) && lm.alloc(S_max, (S_max + cap - 1) / cap, need_f32);
 
         const int max_batch_pairs = cap * Q4_K_USED; // PfScratch::d_moe_act rows
         struct Batch { int task0, n_tasks, pair0, n_pairs, u_end; };
@@ -3041,7 +3054,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                         (f32_gu &&
                          !cu(cudaMemcpyAsync(lm.d_x_f32 + (size_t)t0 * Q4_N_EMBD, scr.d_cur,
                                              (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice, d.stream))) ||
-                        (t0 + C >= S && !cu(cudaEventRecord(scr.ev_router, d.stream)))) break;
+                        !cu(cudaEventRecord(lm.ev_router[t0 / cap], d.stream))) break;
                     d.pf_shexp(il, scr, r, C);
                 }
                 if (d.verify_failed) break;
@@ -3050,8 +3063,40 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                         d.compute_ple_host(tokens[off + t], pos + t, lm.h_ple + (size_t)t * Q4_PLE_DIM);
                     });
                 }
+                // Experts to stream, in ring order. Group k (GROUP experts) goes to ring group k % n_groups.
+                int miss[Q4_N_EXPERTS] = {}, n_miss = 0, n_up = 0; // the first n_up are uploaded during Pass A
+                auto upload = [&](int k, int cnt_g) {
+                    const int g = k % lm.n_groups, h = n_staged++ % lm.n_stage;
+                    uint8_t *h_grp = lm.h_ring + (size_t)(h * GROUP) * lm.stride;
+                    if (!cu(cudaEventSynchronize(lm.ev_stage[h]))) return false; // the last upload has left these slots
+                    d.cpu_pool.parallel_for(cnt_g, [&](int i) {
+                        memcpy(h_grp + (size_t)i * lm.stride, d.cache.host_blob(il, miss[k * GROUP + i]), ld.slot_bytes);
+                    });
+                    // Ring slots: wait for their last kernels. Waiting on a never-recorded event is a no-op.
+                    return cu(cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0)) &&
+                           cu(cudaMemcpyAsync(lm.d_ring + (size_t)(g * GROUP) * lm.stride, h_grp, (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
+                                              cudaMemcpyHostToDevice, d.copy_stream)) &&
+                           cu(cudaEventRecord(lm.ev_stage[h], d.copy_stream)) &&
+                           cu(cudaEventRecord(lm.ev_dma[g], d.copy_stream));
+                };
+                if (early) {
+                    bool seen[Q4_N_EXPERTS] = {};
+                    for (int t0 = 0; t0 < S && !d.verify_failed; t0 += cap) {
+                        if (!cu(cudaEventSynchronize(lm.ev_router[t0 / cap]))) break;
+                        for (int i = t0 * Q4_K_USED; i < std::min(t0 + cap, S) * Q4_K_USED; ++i) {
+                            const int ex = lm.h_top_idx[i];
+                            if (ex < 0 || ex >= Q4_N_EXPERTS) { d.verify_failed = true; break; } // GPU work failed
+                            if (!seen[ex] && !d.cache.resident(il, ex)) miss[n_miss++] = ex;
+                            seen[ex] = true;
+                        }
+                        if (t0 + cap >= S) break; // Pass B can start: it issues the remaining uploads
+                        while (!d.verify_failed && n_up + GROUP <= std::min(n_miss, ring_slots) && upload(n_up / GROUP, GROUP)) n_up += GROUP;
+                    }
+                    if (d.verify_failed) break;
+                    n_early += n_up;
+                }
                 // Also proves that the previous layer's metadata upload and timer marks have completed.
-                if (!cu(cudaEventSynchronize(scr.ev_router))) break;
+                if (!cu(cudaEventSynchronize(lm.ev_router[(S - 1) / cap]))) break;
                 tm.collect();
                 tm.mark(LmTimer::PASS_A, d.stream);
 
@@ -3086,13 +3131,14 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     }
                 }
 
-                // Launch order (each part by id): hits about to lose their slot, other hits, misses.
+                // Launch order: hits about to lose their slot, other hits (both by id), misses (in ring order).
                 int order[Q4_N_EXPERTS], n_uniq = 0;
                 for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] >= 0 && evicted[e]) order[n_uniq++] = e;
                 const int n_evict = n_uniq;
                 for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] >= 0 && !evicted[e]) order[n_uniq++] = e;
                 const int n_hit = n_uniq;
-                for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] < 0) order[n_uniq++] = e;
+                if (!early) for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] < 0) miss[n_miss++] = e;
+                for (int i = 0; i < n_miss; ++i) order[n_uniq++] = miss[i];
                 n_resident += n_hit;
                 n_streamed += n_uniq - n_hit;
 
@@ -3143,8 +3189,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     p_tok[j] = i / Q4_K_USED;
                     p_w[j] = lm.h_top_w[i];
                 }
-                if (!cu(cudaMemcpyAsync(lm.d_meta, lm.h_meta, o_w + (size_t)n_pairs * sizeof(float),
-                                        cudaMemcpyHostToDevice, d.stream))) break;
+                dense_copy_pinned(lm.d_meta, lm.h_meta, o_w + (size_t)n_pairs * sizeof(float), d.stream);
+                if (!cu(cudaGetLastError())) break;
 
                 auto dev = [&](size_t o) { return lm.d_meta + o; };
                 auto launch = [&](const Batch &b) {
@@ -3165,31 +3211,22 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     return b;
                 };
                 const size_t b_evict = first_after(n_evict), b_hit = first_after(n_hit);
-                const int n_groups_l = (n_uniq - n_hit + GROUP - 1) / GROUP;
+                const int k_up = n_up / GROUP, n_late = (n_miss + GROUP - 1) / GROUP - k_up; // groups: uploaded, still to upload
                 size_t hb = 0, mb = b_hit;
                 tm.mark(LmTimer::GROUP, d.stream);
-                while (hb < (n_groups_l ? b_evict : b_hit)) launch(batches[hb++]);
+                while (hb < (n_late ? b_evict : b_hit)) launch(batches[hb++]);
                 tm.mark(LmTimer::HIT, d.stream);
 
                 for (int u0 = n_hit; u0 < n_uniq; u0 += GROUP) {
-                    const int cnt_g = std::min(GROUP, n_uniq - u0), k_g = (u0 - n_hit) / GROUP;
-                    const int s0 = (u0 - n_hit) % ring_slots, g = s0 / GROUP;
-                    // Spread the remaining hit batches over the miss groups so that uploads overlap them.
-                    const size_t h_to = b_evict + ((b_hit - b_evict) * (k_g + 1) + n_groups_l - 1) / n_groups_l;
-                    while (hb < h_to) launch(batches[hb++]);
-                    tm.mark(LmTimer::HIT, d.stream);
-                    uint8_t *h_grp = lm.h_ring + (size_t)s0 * lm.stride;
-                    if (!cu(cudaEventSynchronize(lm.ev_dma[g]))) break; // host slots: last upload has left them
-                    d.cpu_pool.parallel_for(cnt_g, [&](int i) {
-                        memcpy(h_grp + (size_t)i * lm.stride, d.cache.host_blob(il, order[u0 + i]), ld.slot_bytes);
-                    });
-                    // Ring slots: wait for their last kernels. Waiting on a never-recorded event is a no-op.
-                    if (!cu(cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0)) ||
-                        !cu(cudaMemcpyAsync(lm.d_ring + (size_t)s0 * lm.stride, h_grp,
-                                            (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
-                                            cudaMemcpyHostToDevice, d.copy_stream)) ||
-                        !cu(cudaEventRecord(lm.ev_dma[g], d.copy_stream)) ||
-                        !cu(cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0))) break;
+                    const int cnt_g = std::min(GROUP, n_uniq - u0), k = (u0 - n_hit) / GROUP, g = k % lm.n_groups;
+                    if (k >= k_up) {
+                        // Spread the remaining hit batches over the late groups so that uploads overlap them.
+                        const size_t h_to = b_evict + ((b_hit - b_evict) * (k - k_up + 1) + n_late - 1) / n_late;
+                        while (hb < h_to) launch(batches[hb++]);
+                        tm.mark(LmTimer::HIT, d.stream);
+                        if (!upload(k, cnt_g)) break;
+                    }
+                    if (!cu(cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0))) break;
                     tm.mark(LmTimer::DMA_WAIT, d.stream);
                     while (mb < batches.size() && batches[mb].u_end <= u0 + cnt_g) launch(batches[mb++]);
                     for (int u = u0; u < u0 + cnt_g; ++u) {
@@ -3252,10 +3289,10 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     }
     if (d.cfg.prof) {
         fprintf(stderr, "[leanlab] LM-Prefill: passA=%.1fms group=%.1fms hit=%.1fms dma_wait=%.1fms miss_gpu=%.1fms "
-                        "head=%.1fms reload=%.1fms (S=%d chunks=%d streamed=%d res=%d ring=%d)\n",
+                        "head=%.1fms reload=%.1fms (S=%d chunks=%d streamed=%d early=%d res=%d ring=%d)\n",
                 tm.ms[LmTimer::PASS_A], tm.ms[LmTimer::GROUP], tm.ms[LmTimer::HIT], tm.ms[LmTimer::DMA_WAIT],
                 tm.ms[LmTimer::MISS_GPU], tm.ms[LmTimer::HEAD], now_ms() - t_reload,
-                S_max, n_chunks, n_streamed, n_resident, ring_slots);
+                S_max, n_chunks, n_streamed, n_early, n_resident, ring_slots);
     }
     d.check_cuda("prefill_layer_major");
     return true;

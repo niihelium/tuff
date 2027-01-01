@@ -1651,6 +1651,11 @@ __global__ void k_dense_add_vec_if(
     }
 }
 
+__global__ void k_dense_copy16(uint4 * __restrict__ dst, const uint4 * __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 __global__ void k_dense_ring_doorbell(volatile int *d_flag, int val) {
     __threadfence_system();
     *d_flag = val;
@@ -3105,6 +3110,11 @@ void dense_argmax_margin(
         d_logits, vocab, d_blk_val, d_blk_val2, d_blk_idx);
     k_dense_argmax_margin_stage2<<<dim3(1, T), 256, 0, s>>>(
         d_blk_val, d_blk_val2, d_blk_idx, n_blk, vocab, d_best_tok, d_margin);
+}
+
+void dense_copy_pinned(void *d_dst, const void *h_src, size_t bytes, cudaStream_t s) {
+    const int n = static_cast<int>((bytes + 15) / 16);
+    if (n > 0) k_dense_copy16<<<(n + 255) / 256, 256, 0, s>>>(static_cast<uint4 *>(d_dst), static_cast<const uint4 *>(h_src), n);
 }
 
 void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s) {

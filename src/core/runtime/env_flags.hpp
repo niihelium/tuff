@@ -33,7 +33,8 @@ inline constexpr const char *kEnvPfMoeBigtile = "TUFF_PF_MOE_BIGTILE"; // defaul
 inline constexpr const char *kEnvPfQsaFast = "TUFF_PF_QSA_FAST"; // default ON (prefill attention: each K/V cell read once per 8 query heads)
 inline constexpr const char *kEnvPfGdnFast = "TUFF_PF_GDN_FAST"; // default ON (prefill GDN state scan: 4 tokens per step)
 inline constexpr const char *kEnvLmSuperChunk = "TUFF_LM_SUPER_CHUNK"; // default 4096 tokens (clamped to 512..8192)
-inline constexpr const char *kEnvLmRingSlots = "TUFF_LM_RING_SLOTS"; // default 32 experts (clamped to 16..128, multiple of 8)
+inline constexpr const char *kEnvLmRingSlots = "TUFF_LM_RING_SLOTS"; // default 96 experts with TUFF_LM_EARLY_DMA, else 32 (clamped to 16..128, multiple of 8)
+inline constexpr const char *kEnvLmEarlyDma = "TUFF_LM_EARLY_DMA"; // default ON (layer-major prefill: upload missed experts as each sub-chunk's router reveals them)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;
