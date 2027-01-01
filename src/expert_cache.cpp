@@ -59,7 +59,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                        const char *profile_path,
                        void *copy_stream,
                        bool pin_mtp_layer,
-                       const CacheSpec &spec) {
+                       const CacheSpec &spec,
+                       bool pack_pinned) {
     shutdown();
     spec_ = spec;
     opt9_ = runtime::env_on(runtime::kEnvOpt9Cache, true);
@@ -74,6 +75,7 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
     }
     hdr_ = &hdr;
     host_base_ = gpu_pack_base;
+    host_pinned_ = pack_pinned;
     budget_bytes_ = budget_bytes;
     map_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, -1);
     prof_rank_.assign(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0xffffffffu);
@@ -623,9 +625,12 @@ bool ExpertCache::admit_async(int layer, int expert_id, void *copy_stream) {
     miss_cnt_[key] = 0;
 
     const uint8_t *src = host_base_ + hdr_->layers[layer].file_offset + (size_t)expert_id * hdr_->layers[layer].slot_bytes;
-    memcpy(h_stage_[ss], src, v.bytes);
+    if (!host_pinned_) {
+        memcpy(h_stage_[ss], src, v.bytes);
+        src = h_stage_[ss];
+    }
     cudaStream_t cst = copy_stream ? (cudaStream_t)copy_stream : (cudaStream_t)0;
-    cudaMemcpyAsync(d_arena_ + v.offset, h_stage_[ss], v.bytes, cudaMemcpyHostToDevice, cst);
+    cudaMemcpyAsync(d_arena_ + v.offset, src, v.bytes, cudaMemcpyHostToDevice, cst);
     cudaEventRecord(static_cast<cudaEvent_t>(stage_ev_[ss]), cst);
     stage_armed_[ss] = true;
     stage_idx_ = (ss + 1) % STAGE_SLOTS;

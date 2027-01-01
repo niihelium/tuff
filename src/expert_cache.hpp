@@ -24,7 +24,8 @@ public:
               const char *profile_path = nullptr,
               void *copy_stream = nullptr,
               bool pin_mtp_layer = true,
-              const CacheSpec &spec = qwen4_cache_spec());
+              const CacheSpec &spec = qwen4_cache_spec(),
+              bool pack_pinned = false); // gpu_pack_base is page-locked: upload straight from it
     void shutdown();
 
     // Lookup (layer, expert_id): returns GPU base pointer of expert (GU at ptr, DN at ptr + gu_slot_bytes),
@@ -93,6 +94,7 @@ private:
 
     const ExpertsGPUHeader *hdr_ = nullptr;
     const uint8_t *host_base_ = nullptr;
+    bool host_pinned_ = false;
     CacheSpec spec_ = qwen4_cache_spec();
     VmmBuffer vmm_arena_;
     uint8_t *d_arena_ = nullptr;

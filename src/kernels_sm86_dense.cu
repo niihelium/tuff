@@ -1656,6 +1656,20 @@ __global__ void k_dense_copy16(uint4 * __restrict__ dst, const uint4 * __restric
     if (i < n) dst[i] = src[i];
 }
 
+__global__ void k_dense_gather_rows(uint4 * __restrict__ dst, const uint4 * __restrict__ src,
+                                    const int * __restrict__ rows, int w) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    if (i < w) dst[t * w + i] = src[(size_t)rows[t] * w + i];
+}
+
+__global__ void k_dense_scatter_add_rows(float * __restrict__ dst, const float * __restrict__ src,
+                                         const int * __restrict__ rows, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    if (i < n) dst[(size_t)rows[t] * n + i] += src[t * n + i];
+}
+
 __global__ void k_dense_ring_doorbell(volatile int *d_flag, int val) {
     __threadfence_system();
     *d_flag = val;
@@ -3119,6 +3133,15 @@ void dense_argmax_margin(
 void dense_copy_pinned(void *d_dst, const void *h_src, size_t bytes, cudaStream_t s) {
     const int n = static_cast<int>((bytes + 15) / 16);
     if (n > 0) k_dense_copy16<<<(n + 255) / 256, 256, 0, s>>>(static_cast<uint4 *>(d_dst), static_cast<const uint4 *>(h_src), n);
+}
+
+void dense_gather_rows(void *dst, const void *d_src, const int *rows, size_t row_bytes, int n, cudaStream_t s) {
+    const int w = static_cast<int>(row_bytes / 16);
+    if (n > 0) k_dense_gather_rows<<<dim3((w + 255) / 256, n), 256, 0, s>>>(static_cast<uint4 *>(dst), static_cast<const uint4 *>(d_src), rows, w);
+}
+
+void dense_scatter_add_rows(float *d_dst, const float *src, const int *rows, int n_embd, int n, cudaStream_t s) {
+    if (n > 0) k_dense_scatter_add_rows<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(d_dst, src, rows, n_embd);
 }
 
 void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s) {

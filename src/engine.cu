@@ -103,6 +103,7 @@ static void host_dequant_row(const uint8_t *base, uint32_t qt, int n, int64_t ro
 struct MmapFile {
     uint8_t *ptr  = nullptr;
     size_t   size = 0;
+    bool     pinned = false;
     bool open_ro(const char *path, bool hugepage = false, bool willneed = false) {
         int fd = ::open(path, O_RDONLY);
         if (fd < 0) {
@@ -120,7 +121,54 @@ struct MmapFile {
         if (willneed) madvise(ptr, size, MADV_WILLNEED);
         return true;
     }
+    // Swap the mapping for a page-locked copy in anonymous memory. On failure the file mapping stays in use.
+    bool pin_copy(const char *path, CpuMissPool &pool) {
+        size_t avail_kb = 0;
+        if (FILE *f = fopen("/proc/meminfo", "r")) {
+            char line[128];
+            while (fgets(line, sizeof(line), f) && sscanf(line, "MemAvailable: %zu", &avail_kb) != 1) {}
+            fclose(f);
+        }
+        constexpr size_t HEADROOM = 8ULL << 30, STEP = 16ULL << 20;
+        auto fail = [&](const char *why) {
+            fprintf(stderr, "[leanlab] WARNING: %s not pinned (%s; %.1f GiB available), using mmap\n",
+                    path, why, (double)avail_kb / (1 << 20));
+            return false;
+        };
+        if (avail_kb * 1024 < size + HEADROOM) return fail("needs its size + 8 GiB of free RAM");
+        const double t0 = now_ms();
+        const int fd = ::open(path, O_RDONLY);
+        if (fd < 0) return fail("open failed");
+        void *m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { ::close(fd); return fail("out of memory"); }
+        madvise(m, size, MADV_HUGEPAGE);
+        std::atomic<bool> ok{true};
+        pool.parallel_for((int)((size + STEP - 1) / STEP), [&](int i) {
+            const size_t off = (size_t)i * STEP, end = std::min(size, off + STEP);
+            for (size_t o = off; o < end && ok;) {
+                const ssize_t r = pread(fd, (uint8_t *)m + o, end - o, (off_t)o);
+                if (r > 0) o += (size_t)r;
+                else if (r == 0 || errno != EINTR) ok = false;
+            }
+            // Cached file pages would now be a second copy, pushing experts_cpu.q4p out of RAM.
+            posix_fadvise(fd, (off_t)off, (off_t)(end - off), POSIX_FADV_DONTNEED);
+        });
+        ::close(fd);
+        const double t1 = now_ms();
+        if (!ok || cudaHostRegister(m, size, cudaHostRegisterPortable) != cudaSuccess) {
+            (void)cudaGetLastError();
+            munmap(m, size);
+            return fail(ok ? "cudaHostRegister failed" : "read failed");
+        }
+        munmap(ptr, size);
+        ptr = (uint8_t *)m;
+        pinned = true;
+        fprintf(stderr, "[leanlab] %s pinned: %.1f GiB in %.0f ms (read %.0f + register %.0f)\n",
+                path, (double)size / (1ULL << 30), now_ms() - t0, t1 - t0, now_ms() - t1);
+        return true;
+    }
     void close() {
+        if (pinned) { cudaHostUnregister(ptr); pinned = false; }
         if (ptr) { munmap(ptr, size); ptr = nullptr; size = 0; }
     }
     ~MmapFile() { close(); }
@@ -940,6 +988,7 @@ LeanLabEngine::LeanLabEngine() : impl_(new Impl()) {}
 LeanLabEngine::~LeanLabEngine() { shutdown(); delete impl_; }
 
 bool LeanLabEngine::init(const EngineConfig &cfg) {
+    const double t_init = now_ms();
     shutdown();
     impl_->cfg = cfg;
     Impl &d = *impl_;
@@ -991,6 +1040,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         fprintf(stderr, "[leanlab] CpuMissPool init failed\n");
         return false;
     }
+    if (runtime::env_on(runtime::kEnvPinnedArena, false)) (void)d.f_expg.pin_copy(p_expg.c_str(), d.cpu_pool);
 
     if (!d.initialize()) return false;
     cudaEventCreate(&d.ev_t0);
@@ -1259,7 +1309,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
             (double)free_b / (1024.0 * 1024.0), cfg.reserve_mib, (double)budget / (1024.0 * 1024.0));
     if (!d.cache.init(d.expg_hdr, d.f_expg.ptr, budget,
                       cfg.profile_path.empty() ? nullptr : cfg.profile_path.c_str(),
-                      d.copy_stream, cfg.pin_mtp && cfg.use_mtp)) {
+                      d.copy_stream, cfg.pin_mtp && cfg.use_mtp, qwen4_cache_spec(), d.f_expg.pinned)) {
         return false;
     }
 
@@ -1269,6 +1319,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         fprintf(stderr, "[leanlab] Verify graph pre-capture failed\n");
         return false;
     }
+    if (cfg.prof) fprintf(stderr, "[leanlab] Engine init: %.0f ms\n", now_ms() - t_init);
     return true;
 }
 
@@ -1314,6 +1365,7 @@ void LeanLabEngine::shutdown() {
     Impl &d = *impl_;
     d.stop_ple_thread();
     if (d.stream) { cudaStreamSynchronize(d.stream); }
+    if (d.copy_stream) { cudaStreamSynchronize(d.copy_stream); } // may still read the pinned arena
     for (int i = 0; i < Impl::MTP_WARM_SLOTS; ++i) {
         if (d.ev_mtp_stage[i]) { cudaEventDestroy(d.ev_mtp_stage[i]); d.ev_mtp_stage[i] = nullptr; }
         if (d.h_mtp_stage[i]) { cudaFreeHost(d.h_mtp_stage[i]); d.h_mtp_stage[i] = nullptr; }
@@ -1787,8 +1839,11 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                 const int ex_p = uniq_miss_ex[bu];
                                 const auto &ld = d.expg_hdr.layers[il];
                                 const uint8_t *src = d.f_expg.ptr + ld.file_offset + (size_t)ex_p * ld.slot_bytes;
-                                memcpy(d.h_pcie_stage[0], src, ld.slot_bytes);
-                                cudaMemcpyAsync(d.d_pcie_scratch[0], d.h_pcie_stage[0], ld.slot_bytes,
+                                if (!d.f_expg.pinned) {
+                                    memcpy(d.h_pcie_stage[0], src, ld.slot_bytes);
+                                    src = d.h_pcie_stage[0];
+                                }
+                                cudaMemcpyAsync(d.d_pcie_scratch[0], src, ld.slot_bytes,
                                                 cudaMemcpyHostToDevice, d.copy_stream);
                                 cudaEventRecord(d.ev_pcie[0], d.copy_stream);
                                 d.h_mb->pcie_gu_ptrs[0] = d.d_pcie_scratch[0];
@@ -2856,11 +2911,13 @@ struct LmScratch {
     static constexpr int MAX_TASKS_SLACK = Q4_N_EXPERTS;
     size_t stride = 0;
     int n_groups = 0; // device ring
-    int n_stage = 0;  // pinned staging ring: kept short, pinning 96 experts would add about 80 ms to every prefill
+    int n_stage = 0;  // pinned staging ring (none when the pack itself is pinned): kept short, pinning 96 experts would add about 80 ms to every prefill
     uint8_t *dev = nullptr, *host = nullptr;
     // Device (carved from dev)
     PfRows rows{};
     float *d_x_f32 = nullptr; // only for Q4_K/Q5_K gate/up
+    bool cpu_share = false;
+    uint8_t *d_x_cpu = nullptr; // only with cpu_share: FFN input rows in the CPU kernels' format (Q8_K or FP32)
     uint8_t *d_meta = nullptr, *d_ring = nullptr;
     // Pinned host (carved from host)
     float *h_emb = nullptr, *h_ple = nullptr, *h_top_w = nullptr;
@@ -2884,6 +2941,7 @@ struct LmScratch {
         rows.inject    = reinterpret_cast<float *>(carve((size_t)S * 16 * sizeof(float)));
         rows.moe_xq8   = reinterpret_cast<MoeQ81Block *>(carve((size_t)S * (Q4_N_EMBD / 32) * sizeof(MoeQ81Block)));
         if (need_f32) d_x_f32 = reinterpret_cast<float *>(carve((size_t)S * Q4_N_EMBD * sizeof(float)));
+        if (cpu_share) d_x_cpu = carve((size_t)S * Q4_N_EMBD * sizeof(float));
         d_meta = carve(meta_bytes(S));
         d_ring = carve((size_t)n_groups * GROUP * stride);
         return off;
@@ -2932,7 +2990,7 @@ struct LmScratch {
 
 // GPU-timeline phase timer (--prof): the time between two marks is charged to the later mark's phase.
 struct LmTimer {
-    enum Phase { START, PASS_A, GROUP, HIT, DMA_WAIT, MISS_GPU, HEAD, N_PHASES };
+    enum Phase { START, PASS_A, GROUP, HIT, DMA_WAIT, MISS_GPU, CPU_WAIT, HEAD, N_PHASES };
     bool on = false;
     double ms[N_PHASES]{};
     std::vector<cudaEvent_t> pool;
@@ -2974,7 +3032,12 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     tm.on = d.cfg.prof;
     std::vector<uint32_t> uses((size_t)Q4_TOTAL_LAYERS * Q4_N_EXPERTS, 0); // routed pairs per (layer, expert)
     const bool early = runtime::env_on(runtime::kEnvLmEarlyDma, true) && S_max > cap; // one sub-chunk: nothing to overlap
-    int n_chunks = 0, n_streamed = 0, n_early = 0, n_staged = 0, n_resident = 0, ring_slots = 0;
+    // Missed experts serving at most cpu_lim tokens of a super-chunk run on the CPU: cheaper than their upload.
+    const int cpu_lim = runtime::env_on(runtime::kEnvPfCpuShare, true) && n <= runtime::env_int(runtime::kEnvPfCpuMaxPrompt, 2048)
+                            ? std::max(0, runtime::env_int(runtime::kEnvPfCpuMaxCnt, 12)) : 0;
+    const bool pinned = d.f_expg.pinned;
+    int n_chunks = 0, n_streamed = 0, n_early = 0, n_staged = 0, n_resident = 0, n_cpu = 0, ring_slots = 0;
+    double cpu_ms = 0.0;
     const size_t free0 = vmm_query_free_vram();
     size_t released = 0;
     bool ok = false;
@@ -2994,6 +3057,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             lm.stride = std::max(lm.stride, (size_t)q4_align_up(ld.slot_bytes, 128));
             need_f32 |= ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
         }
+        lm.cpu_share = cpu_lim > 0;
         lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, early ? 96 : 32), 2 * GROUP, 128) / GROUP;
 
         size_t need = lm.carve_dev(S_max, need_f32) + (64ULL << 20); // keep 64 MiB free for the driver
@@ -3002,12 +3066,14 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
         // The cache is at its floor and VRAM is still short: a 32-slot ring is enough to run.
         for (const size_t avail = free0 + released; lm.n_groups > 32 / GROUP && avail < need; --lm.n_groups) need -= GROUP * lm.stride;
         ring_slots = lm.n_groups * GROUP;
-        lm.n_stage = std::min(lm.n_groups, 32 / GROUP);
+        lm.n_stage = pinned ? 0 : std::min(lm.n_groups, 32 / GROUP);
         ok = scr.alloc(cap, d.cfg.max_ctx) && lm.alloc(S_max, (S_max + cap - 1) / cap, need_f32);
 
         const int max_batch_pairs = cap * Q4_K_USED; // PfScratch::d_moe_act rows
         struct Batch { int task0, n_tasks, pair0, n_pairs, u_end; };
         std::vector<Batch> batches;
+        std::vector<int> cpu_ids((size_t)cap * Q4_K_USED);
+        std::vector<float> cpu_w((size_t)cap * Q4_K_USED);
 
         for (int off = 0; ok && off < n; ++n_chunks) {
             const int S = chunk_at(off);
@@ -3039,6 +3105,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             for (int il = 0; il < Q4_N_LAYERS && !d.verify_failed; ++il) {
                 const LayerExpDescGPU &ld = d.expg_hdr.layers[il];
                 const bool f32_gu = ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
+                const bool cpu_f32 = d.layer_needs_q80[il]; // CPU kernels take FP32 rows here, Q8_K elsewhere
+                const size_t cpu_row = cpu_f32 ? Q4_N_EMBD * sizeof(float) : (Q4_N_EMBD / 256) * sizeof(DenseQ8KBlock);
 
                 // Pass A, sub-chunks in order so this layer's KV/GDN/QSA/PLE state advances as in the chunked path.
                 for (int t0 = 0; t0 < S; t0 += cap) {
@@ -3055,6 +3123,11 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                          !cu(cudaMemcpyAsync(lm.d_x_f32 + (size_t)t0 * Q4_N_EMBD, scr.d_cur,
                                              (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice, d.stream))) ||
                         !cu(cudaEventRecord(lm.ev_router[t0 / cap], d.stream))) break;
+                    if (cpu_lim > 0) {
+                        uint8_t *x = lm.d_x_cpu + (size_t)t0 * cpu_row;
+                        if (!cpu_f32) dense_quant_q8_K(scr.d_cur, reinterpret_cast<DenseQ8KBlock *>(x), Q4_N_EMBD, C, d.stream);
+                        else if (!cu(cudaMemcpyAsync(x, scr.d_cur, (size_t)C * cpu_row, cudaMemcpyDeviceToDevice, d.stream))) break;
+                    }
                     d.pf_shexp(il, scr, r, C);
                 }
                 if (d.verify_failed) break;
@@ -3066,28 +3139,37 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 // Experts to stream, in ring order. Group k (GROUP experts) goes to ring group k % n_groups.
                 int miss[Q4_N_EXPERTS] = {}, n_miss = 0, n_up = 0; // the first n_up are uploaded during Pass A
                 auto upload = [&](int k, int cnt_g) {
-                    const int g = k % lm.n_groups, h = n_staged++ % lm.n_stage;
+                    const int g = k % lm.n_groups;
+                    uint8_t *d_grp = lm.d_ring + (size_t)(g * GROUP) * lm.stride;
+                    // Ring slots: wait for their last kernels. Waiting on a never-recorded event is a no-op.
+                    if (!cu(cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0))) return false;
+                    if (pinned) {
+                        for (int i = 0; i < cnt_g; ++i) {
+                            if (!cu(cudaMemcpyAsync(d_grp + (size_t)i * lm.stride, d.cache.host_blob(il, miss[k * GROUP + i]), ld.slot_bytes,
+                                                    cudaMemcpyHostToDevice, d.copy_stream))) return false;
+                        }
+                        return cu(cudaEventRecord(lm.ev_dma[g], d.copy_stream));
+                    }
+                    const int h = n_staged++ % lm.n_stage;
                     uint8_t *h_grp = lm.h_ring + (size_t)(h * GROUP) * lm.stride;
                     if (!cu(cudaEventSynchronize(lm.ev_stage[h]))) return false; // the last upload has left these slots
                     d.cpu_pool.parallel_for(cnt_g, [&](int i) {
                         memcpy(h_grp + (size_t)i * lm.stride, d.cache.host_blob(il, miss[k * GROUP + i]), ld.slot_bytes);
                     });
-                    // Ring slots: wait for their last kernels. Waiting on a never-recorded event is a no-op.
-                    return cu(cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0)) &&
-                           cu(cudaMemcpyAsync(lm.d_ring + (size_t)(g * GROUP) * lm.stride, h_grp, (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
+                    return cu(cudaMemcpyAsync(d_grp, h_grp, (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
                                               cudaMemcpyHostToDevice, d.copy_stream)) &&
                            cu(cudaEventRecord(lm.ev_stage[h], d.copy_stream)) &&
                            cu(cudaEventRecord(lm.ev_dma[g], d.copy_stream));
                 };
                 if (early) {
-                    bool seen[Q4_N_EXPERTS] = {};
+                    int seen[Q4_N_EXPERTS] = {};
                     for (int t0 = 0; t0 < S && !d.verify_failed; t0 += cap) {
                         if (!cu(cudaEventSynchronize(lm.ev_router[t0 / cap]))) break;
                         for (int i = t0 * Q4_K_USED; i < std::min(t0 + cap, S) * Q4_K_USED; ++i) {
                             const int ex = lm.h_top_idx[i];
                             if (ex < 0 || ex >= Q4_N_EXPERTS) { d.verify_failed = true; break; } // GPU work failed
-                            if (!seen[ex] && !d.cache.resident(il, ex)) miss[n_miss++] = ex;
-                            seen[ex] = true;
+                            // Past cpu_lim tokens the expert can no longer go to the CPU, so its upload is never wasted.
+                            if (++seen[ex] == cpu_lim + 1 && !d.cache.resident(il, ex)) miss[n_miss++] = ex;
                         }
                         if (t0 + cap >= S) break; // Pass B can start: it issues the remaining uploads
                         while (!d.verify_failed && n_up + GROUP <= std::min(n_miss, ring_slots) && upload(n_up / GROUP, GROUP)) n_up += GROUP;
@@ -3113,6 +3195,46 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 if (d.verify_failed) break;
                 for (int e = 0; e < Q4_N_EXPERTS; ++e) uses[(size_t)il * Q4_N_EXPERTS + e] += cnt[e];
 
+                // CPU share, least used experts first. One batch per layer, at most `cap` pairs (rows of scr's host buffers).
+                bool on_cpu[Q4_N_EXPERTS] = {};
+                int low[Q4_N_EXPERTS], n_low = 0, cpu_pairs = 0, cpu_rows = 0;
+                if (!early) for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] > cpu_lim && slot[e] < 0) miss[n_miss++] = e;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && cnt[e] <= cpu_lim && slot[e] < 0) low[n_low++] = e;
+                std::stable_sort(low, low + n_low, [&](int a, int b) { return cnt[a] < cnt[b]; });
+                for (int i = 0; i < n_low; ++i) {
+                    const int e = low[i];
+                    on_cpu[e] = cpu_pairs + cnt[e] <= cap;
+                    if (on_cpu[e]) { cpu_pairs += cnt[e]; n_cpu++; }
+                    else miss[n_miss++] = e;
+                }
+                int *h_rows = scr.h_pair_tok; // pinned, otherwise unused here
+                for (int i = 0; cpu_pairs > 0 && i < n_pairs; ++i) {
+                    if (!on_cpu[lm.h_top_idx[i]]) continue;
+                    const int t = i / Q4_K_USED;
+                    if (cpu_rows == 0 || h_rows[cpu_rows - 1] != t) {
+                        std::fill_n(cpu_ids.begin() + (size_t)cpu_rows * Q4_K_USED, Q4_K_USED, -1);
+                        h_rows[cpu_rows++] = t;
+                    }
+                    const size_t j = (size_t)(cpu_rows - 1) * Q4_K_USED + i % Q4_K_USED;
+                    cpu_ids[j] = lm.h_top_idx[i];
+                    cpu_w[j] = lm.h_top_w[i];
+                }
+                if (cpu_rows > 0) {
+                    dense_gather_rows(cpu_f32 ? (void *)scr.h_cur : scr.h_cur_q8k, lm.d_x_cpu, h_rows, cpu_row, cpu_rows, d.stream);
+                    if (!cu(cudaEventRecord(scr.ev_router, d.stream))) break;
+                }
+                bool cpu_done = cpu_rows == 0;
+                auto run_cpu = [&]() {
+                    if (cpu_done) return true;
+                    cpu_done = true;
+                    if (!cu(cudaEventSynchronize(scr.ev_router))) return false;
+                    const double t0 = now_ms();
+                    d.cpu_pool.eval_misses_batch(il, cpu_f32 ? scr.h_cur : nullptr, cpu_f32 ? nullptr : scr.h_cur_q8k, cpu_rows,
+                                                 cpu_ids.data(), cpu_w.data(), scr.h_miss_out);
+                    cpu_ms += now_ms() - t0;
+                    return true;
+                };
+
                 // Streamed experts this prompt uses more than a resident one take over its slot (copied from
                 // the ring, no extra PCIe), so decode starts with a cache warmed by the prompt.
                 int victim_of[Q4_N_EXPERTS], victims[Q4_N_EXPERTS], cand[Q4_N_EXPERTS], n_vic = 0, n_cand = 0;
@@ -3121,7 +3243,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 if (d.cfg.admit_max > 0) {
                     for (int e = 0; e < Q4_N_EXPERTS; ++e) {
                         if (d.cache.resident(il, e)) victims[n_vic++] = e;
-                        else if (cnt[e]) cand[n_cand++] = e;
+                        else if (cnt[e] && !on_cpu[e]) cand[n_cand++] = e;
                     }
                     std::stable_sort(victims, victims + n_vic, [&](int a, int b) { return cnt[a] < cnt[b]; });
                     std::stable_sort(cand, cand + n_cand, [&](int a, int b) { return cnt[a] > cnt[b]; });
@@ -3137,7 +3259,6 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 const int n_evict = n_uniq;
                 for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] >= 0 && !evicted[e]) order[n_uniq++] = e;
                 const int n_hit = n_uniq;
-                if (!early) for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] < 0) miss[n_miss++] = e;
                 for (int i = 0; i < n_miss; ++i) order[n_uniq++] = miss[i];
                 n_resident += n_hit;
                 n_streamed += n_uniq - n_hit;
@@ -3185,6 +3306,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     break;
                 }
                 for (int i = 0; i < n_pairs; ++i) {
+                    if (on_cpu[lm.h_top_idx[i]]) continue;
                     const int j = fill[lm.h_top_idx[i]]++;
                     p_tok[j] = i / Q4_K_USED;
                     p_w[j] = lm.h_top_w[i];
@@ -3224,6 +3346,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                         const size_t h_to = b_evict + ((b_hit - b_evict) * (k - k_up + 1) + n_late - 1) / n_late;
                         while (hb < h_to) launch(batches[hb++]);
                         tm.mark(LmTimer::HIT, d.stream);
+                        // Rather than wait for a staging slot, do the CPU share now.
+                        if (!pinned && cudaEventQuery(lm.ev_stage[n_staged % lm.n_stage]) == cudaErrorNotReady && !run_cpu()) break;
                         if (!upload(k, cnt_g)) break;
                     }
                     if (!cu(cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0))) break;
@@ -3241,6 +3365,12 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     }
                     if (d.verify_failed || !cu(cudaEventRecord(lm.ev_done[g], d.stream))) break;
                     tm.mark(LmTimer::MISS_GPU, d.stream);
+                }
+                if (d.verify_failed || !run_cpu()) break;
+                if (cpu_rows > 0) { // always added last, so the sum does not depend on timing
+                    tm.mark(LmTimer::CPU_WAIT, d.stream);
+                    dense_scatter_add_rows(lm.rows.block_out, scr.h_miss_out, h_rows, Q4_N_EMBD, cpu_rows, d.stream);
+                    if (!cu(cudaGetLastError())) break;
                 }
             }
 
@@ -3289,10 +3419,10 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     }
     if (d.cfg.prof) {
         fprintf(stderr, "[leanlab] LM-Prefill: passA=%.1fms group=%.1fms hit=%.1fms dma_wait=%.1fms miss_gpu=%.1fms "
-                        "head=%.1fms reload=%.1fms (S=%d chunks=%d streamed=%d early=%d res=%d ring=%d)\n",
+                        "cpu_wait=%.1fms head=%.1fms reload=%.1fms (S=%d chunks=%d streamed=%d early=%d res=%d ring=%d cpu=%d in %.1fms)\n",
                 tm.ms[LmTimer::PASS_A], tm.ms[LmTimer::GROUP], tm.ms[LmTimer::HIT], tm.ms[LmTimer::DMA_WAIT],
-                tm.ms[LmTimer::MISS_GPU], tm.ms[LmTimer::HEAD], now_ms() - t_reload,
-                S_max, n_chunks, n_streamed, n_early, n_resident, ring_slots);
+                tm.ms[LmTimer::MISS_GPU], tm.ms[LmTimer::CPU_WAIT], tm.ms[LmTimer::HEAD], now_ms() - t_reload,
+                S_max, n_chunks, n_streamed, n_early, n_resident, ring_slots, n_cpu, cpu_ms);
     }
     d.check_cuda("prefill_layer_major");
     return true;
