@@ -51,6 +51,7 @@ public:
 
     int total_slots() const { return active_slots_; }
     int max_slots() const { return (int)slots_.size(); }
+    static int mtp_slot_quota(); // TUFF_MTP_SLOT_QUOTA
     bool mtp_pinned() const { return mtp_pinned_; }
     const uint8_t *const *mtp_gu_table_dev() const { return d_mtp_gu_table_; }
     const uint8_t *const *mtp_dn_table_dev() const { return d_mtp_dn_table_; }

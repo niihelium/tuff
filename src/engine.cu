@@ -447,7 +447,15 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
     int           pending_match_len = 0;
     float         pending_margins[Q4_MTP_MAX_T]{};
     double        pending_draft_ms = 0.0;
-    int           last_mtp_pos = -1;
+    bool          mtp_catchup_on = false; // TUFF_MTP_CATCHUP
+    int           mtp_cells = 0;     // MTP K/V cells [0, mtp_cells) written from verified hidden states
+    int           mtp_gap_cells = 0; // cells below a draft position left unwritten or drafted-state only (0 with catch-up)
+    void note_mtp_write(int pos0, int n) {
+        mtp_gap_cells += std::max(0, pos0 - mtp_cells);
+        mtp_cells = pos0 + n;
+    }
+    bool          verify_failed = false; // sticky until reset()/prefill()
+    bool          cache_touch = true;    // false while precapturing: keep LFRU counters untouched
 
     // Per-(il, T) CUDA graphs for GDN pre-router (!L.is_attn) and shared expert (all trunk layers)
     runtime::GraphHandle g_pre[Q4_N_LAYERS][Q4_MAX_VERIFY_T + 1]{};
@@ -636,11 +644,13 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
 
     bool ensure_kv_pos(int max_pos) {
         if (max_pos < 0) return true;
+        if (max_pos > cfg.max_ctx) return false;
+        const int rows = std::min(max_pos + 16, cfg.max_ctx); // 16 spare rows, within the reservation
         const size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
         const size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
         const size_t ix_blk_bytes = (size_t)Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float);
-        const size_t need_k = (size_t)(max_pos + 16) * kv_k_row;
-        const size_t need_v = (size_t)(max_pos + 16) * kv_v_row;
+        const size_t need_k = (size_t)rows * kv_k_row;
+        const size_t need_v = (size_t)rows * kv_v_row;
         const size_t need_ix = (size_t)((max_pos + 16 + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK) * ix_blk_bytes;
 
         // Fast path: check if all VMM arenas already cover need_k / need_v / need_ix (zero driver calls!).
@@ -749,6 +759,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     if (d.cfg.pf_chunk > Q4_PF_MAX_CHUNK) d.cfg.pf_chunk = Q4_PF_MAX_CHUNK;
     d.last_cuda_err = cudaSuccess;
     d.policy.reset_stats();
+    d.mtp_catchup_on = d.cfg.use_mtp && runtime::env_on(runtime::kEnvMtpCatchup, false);
     uint32_t sizes_mask = 0u;
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
         if (sz <= d.cfg.lookup_max_t) sizes_mask |= (1u << sz);
@@ -1058,7 +1069,48 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
 
     reset();
     d.start_ple_thread();
+    if (runtime::env_on(runtime::kEnvPrecapture, true) && !precapture_verify()) {
+        fprintf(stderr, "[leanlab] Verify graph pre-capture failed\n");
+        return false;
+    }
     return true;
+}
+
+// Capture every greedy verify width the drafters can request, so no request pays for it.
+bool LeanLabEngine::precapture_verify() {
+    Impl &d = *impl_;
+    if (!d.cfg.use_graph || !d.cfg.use_doorbell) return true;
+    const double t0 = now_ms();
+    const size_t free0 = vmm_query_free_vram();
+    const EngineConfig saved = d.cfg;
+    d.cfg.record_profile = false;
+    d.cfg.admit_max = 0;
+    d.cache_touch = false;
+
+    const int max_t = d.cfg.use_lookup ? d.cfg.lookup_max_t : (d.cfg.use_mtp ? d.cfg.spec_depth + 1 : 1);
+    int32_t toks[Q4_MAX_VERIFY_T], am[Q4_MAX_VERIFY_T];
+    for (int t = 0; t < Q4_MAX_VERIFY_T; ++t) toks[t] = 1000 + t;
+    int n_graphs = 0;
+    bool ok = true;
+    for (int T = 1; T <= max_t && ok; ++T) {
+        if (!d.policy.allowed(T)) continue;
+        // First pass runs eagerly (lazy kernel setup), second captures.
+        for (int pass = 0; pass < 2 && ok; ++pass) ok = forward_verify(toks, T, 0, am, nullptr, nullptr);
+        n_graphs += d.g_verify_head[T] ? 1 : 0;
+    }
+    if (ok && d.cfg.use_mtp) {
+        int32_t draft[1];
+        for (int pass = 0; pass < 2; ++pass) (void)mtp_draft(toks[1], 0, 0, draft, 1, nullptr);
+        if (d.mtp_catchup_on) ok = mtp_catchup(0, toks + 1, 1);
+    }
+    d.cfg = saved;
+    d.cache_touch = true;
+    reset();
+    reset_stats();
+    d.check_cuda("precapture_verify");
+    fprintf(stderr, "[leanlab] Pre-captured %d verify graphs in %.0f ms (%.1f MiB VRAM)\n", n_graphs, now_ms() - t0,
+            ((double)free0 - (double)vmm_query_free_vram()) / (1024.0 * 1024.0));
+    return ok && d.last_cuda_err == cudaSuccess;
 }
 
 void LeanLabEngine::shutdown() {
@@ -1197,7 +1249,8 @@ void LeanLabEngine::reset() {
     d.pending_is_lookup = false;
     d.pending_match_len = 0;
     d.pending_draft_ms = 0.0;
-    d.last_mtp_pos = -1;
+    d.mtp_cells = 0;
+    d.verify_failed = false;
 }
 
 void LeanLabEngine::clear_pending() {
@@ -1466,7 +1519,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                         for (int k = 0; k < Q4_K_USED; ++k) {
                             int ex = d.h_mb->top_idx[t * Q4_K_USED + k];
                             float w = d.h_mb->top_w[t * Q4_K_USED + k];
-                            int si = d.cache.lookup_slot(il, ex, true);
+                            int si = d.cache.lookup_slot(il, ex, d.cache_touch);
                             if (si >= 0) {
                                 int found = -1;
                                 for (int u = 0; u < n_uniq_hits; ++u) {
@@ -1646,7 +1699,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                     d.check_cuda("forward_verify_graph_head");
                 }
                 d.check_cuda("forward_verify_graph");
-                return true;
+                return d.last_cuda_err == cudaSuccess;
             }
         }
     }
@@ -1813,7 +1866,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
             for (int k = 0; k < Q4_K_USED; ++k) {
                 int ex = d.h_top_idx[t * Q4_K_USED + k];
                 float w = d.h_top_w[t * Q4_K_USED + k];
-                int si = d.cache.lookup_slot(il, ex, true);
+                int si = d.cache.lookup_slot(il, ex, d.cache_touch);
                 if (si >= 0) {
                     int found = -1;
                     for (int u = 0; u < n_uniq_hits; ++u) {
@@ -1973,6 +2026,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
     int32_t cur_tok = last_token;
     int cur_pos = pos;
     if (!d.ensure_kv_pos(cur_pos + max_depth + 2)) return 0;
+    d.note_mtp_write(pos, 1);
     if (d.cfg.admit_max > 0) d.cache.wait_admits(d.stream);
     int hnorm_full = (L.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
 
@@ -2108,11 +2162,10 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
             if (n_draft < Q4_MTP_MAX_T) d.pending_margins[n_draft] = margin;
             n_draft++;
             cur_pos++;
-            d.last_mtp_pos = cur_pos - 1;
 
             if (d.cfg.mtp_margin_tau > 0.0f) {
                 if (margin < d.cfg.mtp_margin_tau) break;
-            } else if (d.cfg.use_lookup) {
+            } else {
                 if (!d.policy.keep_mtp_draft(cst, step, margin, max_depth + 1)) {
                     n_draft = cst.kept;
                     break;
@@ -2123,6 +2176,11 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
         return n_draft;
     }
 
+    // Misses are admitted after the chain: a later step must not hit a slot whose copy is in flight.
+    const bool admit_mtp = d.cfg.admit_max > 0 && ExpertCache::mtp_slot_quota() > 0;
+    int   miss_ex[(Q4_MTP_MAX_T - 1) * Q4_K_USED];
+    float miss_ex_w[(Q4_MTP_MAX_T - 1) * Q4_K_USED];
+    int   n_miss_ex = 0;
     for (int step = 0; step < max_depth; ++step) {
         host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
                          d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, cur_tok, d.h_emb);
@@ -2182,7 +2240,7 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
         int miss_ids[Q4_K_USED]; float miss_w[Q4_K_USED]; int n_miss = 0, n_hits = 0;
         for (int k = 0; k < Q4_K_USED; ++k) {
             int ex = d.h_top_idx[k]; float w = d.h_top_w[k];
-            int si = d.cache.lookup_slot(Q4_MTP_LAYER, ex, true);
+            int si = d.cache.lookup_slot(Q4_MTP_LAYER, ex, d.cache_touch);
             if (si >= 0) {
                 d.h_gu_ptrs[n_hits] = d.cache.slot_gu(si);
                 d.h_dn_ptrs[n_hits] = d.cache.slot_dn(si, Q4_MTP_LAYER);
@@ -2192,6 +2250,11 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
                 miss_ids[k] = -1; miss_w[k] = 0.0f;
             } else {
                 miss_ids[k] = ex; miss_w[k] = w; n_miss++;
+                if (admit_mtp) {
+                    const int u = (int)(std::find(miss_ex, miss_ex + n_miss_ex, ex) - miss_ex);
+                    if (u == n_miss_ex) { miss_ex[n_miss_ex] = ex; miss_ex_w[n_miss_ex++] = 0.0f; }
+                    miss_ex_w[u] += w;
+                }
             }
         }
         if (n_hits > 0) {
@@ -2237,14 +2300,67 @@ int LeanLabEngine::mtp_draft(int32_t last_token, int pos, int res_idx,
         draft_out[n_draft++] = cur_tok;
         cur_pos++;
         prev_res_ptr = d.d_mtp_res_hc;
-        if (d.cfg.mtp_margin_tau > 0.0f) {
-            margin = d.h_margin[0];
-            if (margin < d.cfg.mtp_margin_tau) break;
-        }
+        if (d.cfg.mtp_margin_tau > 0.0f) margin = d.h_margin[0];
+        d.pending_margins[n_draft - 1] = margin;
+        if (d.cfg.mtp_margin_tau > 0.0f && margin < d.cfg.mtp_margin_tau) break;
+    }
+    for (int a = 0; a < d.cfg.admit_max && a < n_miss_ex; ++a) {
+        const int u = (int)(std::max_element(miss_ex_w, miss_ex_w + n_miss_ex) - miss_ex_w);
+        miss_ex_w[u] = -1.0f;
+        (void)d.cache.admit_async(Q4_MTP_LAYER, miss_ex[u], d.copy_stream);
     }
     if (p1_out) *p1_out = 1.0f;
     d.check_cuda("mtp_draft");
     return n_draft;
+}
+
+// K/V-only MTP pass over cells pos0..pos0+T-1, from the verified hidden states in d_res_hc rows 0..T-1.
+// next_tokens[t] is the token at pos0 + t + 1. Call after commit_verify, before drafting.
+bool LeanLabEngine::mtp_catchup(int pos0, const int32_t *next_tokens, int T) {
+    Impl &d = *impl_;
+    if (T <= 0) return true;
+    if (!d.ensure_kv_pos(pos0 + T)) return false;
+    d.note_mtp_write(pos0, T);
+    const LayerWeights &ML = d.layers[Q4_MTP_LAYER];
+    const int hnorm_full = (ML.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
+    const int slot = d.mtp_stage_slot;
+    d.mtp_stage_slot = (slot + 1) % Impl::MTP_WARM_SLOTS;
+    if (d.mtp_stage_pending[slot]) {
+        cudaEventSynchronize(d.ev_mtp_stage[slot]);
+    }
+    float *h_stage = d.h_mtp_stage[slot];
+    for (int t = 0; t < T; ++t) {
+        const int32_t next_tok = next_tokens[t];
+        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
+                         d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
+                         h_stage + (size_t)t * Q4_N_EMBD);
+    }
+    cudaMemcpyAsync(d.d_emb, h_stage, (size_t)T * Q4_N_EMBD * sizeof(float),
+                    cudaMemcpyHostToDevice, d.stream);
+    cudaEventRecord(d.ev_mtp_stage[slot], d.stream);
+    d.mtp_stage_pending[slot] = true;
+    dense_mtp_build_eh_batch(d.d_emb, (const float *)ML.nextn_enorm.dev,
+                             d.d_res_hc,
+                             (const float *)ML.nextn_hnorm.dev, hnorm_full,
+                             d.d_mtp_warm_eh_in, T, d.stream);
+    dense_quant_q8_1(d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8, 2 * Q4_N_EMBD, T * Q4_HC, d.stream);
+    dense_gemv(ML.nextn_eh_proj, d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8,
+               d.d_mtp_warm_res_hc, T * Q4_HC, d.stream);
+    dense_hc_mix(d.d_mtp_warm_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
+                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject,
+                 1, T, d.stream, d.d_xq8);
+    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
+    dense_gemv(ML.attn_k, d.d_cur, d.d_xq8, d.d_kcur, T, d.stream);
+    dense_gemv(ML.attn_v, d.d_cur, d.d_xq8, d.d_vcur, T, d.stream);
+    attn_prep_rope_kv_only(d.d_kcur, d.d_vcur,
+                           (const float *)ML.attn_k_norm.dev,
+                           d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
+                           d.cfg.kv_mode, pos0, T, Q4_MTP_LAYER, d.stream);
+    qsa_indexer_append_only(d.d_cur, ML.ix_k_proj,
+                            (const float *)ML.ix_k_norm.dev,
+                            d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
+                            d.d_ix_scores, pos0, T, d.stream);
+    return true;
 }
 
 int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, StepStats *st) {
@@ -2294,15 +2410,21 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
     if ((!d.cfg.use_mtp && !d.cfg.use_lookup) || d.pending_n <= 0 || d.pending_pos != pos) {
         int32_t am[1] = {0};
         double t0 = now_ms();
-        forward_verify(&curr_token, 1, pos, am, nullptr, nullptr);
+        if (!forward_verify(&curr_token, 1, pos, am, nullptr, nullptr)) {
+            d.check_cuda("spec_step_forward");
+            clear_pending();
+            d.verify_failed = true;
+            return 0;
+        }
         double t1 = now_ms();
         commit_verify(1, pos, &curr_token);
         double t2 = now_ms();
         emitted_out[0] = am[0];
         double draft_ms = 0.0;
+        if (d.mtp_catchup_on) (void)mtp_catchup(pos, am, 1);
         choose_next_draft(am[0], pos, 0, draft_ms);
         d.pending_draft_ms = draft_ms;
-        if (d.cfg.use_lookup) d.policy.observe_verify_cost(1, t1 - t0);
+        d.policy.observe_verify_cost(1, t1 - t0);
         if (st) {
             st->tokens_emitted = 1;
             st->ms_verify += (t1 - t0);
@@ -2328,7 +2450,12 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
     for (int i = 0; i < Q4_MTP_MAX_T; ++i) used_margins[i] = d.pending_margins[i];
 
     double t0 = now_ms();
-    forward_verify(toks, T, pos, am, nullptr, nullptr);
+    if (!forward_verify(toks, T, pos, am, nullptr, nullptr)) {
+        d.check_cuda("spec_step_forward");
+        clear_pending();
+        d.verify_failed = true;
+        return 0;
+    }
     double t1 = now_ms();
 
     int acc = 0;
@@ -2339,16 +2466,15 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
 
     for (int i = 0; i <= acc; ++i) emitted_out[i] = am[i];
     double draft_ms = 0.0;
+    if (d.mtp_catchup_on) (void)mtp_catchup(pos, am, 1 + acc);
     choose_next_draft(am[acc], pos + acc, acc, draft_ms);
     d.pending_draft_ms = draft_ms;
 
-    if (d.cfg.use_lookup) {
-        double vms = t1 - t0, cms = t2 - t1;
-        if (was_lookup) {
-            d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
-        } else {
-            d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
-        }
+    const double vms = t1 - t0, cms = t2 - t1;
+    if (was_lookup) {
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+    } else {
+        d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
     }
     if (st) {
         st->tokens_emitted = 1 + acc;
@@ -2424,6 +2550,8 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
         double t0 = now_ms();
         if (!forward_verify(&curr_token, 1, pos, nullptr, logits_buf, nullptr)) {
             d.check_cuda("spec_step_sampled_forward_t1");
+            clear_pending();
+            d.verify_failed = true;
             return 0;
         }
         double t1 = now_ms();
@@ -2434,9 +2562,10 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
         double t2 = now_ms();
         emitted_out[0] = chosen;
         double draft_ms = 0.0;
+        if (d.mtp_catchup_on) (void)mtp_catchup(pos, emitted_out, 1);
         choose_next_draft(emitted_out[0], pos, 0, draft_ms);
         d.pending_draft_ms = draft_ms;
-        if (d.cfg.use_lookup) d.policy.observe_verify_cost(1, t1 - t0);
+        d.policy.observe_verify_cost(1, t1 - t0);
         if (st) {
             st->tokens_emitted = 1;
             st->ms_verify += (t1 - t0);
@@ -2464,6 +2593,8 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
     double t0 = now_ms();
     if (!forward_verify(toks, T, pos, nullptr, logits_buf, nullptr)) {
         d.check_cuda("spec_step_sampled_forward");
+        clear_pending();
+        d.verify_failed = true;
         return 0;
     }
     double t1 = now_ms();
@@ -2489,16 +2620,15 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
 
     for (int i = 0; i <= acc; ++i) emitted_out[i] = chosen[i];
     double draft_ms = 0.0;
+    if (d.mtp_catchup_on) (void)mtp_catchup(pos, emitted_out, 1 + acc);
     choose_next_draft(emitted_out[acc], pos + acc, acc, draft_ms);
     d.pending_draft_ms = draft_ms;
 
-    if (d.cfg.use_lookup) {
-        double vms = t1 - t0, cms = t2 - t1;
-        if (was_lookup) {
-            d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
-        } else {
-            d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
-        }
+    const double vms = t1 - t0, cms = t2 - t1;
+    if (was_lookup) {
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+    } else {
+        d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
     }
     if (st) {
         st->tokens_emitted = 1 + acc;
@@ -2530,6 +2660,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     int hnorm_full = (ML.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
     int32_t last_am = 0;
     if (n <= 0) return 0;
+    d.verify_failed = false;
 
     // Legacy T<=12 forward_verify loop, used as a safe fallback if we cannot
     // allocate the chunked-prefill scratch inside the VRAM reserve region.
@@ -2542,54 +2673,18 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
             int32_t *am_ptr = (off + T < n) ? nullptr : am;
             if (!forward_verify(tokens + off, T, pos0 + off, am_ptr, nullptr, nullptr)) {
                 d.check_cuda("prefill_forward");
+                d.verify_failed = true;
                 return legacy_last;
             }
             commit_verify(T, pos0 + off, tokens + off);
             if (d.cfg.use_mtp) {
-                const int T_mtp = (off + T < n) ? T : (T - 1);
-                if (T_mtp > 0) {
-                    const int p0 = pos0 + off;
-                    if (!d.ensure_kv_pos(p0 + T_mtp + 1)) {
-                        d.check_cuda("prefill_kv_oom");
-                        return legacy_last;
-                    }
-                    const int slot = d.mtp_stage_slot;
-                    d.mtp_stage_slot = (slot + 1) % Impl::MTP_WARM_SLOTS;
-                    if (d.mtp_stage_pending[slot]) {
-                        cudaEventSynchronize(d.ev_mtp_stage[slot]);
-                    }
-                    float *h_stage = d.h_mtp_stage[slot];
-                    for (int t = 0; t < T_mtp; ++t) {
-                        const int32_t next_tok = tokens[off + t + 1];
-                        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
-                                         d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
-                                         h_stage + (size_t)t * Q4_N_EMBD);
-                    }
-                    cudaMemcpyAsync(d.d_emb, h_stage, (size_t)T_mtp * Q4_N_EMBD * sizeof(float),
-                                    cudaMemcpyHostToDevice, d.stream);
-                    cudaEventRecord(d.ev_mtp_stage[slot], d.stream);
-                    d.mtp_stage_pending[slot] = true;
-                    dense_mtp_build_eh_batch(d.d_emb, (const float *)ML.nextn_enorm.dev,
-                                             d.d_res_hc,
-                                             (const float *)ML.nextn_hnorm.dev, hnorm_full,
-                                             d.d_mtp_warm_eh_in, T_mtp, d.stream);
-                    dense_quant_q8_1(d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8, 2 * Q4_N_EMBD, T_mtp * Q4_HC, d.stream);
-                    dense_gemv(ML.nextn_eh_proj, d.d_mtp_warm_eh_in, d.d_mtp_warm_xq8,
-                               d.d_mtp_warm_res_hc, T_mtp * Q4_HC, d.stream);
-                    dense_hc_mix(d.d_mtp_warm_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
-                                 d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject,
-                                 1, T_mtp, d.stream, d.d_xq8);
-                    dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T_mtp, d.stream);
-                    dense_gemv(ML.attn_k, d.d_cur, d.d_xq8, d.d_kcur, T_mtp, d.stream);
-                    dense_gemv(ML.attn_v, d.d_cur, d.d_xq8, d.d_vcur, T_mtp, d.stream);
-                    attn_prep_rope_kv_only(d.d_kcur, d.d_vcur,
-                                           (const float *)ML.attn_k_norm.dev,
-                                           d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
-                                           d.cfg.kv_mode, p0, T_mtp, Q4_MTP_LAYER, d.stream);
-                    qsa_indexer_append_only(d.d_cur, ML.ix_k_proj,
-                                            (const float *)ML.ix_k_norm.dev,
-                                            d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
-                                            d.d_ix_scores, p0, T_mtp, d.stream);
+                // The last prompt cell pairs with the first generated token.
+                const bool last = (off + T >= n);
+                int32_t next[Q4_MAX_VERIFY_T];
+                for (int t = 0; t < T; ++t) next[t] = (off + t + 1 < n) ? tokens[off + t + 1] : am[t];
+                if (!mtp_catchup(pos0 + off, next, (last && !d.mtp_catchup_on) ? T - 1 : T)) {
+                    d.check_cuda("prefill_kv_oom");
+                    return legacy_last;
                 }
             }
             if (am_ptr) legacy_last = am[T - 1];
@@ -2784,7 +2879,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                 for (int k = 0; k < Q4_K_USED; ++k) {
                     const int ex = scr.h_top_idx[rb + k];
                     const float w = scr.h_top_w[rb + k];
-                    const int si = d.cache.lookup_slot(il, ex, true);
+                    const int si = d.cache.lookup_slot(il, ex, d.cache_touch);
                     if (si >= 0) {
                         int u = scr.h_hit_map[ex];
                         if (u < 0) {
@@ -2949,10 +3044,12 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
 
         // MTP blk.40 warm-up over prompt positions off..off+T_mtp-1.
         if (d.cfg.use_mtp) {
-            const int T_mtp = is_last_chunk ? (C - 1) : C;
+            // The last prompt cell pairs with the first generated token (last_am, known by now).
+            const int T_mtp = (is_last_chunk && !d.mtp_catchup_on) ? (C - 1) : C;
             if (T_mtp > 0) {
+                d.note_mtp_write(pos0 + off, T_mtp);
                 for (int t = 0; t < T_mtp; ++t) {
-                    const int32_t next_tok = tokens[off + t + 1];
+                    const int32_t next_tok = (off + t + 1 < n) ? tokens[off + t + 1] : last_am;
                     host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
                                      d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
                                      scr.h_emb + (size_t)t * Q4_N_EMBD);
@@ -2998,13 +3095,17 @@ int LeanLabEngine::cache_slots() const { return impl_->cache.total_slots(); }
 uint64_t LeanLabEngine::cache_hits() const { return impl_->cache.hits(); }
 uint64_t LeanLabEngine::cache_misses() const { return impl_->cache.misses(); }
 bool LeanLabEngine::mtp_pinned() const { return impl_->cache.mtp_pinned(); }
-std::string LeanLabEngine::policy_summary() const { return impl_->policy.summary(); }
+std::string LeanLabEngine::policy_summary() const {
+    return impl_->policy.summary() + " mtp_gap=" + std::to_string(impl_->mtp_gap_cells);
+}
+bool LeanLabEngine::verify_failed() const { return impl_->verify_failed; }
 bool LeanLabEngine::has_cuda_error() const { return impl_->last_cuda_err != cudaSuccess; }
 std::string LeanLabEngine::last_cuda_error() const {
     return impl_->last_cuda_err == cudaSuccess ? "" : cudaGetErrorString(impl_->last_cuda_err);
 }
 void LeanLabEngine::reset_stats() {
     impl_->cache.reset_stats();
+    impl_->mtp_gap_cells = 0;
     impl_->prof_ple_ms = impl_->prof_rw_ms = impl_->prof_cpu_ms = impl_->prof_gpu_sub_ms = impl_->prof_commit_ms = 0.0;
     impl_->prof_gpu_pre_ms = impl_->prof_gpu_moe_ms = impl_->prof_gpu_head_ms = 0.0;
     impl_->prof_calls = 0;

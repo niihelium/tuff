@@ -125,9 +125,15 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 std::vector<uint8_t> raw((size_t)fsz);
                 size_t got = fread(raw.data(), 1, (size_t)fsz, fp);
                 std::vector<uint8_t> seen(static_cast<size_t>(spec_.n_total_layers) * spec_.n_experts, 0);
-                if (got >= 24 && memcmp(raw.data(), "STRP", 4) == 0) {
-                    uint32_t hdr_u32[6];
-                    memcpy(hdr_u32, raw.data(), 24);
+                uint32_t hdr_u32[6];
+                memcpy(hdr_u32, raw.data(), 24);
+                const bool is_strp = got >= 24 && memcmp(raw.data(), "STRP", 4) == 0;
+                if (is_strp && (hdr_u32[1] != 1 || hdr_u32[3] != (uint32_t)spec_.n_experts ||
+                                (hdr_u32[2] != (uint32_t)spec_.n_moe_layers &&
+                                 hdr_u32[2] != (uint32_t)spec_.n_total_layers))) {
+                    fprintf(stderr, "[leanlab cache] WARNING: ignoring profile %s: v%u %ux%u does not match pack %dx%d\n",
+                            profile_path, hdr_u32[1], hdr_u32[2], hdr_u32[3], spec_.n_moe_layers, spec_.n_experts);
+                } else if (is_strp) {
                     uint32_t n_ranked = hdr_u32[5];
                     size_t max_pairs = (got - 24) / 4;
                     uint32_t n_pairs = (n_ranked > max_pairs) ? (uint32_t)max_pairs : n_ranked;
@@ -199,6 +205,8 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 }
             }
             fclose(fp);
+        } else {
+            fprintf(stderr, "[leanlab cache] WARNING: cannot open profile %s\n", profile_path);
         }
     }
     if (opt9_) {
@@ -303,6 +311,12 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
             };
             size_t sim_cursor = cursor;
             bool rank_complete = true;
+            // Profiles rank trunk layers only, so the unpinned MTP layer needs an explicit share.
+            if (!mtp_pinned_ && hdr.layers[spec_.mtp_layer_idx].slot_bytes > 0) {
+                const int l = spec_.mtp_layer_idx;
+                target_slots[l] = std::clamp(mtp_slot_quota(), 0, spec_.n_experts);
+                sim_cursor += (size_t)target_slots[l] * stride_of(l);
+            }
             for (const auto &pr : ranked) {
                 int l = pr.first;
                 if (l < 0 || l >= n_alloc_layers) continue;
@@ -468,6 +482,10 @@ bool ExpertCache::init(const ExpertsGPUHeader &hdr,
                 (int)slots_.size(), (double)used_bytes_ / (1024.0 * 1024.0), avg_mib, ranked.size(), preloaded);
     }
     return true;
+}
+
+int ExpertCache::mtp_slot_quota() {
+    return runtime::env_int(runtime::kEnvMtpSlotQuota, 0);
 }
 
 int ExpertCache::lookup_slot(int layer, int expert_id, bool touch) {

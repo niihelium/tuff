@@ -3,7 +3,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -59,8 +58,7 @@ int main(int argc, char **argv) {
         else if (a == "--doorbell-sleep" && i + 1 < argc) cfg.doorbell_sleep_ns = atoi(argv[++i]);
         else if (a == "--pcie-miss" && i + 1 < argc) cfg.pcie_miss_min = atoi(argv[++i]);
         else if (a == "--spec" && i + 1 < argc) {
-            cfg.spec_depth = atoi(argv[++i]);
-            cfg.use_mtp = (cfg.spec_depth > 0);
+            leanlab::set_spec_depth(cfg, atoi(argv[++i]));
         } else if (a == "--mtp-vocab" && i + 1 < argc) {
             cfg.mtp_vocab = atoi(argv[++i]);
         } else if (a == "--mtp-margin" && i + 1 < argc) {
@@ -82,12 +80,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    const std::string pack_profile = cfg.pack_dir + "/expert-profile.bin";
-    std::error_code ec;
-    if (!profile_given && std::filesystem::is_regular_file(pack_profile, ec)) {
-        cfg.profile_path = pack_profile;
-        fprintf(stderr, "[leanlab] Using pack profile %s\n", pack_profile.c_str());
-    }
+    if (!profile_given) leanlab::use_pack_profile(cfg);
 
     leanlab::LeanLabEngine eng;
     if (!eng.init(cfg)) {
@@ -99,6 +92,18 @@ int main(int argc, char **argv) {
         if (!cfg.record_profile) return true;
         if (!eng.save_profile(record_path.c_str())) return false;
         fprintf(stderr, "[leanlab] Saved expert profile %s\n", record_path.c_str());
+        return true;
+    };
+
+    auto prompt_fits = [&](const std::vector<int32_t> &p) {
+        if (!p.empty() && leanlab::has_ctx_room(cfg, (int)p.size())) return true;
+        fprintf(stderr, "[leanlab] Prompt of %zu tokens does not fit -c %d\n", p.size(), cfg.max_ctx);
+        return false;
+    };
+    auto run_failed = [&](const char *where) {
+        if (!eng.has_cuda_error() && !eng.verify_failed()) return false;
+        fprintf(stderr, "[leanlab] FATAL: %s failed: %s\n", where,
+                eng.has_cuda_error() ? eng.last_cuda_error().c_str() : "verify error");
         return true;
     };
 
@@ -114,12 +119,18 @@ int main(int argc, char **argv) {
             suite.emplace_back(line.substr(0, bar), parse_csv_ints(line.c_str() + bar + 1));
         }
         if (suite.empty()) return 1;
+        for (auto &it : suite) if (!prompt_fits(it.second)) return 1;
         // Single warmup matching Strata --serve (16 tokens on suite[0])
         {
             eng.reset();
             int32_t cur = eng.prefill(suite[0].second.data(), (int)suite[0].second.size(), 0);
             int p = (int)suite[0].second.size(), g = 0, em[leanlab::Q4_MAX_VERIFY_T];
-            while (g < 16) { int k = eng.spec_step(cur, p, em, nullptr); cur = em[k-1]; p += k; g += k; }
+            while (g < 16 && leanlab::has_ctx_room(cfg, p)) {
+                int k = eng.spec_step(cur, p, em, nullptr);
+                if (k <= 0) break;
+                cur = em[k-1]; p += k; g += k;
+            }
+            if (run_failed("warmup")) return 2;
         }
         int tot_tok = 0; double tot_s = 0.0, tot_pf_s = 0.0, tot_dec_s = 0.0, sum_tps = 0.0;
         for (auto &it : suite) {
@@ -132,8 +143,9 @@ int main(int argc, char **argv) {
             auto t_pf = std::chrono::steady_clock::now();
             int pos = (int)it.second.size();
             int gen = 1; // count first token from prefill like Strata T
-            while (gen < n_gen) {
+            while (gen < n_gen && leanlab::has_ctx_room(cfg, pos)) {
                 int k = eng.spec_step(curr, pos, emitted, &st);
+                if (k <= 0) break;
                 curr = emitted[k - 1];
                 pos += k;
                 gen += k;
@@ -141,11 +153,8 @@ int main(int argc, char **argv) {
             auto t1 = std::chrono::steady_clock::now();
             double pf_s = std::chrono::duration<double>(t_pf - t0).count();
             double dec_s = std::chrono::duration<double>(t1 - t_pf).count();
-            if (eng.has_cuda_error()) {
-                fprintf(stderr, "[leanlab] Aborting suite due to CUDA error on %s: %s\n",
-                        it.first.c_str(), eng.last_cuda_error().c_str());
-                return 2;
-            }
+            if (run_failed(it.first.c_str())) return 2;
+            if (gen < n_gen) fprintf(stderr, "[leanlab] %s: stopped at the -c %d limit\n", it.first.c_str(), cfg.max_ctx);
             double dt = std::chrono::duration<double>(t1 - t0).count();
             double dec_tps = (double)(gen - 1) / dec_s;
             double acc_pct = st.drafted ? (100.0 * st.accepted / st.drafted) : 0.0;
@@ -162,6 +171,7 @@ int main(int argc, char **argv) {
         return save_profile() ? 0 : 1;
     }
 
+    if (!prompt_fits(prompt)) return 1;
     fprintf(stderr, "[leanlab] Prefilling %zu tokens (ctx=%d, kv=%s, spec=%d, mtp_v=%d, slots=%d)...\n",
             prompt.size(), cfg.max_ctx, cfg.kv_mode == leanlab::KV_K8V4 ? "k8v4" : "int8",
             cfg.use_mtp ? cfg.spec_depth : 0, cfg.mtp_vocab, eng.cache_slots());
@@ -182,7 +192,7 @@ int main(int argc, char **argv) {
     int gen = 0;
     bool timed = false;
     auto td0 = std::chrono::steady_clock::now();
-    while (gen < warmup + n_gen) {
+    while (gen < warmup + n_gen && leanlab::has_ctx_room(cfg, pos)) {
         if (!timed && gen >= warmup) {
             timed = true;
             eng.reset_stats();
@@ -190,6 +200,7 @@ int main(int argc, char **argv) {
             td0 = std::chrono::steady_clock::now();
         }
         int k = eng.spec_step(curr, pos, emitted, &st);
+        if (k <= 0) break;
         for (int i = 0; i < k; ++i) out_toks.push_back(emitted[i]);
         curr = emitted[k - 1];
         pos += k;
@@ -197,7 +208,8 @@ int main(int argc, char **argv) {
     }
     auto td1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(td1 - td0).count();
-    int timed_gen = gen - warmup;
+    if (gen < warmup + n_gen && !eng.verify_failed()) fprintf(stderr, "[leanlab] Stopped at the -c %d limit\n", cfg.max_ctx);
+    int timed_gen = timed ? gen - warmup : 0;
     printf("[leanlab] Decode: %d tok in %.3f s -> %.2f tok/s | hit=%.1f%% | slots=%d\n",
            timed_gen, dt, (double)timed_gen / dt, eng.cache_hit_rate(), eng.cache_slots());
     if (cfg.prof) {
@@ -212,9 +224,6 @@ int main(int argc, char **argv) {
     printf("tokens:");
     for (size_t i = 0; i < out_toks.size(); ++i) printf("%s%d", i ? "," : " ", out_toks[i]);
     printf("\n");
-    if (eng.has_cuda_error()) {
-        fprintf(stderr, "[leanlab] FATAL CUDA error during run: %s\n", eng.last_cuda_error().c_str());
-        return 2;
-    }
+    if (run_failed("run")) return 2;
     return save_profile() ? 0 : 1;
 }
