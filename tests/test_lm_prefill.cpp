@@ -1,6 +1,7 @@
 // Layer-major prefill must leave the same model state as chunked prefill: teacher-forces one continuation after
 // each mode and compares full logits. A second chunked run gives the noise floor (CPU and GPU expert kernels differ
-// slightly, so results depend on which experts are cached).
+// slightly, so results depend on which experts are cached). Both of those use the original prefill kernels; the modes
+// after them use the fast ones (TUFF_PF_*), so they are checked too.
 // Needs a model pack and GPU. Build & run (from repo root, after building tuff; add -I/-L for your CUDA toolkit if needed):
 //   g++ -std=gnu++20 -O2 -Isrc tests/test_lm_prefill.cpp build/libtuff_core.a -lcudart -lcuda -lpthread -o /tmp/test_lm_prefill && /tmp/test_lm_prefill PACK_DIR SHARD1_GGUF PLE_GGUF PROMPTS
 // PROMPTS has one "name|id,id,..." line per prompt. A 2,100-token prompt made from them is always added: with S=1024
@@ -27,9 +28,10 @@ int main(int argc, char **argv) {
     LeanLabEngine eng;
     if (!eng.init(cfg)) return 1;
 
-    struct Mode { const char *name, *lm, *super; };
-    const Mode modes[] = {{"chunked", "0", "4096"}, {"chunked again", "0", "4096"},
-                          {"layer-major", "1", "4096"}, {"layer-major S=1024", "1", "1024"}};
+    struct Mode { const char *name, *lm, *super, *fast; };
+    const Mode modes[] = {{"chunked", "0", "4096", "0"}, {"chunked again", "0", "4096", "0"},
+                          {"chunked fast", "0", "4096", "1"},
+                          {"layer-major", "1", "4096", "1"}, {"layer-major S=1024", "1", "1024", "1"}};
     std::ifstream in(argv[4]);
     std::vector<std::string> lines;
     std::string line, all;
@@ -57,6 +59,7 @@ int main(int argc, char **argv) {
         for (const Mode &m : modes) {
             setenv("TUFF_LM_PREFILL", m.lm, 1);
             setenv("TUFF_LM_SUPER_CHUNK", m.super, 1);
+            for (const char *f : {"TUFF_PF_DENSE_FAST", "TUFF_PF_MOE_BIGTILE", "TUFF_PF_QSA_FAST", "TUFF_PF_GDN_FAST"}) setenv(f, m.fast, 1);
             eng.reset();
             const auto t0 = std::chrono::steady_clock::now();
             const int32_t first = eng.prefill(prompt.data(), n, 0);

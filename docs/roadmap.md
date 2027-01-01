@@ -48,11 +48,12 @@ Previous Strata comparisons used the stale `0.1.99` (`v0.2.47`) binary and pre-I
 **Staged plan (keep legacy prefill behind env fallback + greedy parity gates):**
 - **Stage 0 (done in Priority 2):** per-layer prefill timers and `--pf-chunk 512`.
 - **Stage 1 — Layer-major skeleton + streaming ring (`450–760 tok/s` [est]):**
-  - **Status: implemented behind `TUFF_LM_PREFILL=1` (default off).** `4,554-tok`, `--pf-chunk 512`, both packs in page cache: UD3.5 `327 → 480 tok/s`, Q3_K `337 → 422 tok/s`. Uploads are fully hidden behind compute (`dma_wait` < 10 ms); the rest is kernel time (UD3.5: dense + attention `5.3 s`, MoE `3.4 s`, head + MTP `0.55 s`), i.e. Stage 2.
+  - **Status: done, `TUFF_LM_PREFILL=1` by default.** `4,554-tok`, `--pf-chunk 512`, both packs in page cache: UD3.5 `327 → 480 tok/s`, Q3_K `337 → 422 tok/s`. Uploads are fully hidden behind compute (`dma_wait` < 10 ms); the rest is kernel time (UD3.5: dense + attention `5.3 s`, MoE `3.4 s`, head + MTP `0.55 s`), i.e. Stage 2.
   - Compact per-super-chunk state (`~43–65 KiB/tok`; `S=4096` ≈ `172–270 MiB`), borrowed via `release_tail_bytes` / `reclaim_tail_bytes` (`src/expert_cache.cpp:631-720`). Note: reclaimed slots come back **empty** — reload from profile or decode starts cold.
   - Keep existing `256–512` sub-chunks for attention/GDN/QSA/router (`Pass A`), then group all `S×K` tokens by expert once per layer (`Pass B`).
   - Ring of ~64 device slots (~105 MiB) + pinned host staging filled on `copy_stream` (`moe_launch_prefill_hits` at `src/kernels_sm86_moe.cu:3603` already takes per-expert pointers). Move final head + MTP warm-up after the last layer.
 - **Stage 2 — Kernels (`900–1,150 tok/s` [est]):**
+  - **Status: done, default on** (`TUFF_PF_DENSE_FAST`, `TUFF_PF_MOE_BIGTILE`, `TUFF_PF_QSA_FAST`, `TUFF_PF_GDN_FAST`; `0` restores the old kernels). `4,554-tok`, `--pf-chunk 512`: UD3.5 `484 → 1,111 tok/s`, Q3_K `426 → 1,085 tok/s`. Upload wait is now visible (`dma_wait` `0.7–0.9 s`): next lever is starting expert uploads before Pass A of the layer ends, or a bigger ring. `Q2_0` expert layers still use the 8-token kernels.
   - Larger expert tiles than `Q4_PF_MOE_TILE=8`, then fused `sm_86` int8 `mma.sync` MoE kernels (`IQ3_S`/`IQ4_XS` GU + SwiGLU + `Q4_K` down).
   - Dense prefill upgrades: BF16/F32 GEMM/TC path (93 MB F32 + 71 MB BF16) and batched path for `nextn_eh_proj` (`Q4_K` MTP warm-up currently falls back to 4-row `dense_gemv`).
 
