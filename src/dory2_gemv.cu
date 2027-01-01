@@ -115,11 +115,27 @@ __global__ void k_quant32(const float *__restrict__ x, int8_t *__restrict__ q, f
     }
 }
 
+// Up to 4 matrices with the same input: one launch has one tail instead of four.
+struct GemvSet {
+    const uint8_t *W[4];
+    float *Y[4];
+    int rows[4];
+};
+
 // One warp per (row, token): 4 lane groups of 8, each group walking blocks k = g, g + 4, ...
 template <int F>
-__global__ void __launch_bounds__(256) k_gemv(const uint8_t *__restrict__ W, const int *__restrict__ xq,
-                                              const float2 *__restrict__ xa, float *__restrict__ Y, int in_dim, int n_rows) {
-    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+__global__ void __launch_bounds__(256) k_gemv(GemvSet set, const int *__restrict__ xq,
+                                              const float2 *__restrict__ xa, int in_dim) {
+    const uint8_t *__restrict__ W = nullptr;
+    float *__restrict__ Y = nullptr;
+    int n_rows = 0, b = blockIdx.x; // block b of the matrix it falls in
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) { // constant indices: a variable one would move the set to the stack
+        const int blocks = (set.rows[m] + 7) / 8;
+        if (!W && b < blocks) { W = set.W[m]; Y = set.Y[m]; n_rows = set.rows[m]; }
+        else if (!W) b -= blocks;
+    }
+    const int r = b * 8 + (threadIdx.x >> 5);
     if (r >= n_rows) return;
     const int lane = threadIdx.x & 31, g = lane >> 3, c = lane & 7, t = blockIdx.y;
     const int nb = in_dim >> 8;
@@ -175,9 +191,9 @@ __global__ void __launch_bounds__(256) k_gemv(const uint8_t *__restrict__ W, con
 
 constexpr int GN = 64, GM = 64; // rows and tokens per GEMM tile
 
-// Words staged per row and half block (128 weights): Q4/Q5 {header, (high bits,) nibbles}; Q6 blocks are only 2-byte
+// Words staged per row and half block (128 weights): Q4/Q5 {(high bits,) nibbles}; Q6 blocks are only 2-byte
 // aligned, so each of {nibbles, high bits, scales + d} is copied from the 16-byte boundary below it.
-template <int F> constexpr int RS = F == 4 ? 20 : F == 5 ? 28 : 40;
+template <int F> constexpr int RS = F == 4 ? 16 : F == 5 ? 24 : 40;
 constexpr int XS = 40; // per token: 128 int8 activations, 4 (scale, scale * sum)
 
 __device__ __forceinline__ uint32_t d_word_at(const uint32_t *p, int byte) { // byte is even
@@ -196,20 +212,21 @@ __device__ __forceinline__ uint2 d_frag(const uint32_t *row, int skew, int p, in
             const uint32_t hi = (g == 0 ? h << 4 : g == 1 ? h << 2 : g == 2 ? h : h >> 2) & 0x30303030u;
             v[i] = ((((l >> (4 * (g >> 1))) & 0x0F0F0F0Fu) | hi | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
         } else {
-            v[i] = (row[(F == 5 ? 12 : 4) + 8 * (g >> 1) + e] >> (4 * (g & 1))) & 0x0F0F0F0Fu;
-            if constexpr (F == 5) v[i] |= ((row[4 + e] >> (4 * p + g)) & 0x01010101u) << 4;
+            v[i] = (row[(F == 5 ? 8 : 0) + 8 * (g >> 1) + e] >> (4 * (g & 1))) & 0x0F0F0F0Fu;
+            if constexpr (F == 5) v[i] |= ((row[e] >> (4 * p + g)) & 0x01010101u) << 4;
         }
     }
     return make_uint2(v[0], v[1]);
 }
 
-// Int8 tensor cores: 8 warps, each 16 rows x 32 tokens of the output tile. Two stages of half a block: one computes
+// Int8 tensor cores: each warp owns 16 rows x 8 * TG tokens of the output tile; registers are
+// kept low enough for two tiles per SM (1.3x; Q6 would spill). Two stages of half a block: one computes
 // while the next loads by cp.async. Grid x = tokens, so that tiles reading the same weights share them through L2.
+constexpr int TG = 4, GEMM_THREADS = (GN / 16) * (GM / (8 * TG)) * 32;
 template <int F>
-__global__ void __launch_bounds__(256) k_gemm(const uint8_t *__restrict__ W, const int *__restrict__ xq,
+__global__ void __launch_bounds__(GEMM_THREADS, F == 6 ? 1 : 2) k_gemm(const uint8_t *__restrict__ W, const int *__restrict__ xq,
                                               const float2 *__restrict__ xa, float *__restrict__ Y,
                                               int in_dim, int n_rows, int T) {
-    constexpr int TG = GM / 16; // groups of 8 tokens per warp
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, s = lane & 3;
     const int tok0 = blockIdx.x * GM, row0 = blockIdx.y * GN;
     const int rl = (wid & 3) * 16 + (lane >> 2), tg0 = (wid >> 2) * TG, row = row0 + rl;
@@ -218,12 +235,21 @@ __global__ void __launch_bounds__(256) k_gemm(const uint8_t *__restrict__ W, con
 
     __shared__ __align__(16) uint32_t s_w[2][GN * RS<F>];
     __shared__ __align__(16) uint32_t s_x[2][GM * XS];
+    // Scales, decoded once per row: Q4/Q5 as d_q45_scale, from the block header; Q6 {d, the two integers} of half p.
+    __shared__ uint4 s_head[F == 6 ? 1 : GN];
+    __shared__ __align__(16) float2 s_ws[F == 6 ? 1 : GN][8];
+    __shared__ int2 s_sc[F == 6 ? GN : 1][4];
+    __shared__ float s_d[F == 6 ? GN : 1];
+    __shared__ int s_skew[F == 6 ? GN : 1]; // block address % 16
+    static_assert(GEMM_THREADS == 4 * GN, "a thread decodes the scales of a quarter of a row");
 
     auto block = [&](int r, int k) { return (static_cast<size_t>(r) * nb + k) * BLK<F>; };
     // Rows and tokens past the end stay unset: their results are not written.
-    auto stage = [&](int round) {
-        const int k = round >> 1, p = round & 1;
-        for (int j = tid; j < GN * RS<F> / 4; j += 256) {
+    auto stage = [&](int round, int k) {
+        const int p = round & 1;
+        if (F != 6 && p == 0 && tid < GN && row0 + tid < n_rows) ops::cp_async16(&s_head[tid], W + block(row0 + tid, k));
+        #pragma unroll 1
+        for (int j = tid; j < GN * RS<F> / 4; j += GEMM_THREADS) {
             const int r = j / (RS<F> / 4), c = j % (RS<F> / 4);
             if (row0 + r >= n_rows) continue;
             const size_t at = block(row0 + r, k);
@@ -232,12 +258,13 @@ __global__ void __launch_bounds__(256) k_gemm(const uint8_t *__restrict__ W, con
                 src = ((at + (c < 5 ? 64 * p : c < 8 ? 128 + 32 * p : 192 + 8 * p)) & ~static_cast<size_t>(15)) +
                       16 * (c < 5 ? c : c < 8 ? c - 5 : c - 8);
             } else {
-                constexpr int head = F == 5 ? 3 : 1;
-                src = at + 16 * (c < head ? c : c + 4 * p);
+                constexpr int high = F == 5 ? 2 : 0;
+                src = at + 16 + 16 * (c < high ? c : c + 4 * p);
             }
             ops::cp_async16(s_w[p] + r * RS<F> + 4 * c, W + src);
         }
-        for (int j = tid; j < GM * XS / 4; j += 256) {
+        #pragma unroll 1
+        for (int j = tid; j < GM * XS / 4; j += GEMM_THREADS) {
             const int t = j / (XS / 4), c = j % (XS / 4);
             const size_t tok = tok0 + t;
             if (tok0 + t >= T) continue;
@@ -247,135 +274,139 @@ __global__ void __launch_bounds__(256) k_gemm(const uint8_t *__restrict__ W, con
         }
     };
 
-    float acc[4][TG][4], lo[TG][4]; // acc is rotated once per block, so acc[0] is always group k % 4
+    // Blocks are visited group by group (k % 4; nb >= 4), which needs one accumulator, not four: G holds G0, then G2,
+    // and G0 + G1 waits in Y.
+    float acc[TG][4], lo[TG][4], G[TG][4];
     #pragma unroll
-    for (int g = 0; g < 4; ++g)
+    for (int t = 0; t < TG; ++t)
         #pragma unroll
-        for (int t = 0; t < TG; ++t)
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[g][t][i] = lo[t][i] = 0.0f;
+        for (int i = 0; i < 4; ++i) acc[t][i] = lo[t][i] = G[t][i] = 0.0f;
+    auto next = [&](int k) { return k + 4 < nb ? k + 4 : (k & 3) + 1; };
 
-    stage(0);
+    stage(0, 0);
+    int k = 0;
     for (int round = 0; round < 2 * nb; ++round) {
         const int p = round & 1;
         ops::cp_async_wait();
         __syncthreads(); // this round is staged, and the previous one is done with the other buffer
-        if (round + 1 < 2 * nb) stage(round + 1);
+        if (F != 6 && p == 0) {
+            const int e = 2 * (tid & 3);
+            const uint4 h = s_head[tid >> 2];
+            s_ws[tid >> 2][e] = d_q45_scale(h, e);
+            s_ws[tid >> 2][e + 1] = d_q45_scale(h, e + 1);
+            __syncthreads();
+        }
+        if constexpr (F == 6) {
+            const int rt = tid >> 2, e = tid & 3;
+            const int skew = static_cast<int>(block(row0 + rt, k) & 15);
+            // scales + d were copied from the 16-byte boundary below 192 + 8 * p
+            const int8_t *sb = reinterpret_cast<const int8_t *>(s_w[p] + rt * RS<F> + 32) + ((skew + 8 * p) & 15);
+            s_sc[rt][e] = make_int2(sb[2 * e], sb[2 * e + 1]);
+            if (e == 1) s_skew[rt] = skew;
+            if (e == 0) s_d[rt] = d_half(*reinterpret_cast<const uint16_t *>(sb + (p ? 8 : 16)));
+            __syncthreads();
+        }
+        const int kn = p ? next(k) : k;
+        if (round + 1 < 2 * nb) stage(round + 1, kn);
+        const int kc = k;
+        k = kn;
         if (!busy) continue;
 
         const uint32_t *r[2] = {s_w[p] + rl * RS<F>, s_w[p] + (rl + 8) * RS<F>};
-        int skew[2] = {0, 0}, sc_at[2] = {0, 0};
-        uint4 head[2];
-        float d[2];
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if constexpr (F == 6) {
-                skew[i] = static_cast<int>(block(row + 8 * i, round >> 1) & 15);
-                sc_at[i] = (skew[i] + 8 * p) & 15; // scales + d are copied from their own 16-byte boundary
-                const uint8_t *sb = reinterpret_cast<const uint8_t *>(r[i] + 32) + sc_at[i];
-                d[i] = d_half(*reinterpret_cast<const uint16_t *>(sb + (p ? 8 : 16)));
-            } else {
-                head[i] = *reinterpret_cast<const uint4 *>(r[i]);
-            }
+        int skew[2] = {0, 0};
+        if constexpr (F == 6) {
+            skew[0] = s_skew[rl];
+            skew[1] = s_skew[rl + 8];
         }
-        float f[TG][4]; // P0 + P1 (or P2 + P3)
+        uint2 wv[2][4]; // [row][32-weight group]
         #pragma unroll
-        for (int pair = 0; pair < 2; ++pair) {
-            int I[2][TG][4];
-            float fi[2][TG][4];
+        for (int i = 0; i < 2; ++i)
             #pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                const int g = 2 * pair + q;
-                const uint2 a = d_frag<F>(r[0], skew[0], p, g, s), b = d_frag<F>(r[1], skew[1], p, g, s);
-                int sc[2][2];
-                if constexpr (F == 6) {
-                    #pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const int8_t *sb = reinterpret_cast<const int8_t *>(r[i] + 32) + sc_at[i];
-                        sc[i][0] = sb[2 * g];
-                        sc[i][1] = sb[2 * g + 1];
-                    }
-                }
+            for (int q = 0; q < 4; ++q) wv[i][q] = d_frag<F>(r[i], skew[i], p, q, s);
+        #pragma unroll
+        for (int t = 0; t < TG; ++t) { // one token group at a time: few products are live at once
+            float f[4]; // P0 + P1 (or P2 + P3)
+            #pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                int I[2][4];
+                float fi[2][4];
                 #pragma unroll
-                for (int t = 0; t < TG; ++t) {
+                for (int q = 0; q < 2; ++q) {
+                    const int g = 2 * pair + q;
                     const uint32_t *x = s_x[p] + ((tg0 + t) * 8 + (lane >> 2)) * XS + 8 * g + s;
                     if constexpr (F == 6) {
                         int c0[4], c1[4];
-                        ops::mma_m16n8k16_biased(c0, a.x, b.x, x[0]);
-                        ops::mma_m16n8k16_biased(c1, a.y, b.y, x[4]);
+                        ops::mma_m16n8k16_biased(c0, wv[0][g].x, wv[1][g].x, x[0]);
+                        ops::mma_m16n8k16_biased(c1, wv[0][g].y, wv[1][g].y, x[4]);
                         #pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            I[q][t][i] = sc[i >> 1][0] * (c0[i] - ops::kMmaBias) + sc[i >> 1][1] * (c1[i] - ops::kMmaBias);
+                        for (int i = 0; i < 4; ++i) {
+                            const int2 sc = s_sc[rl + 8 * (i >> 1)][g];
+                            I[q][i] = sc.x * (c0[i] - ops::kMmaBias) + sc.y * (c1[i] - ops::kMmaBias);
+                        }
                     } else {
                         int c[4];
-                        ops::mma_m16n8k32_biased(c, a.x, b.x, a.y, b.y, x[0], x[4]);
+                        ops::mma_m16n8k32_biased(c, wv[0][g].x, wv[1][g].x, wv[0][g].y, wv[1][g].y, x[0], x[4]);
                         #pragma unroll
-                        for (int i = 0; i < 4; ++i) fi[q][t][i] = ops::mma_f32(c[i]);
+                        for (int i = 0; i < 4; ++i) fi[q][i] = ops::mma_f32(c[i]);
                     }
                 }
-            }
-            float2 w[2][2];
-            if constexpr (F != 6) {
                 #pragma unroll
-                for (int i = 0; i < 2; ++i)
+                for (int i = 0; i < 2; ++i) {
+                    float4 w{}; // scales of both groups, read again for each t to keep registers free
+                    if constexpr (F != 6) w = *reinterpret_cast<const float4 *>(&s_ws[rl + 8 * i][4 * p + 2 * pair]);
                     #pragma unroll
-                    for (int q = 0; q < 2; ++q) w[i][q] = d_q45_scale(head[i], 4 * p + 2 * pair + q);
-            }
-            #pragma unroll
-            for (int t = 0; t < TG; ++t)
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const float4 x = *reinterpret_cast<const float4 *>(s_x[p] + ((tg0 + t) * 8 + 2 * s + j) * XS + 32 + 4 * pair);
-                    #pragma unroll
-                    for (int i = 0; i < 2; ++i) {
+                    for (int j = 0; j < 2; ++j) {
+                        const float4 x = *reinterpret_cast<const float4 *>(s_x[p] + ((tg0 + t) * 8 + 2 * s + j) * XS + 32 + 4 * pair);
                         const int e = 2 * i + j;
                         float v;
-                        if constexpr (F == 6) v = d_pair6(d[i], x.x, I[0][t][e], x.z, I[1][t][e]);
-                        else v = d_pair45(w[i][0], make_float2(x.x, x.y), fi[0][t][e], w[i][1], make_float2(x.z, x.w), fi[1][t][e]);
-                        f[t][e] = pair ? f[t][e] + v : v;
+                        if constexpr (F == 6) v = d_pair6(s_d[rl + 8 * i], x.x, I[0][e], x.z, I[1][e]);
+                        else v = d_pair45(make_float2(w.x, w.y), make_float2(x.x, x.y), fi[0][e],
+                                          make_float2(w.z, w.w), make_float2(x.z, x.w), fi[1][e]);
+                        f[e] = pair ? f[e] + v : v;
                     }
                 }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (p == 0) lo[t][i] = f[i];
+                else acc[t][i] += lo[t][i] + f[i];
+            }
         }
+        const int g = kc & 3;
+        if (!p || kc + 4 < nb) continue; // not the end of a group
         #pragma unroll
         for (int t = 0; t < TG; ++t)
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                if (p == 0) {
-                    lo[t][i] = f[t][i];
-                } else {
-                    const float sum = acc[0][t][i] + (lo[t][i] + f[t][i]);
-                    acc[0][t][i] = acc[1][t][i];
-                    acc[1][t][i] = acc[2][t][i];
-                    acc[2][t][i] = acc[3][t][i];
-                    acc[3][t][i] = sum;
+                const int tok = tok0 + (tg0 + t) * 8 + 2 * s + (i & 1), rg = row + 8 * (i >> 1);
+                if ((g & 1) == 0) G[t][i] = acc[t][i];
+                else if (tok < T && rg < n_rows) {
+                    float &y = Y[static_cast<size_t>(tok) * n_rows + rg];
+                    y = g == 1 ? G[t][i] + acc[t][i] : y + (G[t][i] + acc[t][i]);
                 }
+                acc[t][i] = 0.0f;
             }
     }
-
-    #pragma unroll
-    for (int t = 0; t < TG; ++t)
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int tok = tok0 + (tg0 + t) * 8 + 2 * s + (i & 1), rg = row + 8 * (i >> 1);
-            if (tok >= T || rg >= n_rows) continue;
-            float G[4];
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const int at = (g - nb) & 3;
-                G[g] = at == 0 ? acc[0][t][i] : at == 1 ? acc[1][t][i] : at == 2 ? acc[2][t][i] : acc[3][t][i];
-            }
-            Y[static_cast<size_t>(tok) * n_rows + rg] = (G[0] + G[1]) + (G[2] + G[3]);
-        }
 }
 
 template <int F>
-void run(const DevTensor &W, const int *xq, const float2 *xa, float *y, int T, cudaStream_t s) {
-    const uint8_t *w = static_cast<const uint8_t *>(W.dev);
-    const int in = W.in_dim, out = W.out_dim;
-    if (T < 6) // below this, T bandwidth-bound GEMVs beat one GEMM tile
-        k_gemv<F><<<dim3((out + 7) / 8, T), 256, 0, s>>>(w, xq, xa, y, in, out);
-    else
-        k_gemm<F><<<dim3((T + GM - 1) / GM, (out + GN - 1) / GN), 256, 0, s>>>(w, xq, xa, y, in, out, T);
+void run(const DevTensor *const *W, int n, const int *xq, const float2 *xa, float *const *y, int T, cudaStream_t s) {
+    const int in = W[0]->in_dim;
+    if (T < 6 || in < 1024) { // T bandwidth-bound GEMVs beat one GEMM tile; k_gemm needs 4 blocks per row
+        GemvSet set{};
+        int blocks = 0;
+        for (int i = 0; i < n; ++i) {
+            set.W[i] = static_cast<const uint8_t *>(W[i]->dev);
+            set.Y[i] = y[i];
+            set.rows[i] = W[i]->out_dim;
+            blocks += (W[i]->out_dim + 7) / 8;
+        }
+        k_gemv<F><<<dim3(blocks, T), 256, 0, s>>>(set, xq, xa, in);
+        return;
+    }
+    for (int i = 0; i < n; ++i)
+        k_gemm<F><<<dim3((T + GM - 1) / GM, (W[i]->out_dim + GN - 1) / GN), GEMM_THREADS, 0, s>>>(
+            static_cast<const uint8_t *>(W[i]->dev), xq, xa, y[i], in, W[i]->out_dim, T);
 }
 
 } // namespace
@@ -390,15 +421,29 @@ void dory2_gemv_quant(const float *d_x, void *d_ws, int in_dim, int T, cudaStrea
     k_quant32<<<dim3(((in_dim >> 5) + 3) / 4, T), dim3(32, 4), 0, s>>>(d_x, q, a, in_dim);
 }
 
-bool dory2_gemv(const DevTensor &W, const void *d_ws, float *d_y, int T, cudaStream_t s) {
-    const bool known = W.qtype == QT_Q4_K || W.qtype == QT_Q5_K || W.qtype == QT_Q6_K;
-    if (!known || !W.dev || W.in_dim <= 0 || (W.in_dim & 255) || W.out_dim <= 0 || T <= 0) return false;
+D2QuantOut dory2_gemv_ws(void *d_ws, int in_dim, int T) {
+    int8_t *q = static_cast<int8_t *>(d_ws);
+    return {nullptr, q, reinterpret_cast<float2 *>(q + static_cast<size_t>(T) * in_dim)};
+}
+
+bool dory2_gemv(const DevTensor *const *W, int n, const void *d_ws, float *const *d_y, int T, cudaStream_t s) {
+    if (n < 1 || n > 4 || T <= 0) return false;
+    const uint32_t qt = W[0]->qtype;
+    const int in = W[0]->in_dim;
+    if ((qt != QT_Q4_K && qt != QT_Q5_K && qt != QT_Q6_K) || in <= 0 || (in & 255)) return false;
+    for (int i = 0; i < n; ++i)
+        if (!W[i]->dev || W[i]->qtype != qt || W[i]->in_dim != in || W[i]->out_dim <= 0) return false;
     const int *xq = static_cast<const int *>(d_ws);
-    const float2 *a = reinterpret_cast<const float2 *>(static_cast<const int8_t *>(d_ws) + static_cast<size_t>(T) * W.in_dim);
-    if (W.qtype == QT_Q4_K) run<4>(W, xq, a, d_y, T, s);
-    else if (W.qtype == QT_Q5_K) run<5>(W, xq, a, d_y, T, s);
-    else run<6>(W, xq, a, d_y, T, s);
+    const float2 *a = reinterpret_cast<const float2 *>(static_cast<const int8_t *>(d_ws) + static_cast<size_t>(T) * in);
+    if (qt == QT_Q4_K) run<4>(W, n, xq, a, d_y, T, s);
+    else if (qt == QT_Q5_K) run<5>(W, n, xq, a, d_y, T, s);
+    else run<6>(W, n, xq, a, d_y, T, s);
     return true;
+}
+
+bool dory2_gemv(const DevTensor &W, const void *d_ws, float *d_y, int T, cudaStream_t s) {
+    const DevTensor *w = &W;
+    return dory2_gemv(&w, 1, d_ws, &d_y, T, s);
 }
 
 } // namespace leanlab

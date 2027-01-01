@@ -42,6 +42,10 @@ void dense_gemv(const DevTensor &W, const float *d_x, DenseQ81Block *d_q8, float
 // Decode path (forward_verify / spec_step) remains on dense_gemv untouched.
 void dense_gemv_prefill(const DevTensor &W, const float *d_x, DenseQ81Block *d_q8, float *d_y, int T, cudaStream_t s);
 
+// One token, n <= 4 QT_Q8_0 matrices of one in_dim on the same quantized input, in one launch; bit-identical to
+// dense_gemv. false, and nothing launched, for anything else.
+bool dense_gemv_q8_0_multi(const DevTensor *const *W, int n, const DenseQ81Block *d_q8, float *const *d_y, cudaStream_t s);
+
 // HyperConnection init: replicate d_emb [T, Q4_N_EMBD] across Q4_HC streams -> d_res_hc [T, Q4_HC_DIM].
 void dense_hc_init(const float *d_emb, float *d_res_hc, int T, cudaStream_t s);
 

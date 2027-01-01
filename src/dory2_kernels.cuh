@@ -1,5 +1,6 @@
 #pragma once
 #include "dory2_format.h"
+#include "kernels_sm86_dense.cuh" // DenseQ81Block
 #include <cuda_runtime.h>
 
 namespace leanlab {
@@ -47,13 +48,19 @@ constexpr int D2_ATTN_PART_STRIDE = D2_HEAD_DIM + 4; // float4 loads: rows stay 
 
 // out[t] = dequantized row ids[t] of a [n_vocab, D2_HIDDEN] table (QT_Q8_0 or QT_Q6_K). d_ids: [T].
 void d2_embed(const void *d_table, uint32_t qtype, const int32_t *d_ids, float *d_out, int T, cudaStream_t s);
-// y = x (* silu(gate) if gate) / rms(group) * w, groups of `group` channels of the n-wide rows.
-void d2_group_norm(const float *x, const float *gate, const float *w, float *y, int n, int group, int T, cudaStream_t s);
-// y[t,i] = a[i]*x[t,i] + b[i] + c[i]*z[t,i]; null a/c mean 1, null b means 0, null z drops the last term.
-void d2_affine(float *y, const float *x, const float *a, const float *b, const float *c, const float *z,
-               int n, int T, cudaStream_t s);
+// r[t,i] = a[i]*x[t,i] + b[i] + c[i]*z[t,i]; null a/c mean 1, null b means 0, null z drops the last term.
+struct D2Affine { const float *a = nullptr, *b = nullptr, *c = nullptr, *z = nullptr; };
+// Where a kernel also writes the int8 form of its output: q8 (dense_quant_q8_1 format), or q and a (dory2_gemv
+// activations), or nothing.
+struct D2QuantOut { DenseQ81Block *q8 = nullptr; int8_t *q = nullptr; float2 *a = nullptr; };
+// y = f(x (* silu(gate) if gate) / rms(group) * w), groups of `group` (D2_HIDDEN or D2_NORM_GROUP_DIM) channels of the
+// n-wide rows.
+void d2_group_norm(const float *x, const float *gate, const float *w, float *y, int n, int group, int T, cudaStream_t s,
+                   const D2Affine &f = {}, const D2QuantOut &out = {});
+// y = f(x)
+void d2_affine(float *y, const float *x, const D2Affine &f, int n, int T, cudaStream_t s, const D2QuantOut &out = {});
 // x = relu(x)^2
-void d2_relu_sq(float *x, int n, int T, cudaStream_t s);
+void d2_relu_sq(float *x, int n, int T, cudaStream_t s, const D2QuantOut &out = {});
 // state += g[i] * sigmoid(p[t,i] + bias[i]) * (xr - state)
 void d2_state_update(float *state, const float *xr, const float *p, const float *bias, const float *g,
                      int T, cudaStream_t s);

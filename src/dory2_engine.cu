@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <vector>
 
@@ -328,47 +329,57 @@ struct Dory2Engine::Impl {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // Announce the (rewritten) input of the following mv() calls; each int8 copy is made on first use.
-    void quant(const float *in, int n, int) { mv_in = in; mv_n = n; have_q8 = have_qk = false; }
-    void mv(const DevTensor &W, const float *in, float *out, int T) {
-        // tuff's Q6_K kernel is the faster one for a few tokens
-        if (W.qtype == QT_Q4_K || W.qtype == QT_Q5_K || (W.qtype == QT_Q6_K && T >= 6)) {
-            if (!have_qk) dory2_gemv_quant(mv_in, qk, mv_n, T, s);
-            have_qk = true;
-            dory2_gemv(W, qk, out, T, s);
-            return;
+    // dory2_gemv, or the kernels of kernels_sm86_dense? tuff's Q6_K kernel is the faster one for a few tokens.
+    static bool wants_qk(const DevTensor &W, int T) {
+        return W.qtype == QT_Q4_K || W.qtype == QT_Q5_K || (W.qtype == QT_Q6_K && T >= 6);
+    }
+    // Announce the (rewritten) input of the following mv() calls. Returns the int8 copy that W, the first of them,
+    // needs, for the kernel that writes the input; other copies are made on first use.
+    D2QuantOut quant(const float *in, int n, int T, const DevTensor &W) {
+        mv_in = in;
+        mv_n = n;
+        have_qk = wants_qk(W, T);
+        have_q8 = !have_qk && (W.qtype == QT_Q8_0 || W.qtype == QT_Q6_K);
+        if (have_qk) return dory2_gemv_ws(qk, n, T);
+        return {have_q8 ? q8 : nullptr};
+    }
+    // y[i] = W[i] * in for n <= 4 matrices
+    void mv(std::initializer_list<const DevTensor *> Ws, std::initializer_list<float *> ys, int T) {
+        const DevTensor *const *W = Ws.begin();
+        float *const *y = ys.begin();
+        for (int i = 0, m, n = (int)Ws.size(); i < n; i += m) {
+            for (m = 1; i + m < n && W[i + m]->qtype == W[i]->qtype; ++m) {}
+            if (wants_qk(*W[i], T)) {
+                if (!have_qk) dory2_gemv_quant(mv_in, qk, mv_n, T, s);
+                have_qk = true;
+                dory2_gemv(W + i, m, qk, y + i, T, s);
+                continue;
+            }
+            if (!have_q8 && (W[i]->qtype == QT_Q8_0 || W[i]->qtype == QT_Q6_K)) {
+                dense_quant_q8_1(mv_in, q8, mv_n, T, s);
+                have_q8 = true;
+            }
+            if (T == 1 && W[i]->qtype == QT_Q8_0 && dense_gemv_q8_0_multi(W + i, m, q8, y + i, s)) continue;
+            for (int j = i; j < i + m; ++j) dense_gemv_prefill(*W[j], mv_in, q8, y[j], T, s);
         }
-        if (!have_q8 && (W.qtype == QT_Q8_0 || W.qtype == QT_Q6_K)) {
-            dense_quant_q8_1(mv_in, q8, mv_n, T, s);
-            have_q8 = true;
-        }
-        dense_gemv_prefill(W, in, q8, out, T, s);
     }
 
+    // normed is the input of both mixers, announced by run_layer
     void gdp(const Layer &L, int inst, int T) {
         float *v = wide;
-        quant(normed, H, T);
-        mv(L.v, normed, v, T);
-        mv(L.k, normed, bk, T);
-        mv(L.q, normed, bq, T);
-        mv(L.z, normed, bz, T);
-        mv(L.a, normed, ba, T);
-        mv(L.b, normed, bb, T);
+        mv({&L.v, &L.k, &L.q, &L.z}, {v, bk, bq, bz}, T);
+        mv({&L.a, &L.b}, {ba, bb}, T);
         d2_gdp_mixer(v, bk, bq, static_cast<const float *>(L.conv.dev), conv_hist + (size_t)inst * 3 * D2_CONV_DIM,
                      conv, ba, bb, static_cast<const float *>(L.A_log.dev), static_cast<const float *>(L.dt_bias.dev),
                      gdp_state + (size_t)inst * D2_GDP_HV * D2_GDP_DK * D2_GDP_DV, gy, T, s);
         d2_group_norm(gy, bz, static_cast<const float *>(L.mnorm.dev), bq, H,
-                      D2_NORM_GROUP_DIM, T, s);
-        quant(bq, H, T);
-        mv(L.out, bq, mix, T);
+                      D2_NORM_GROUP_DIM, T, s, {}, quant(bq, H, T, L.out));
+        mv({&L.out}, {mix}, T);
     }
 
     void attention(const Layer &L, int slot, int T) {
         float *k = wide, *v = wide + (size_t)T * KV_DIM;
-        quant(normed, H, T);
-        mv(L.q, normed, bq, T);
-        mv(L.k, normed, k, T);
-        mv(L.v, normed, v, T);
+        mv({&L.q, &L.k, &L.v}, {bq, k, v}, T);
         if (kvq != KvQuant::F16) {
             d2_wht(k, T * D2_N_KV_HEADS, false, s);
             d2_wht(v, T * D2_N_KV_HEADS, false, s);
@@ -376,36 +387,36 @@ struct Dory2Engine::Impl {
         }
         d2_kv_write(kvq, k, v, kv[slot].k.ptr(), kv[slot].v.ptr(), d_past, T, s);
         d2_attention(kvq, bq, kv[slot].k.ptr(), kv[slot].v.ptr(), part, gy, d_past, n_part, T, s);
-        quant(gy, H, T);
-        mv(L.out, gy, mix, T);
+        quant(gy, H, T, L.out);
+        have_qk = have_q8 = false; // gy comes without an int8 copy
+        mv({&L.out}, {mix}, T);
     }
 
     void run_layer(int il, int loop, float *h, int T) {
         const Layer &L = layer[il];
         const bool rec = il >= D2_N_INPUT && il < D2_N_INPUT + D2_N_RECURRENT;
         const Cond *c = il >= D2_N_INPUT ? &cond[il][rec ? loop : K] : nullptr;
-        d2_group_norm(h, nullptr, static_cast<const float *>(L.norm.dev), normed, H, H, T, s);
+        const DevTensor &first = d2_is_linear(il) ? L.v : d2_is_attn(il) ? L.q : L.up; // of the mixer
+        D2Affine f;
+        if (c) { f.a = c->gamma1; f.b = c->beta; }
+        d2_group_norm(h, nullptr, static_cast<const float *>(L.norm.dev), normed, H, H, T, s, f,
+                      quant(normed, H, T, c ? L.cdown : first));
         if (c) {
-            d2_affine(normed, normed, c->gamma1, c->beta, nullptr, nullptr, H, T, s);
-            quant(normed, H, T);
-            mv(L.cdown, normed, adapt, T);
-            d2_affine(adapt, adapt, c->adapter, nullptr, nullptr, nullptr, C, T, s);
-            quant(adapt, C, T);
-            mv(L.cup, adapt, adapt_up, T);
-            d2_affine(normed, normed, nullptr, nullptr, nullptr, adapt_up, H, T, s);
+            mv({&L.cdown}, {adapt}, T);
+            d2_affine(adapt, adapt, {c->adapter}, C, T, s, quant(adapt, C, T, L.cup));
+            mv({&L.cup}, {adapt_up}, T);
+            d2_affine(normed, normed, {nullptr, nullptr, nullptr, adapt_up}, H, T, s, quant(normed, H, T, first));
         }
         if (d2_is_linear(il)) {
             gdp(L, L.gdp_base + (rec ? loop : 0), T);
         } else if (d2_is_attn(il)) {
             attention(L, L.attn_base + (rec && mode == KvMode::PerLoop ? loop : 0), T);
         } else {
-            quant(normed, H, T);
-            mv(L.up, normed, wide, T);
-            d2_relu_sq(wide, D2_INTER, T, s);
-            quant(wide, D2_INTER, T);
-            mv(L.down, wide, mix, T);
+            mv({&L.up}, {wide}, T);
+            d2_relu_sq(wide, D2_INTER, T, s, quant(wide, D2_INTER, T, L.down));
+            mv({&L.down}, {mix}, T);
         }
-        d2_affine(h, h, nullptr, nullptr, c ? c->gate1 : nullptr, mix, H, T, s);
+        d2_affine(h, h, {nullptr, nullptr, c ? c->gate1 : nullptr, mix}, H, T, s);
     }
 
     size_t kv_bytes() const {
@@ -489,20 +500,21 @@ struct Dory2Engine::Impl {
         cudaMemcpyAsync(input_h, x, bytes, cudaMemcpyDeviceToDevice, s); // x is the loop state from here on
 
         for (int loop = 0; loop < K; ++loop) {
-            d2_affine(loop_in, x, nullptr, nullptr, nullptr, input_h, H, T, s);
+            d2_affine(loop_in, x, {nullptr, nullptr, nullptr, input_h}, H, T, s);
             if (loop == 0) {
                 cudaMemcpyAsync(xr, loop_in, bytes, cudaMemcpyDeviceToDevice, s);
             } else {
                 const Seam &sm = seam[loop];
-                d2_group_norm(loop_in, nullptr, static_cast<const float *>(entry_norm.dev), xr, H, H, T, s);
-                d2_affine(xr, xr, sm.gamma1, sm.beta, sm.mix, input_h, H, T, s);
+                d2_group_norm(loop_in, nullptr, static_cast<const float *>(entry_norm.dev), xr, H, H, T, s,
+                              {sm.gamma1, sm.beta, sm.mix, input_h});
             }
             for (int il = D2_N_INPUT; il < D2_N_INPUT + D2_N_RECURRENT; ++il) {
                 run_layer(il, loop, xr, T);
                 tag("l%d_%d", loop, il, xr);
             }
-            quant(loop_in, H, T);
-            mv(state_proj, loop_in, mix, T);
+            quant(loop_in, H, T, state_proj);
+            have_qk = have_q8 = false; // the layers have overwritten it
+            mv({&state_proj}, {mix}, T);
             d2_state_update(x, xr, mix, state_bias, seam[loop].step, T, s);
             tag("s%d", loop, -1, x);
         }
@@ -544,8 +556,9 @@ cudaStream_t Dory2Engine::stream() const { return p_->s; }
 const float *Dory2Engine::logits(int first, int n) {
     if (first < 0 || n < 1 || n > kMaxLogitRows || first + n > p_->last_T) return nullptr;
     const float *h = p_->hidden + (size_t)first * H;
-    p_->quant(h, H, n);
-    p_->mv(p_->lm_head, h, p_->d_logits, n);
+    p_->quant(h, H, n, p_->lm_head);
+    p_->have_qk = p_->have_q8 = false;
+    p_->mv({&p_->lm_head}, {p_->d_logits}, n);
     return p_->d_logits;
 }
 

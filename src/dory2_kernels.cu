@@ -1,6 +1,7 @@
 #include "dory2_kernels.cuh"
 #include "core/ops/elementwise.cuh"
 #include "core/ops/gdn_delta.cuh"
+#include "core/quant/block_layouts.cuh"
 #include <cuda_fp16.h>
 #include <algorithm>
 
@@ -38,40 +39,95 @@ __global__ void k_embed(const uint8_t *table, uint32_t qtype, const int32_t *ids
     out[static_cast<size_t>(blockIdx.y) * H + j] = v;
 }
 
-__global__ void k_group_norm(const float *x, const float *gate, const float *w, float *y, int n, int group) {
-    __shared__ float s_sum[8];
-    const size_t base = static_cast<size_t>(blockIdx.y) * n + static_cast<size_t>(blockIdx.x) * group;
-    const float *wg = w + static_cast<size_t>(blockIdx.x) * group;
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < group; i += blockDim.x) {
-        const float v = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
-        sum += v * v;
+// Int8 copy of value v at [t, i] of an n-wide output; the warp holds the 32 values of i's block.
+// Same numbers as dense_quant_q8_1 / dory2_gemv_quant.
+__device__ __forceinline__ void d_quant_out(const D2QuantOut &out, float v, int t, int i, int n) {
+    if (!out.q8 && !out.q) return;
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int m = 16; m; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (out.q8 ? d : amax) > 0.0f ? 127.0f / amax : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(v * id)));
+    const size_t b = (static_cast<size_t>(t) * n + i) >> 5;
+    if (out.q8) {
+        out.q8[b].qs[i & 31] = static_cast<int8_t>(q);
+        if ((i & 31) == 0) out.q8[b].d = d;
+        return;
     }
-    const float total = ops::block_sum_warp_slots<8>(sum, s_sum, threadIdx.x);
-    const float inv = rsqrtf(total / group + D2_RMS_EPS);
-    for (int i = threadIdx.x; i < group; i += blockDim.x) {
-        const float v = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
-        y[base + i] = v * inv * wg[i];
+    out.q[static_cast<size_t>(t) * n + i] = static_cast<int8_t>(q);
+    int sum = q;
+    #pragma unroll
+    for (int m = 16; m; m >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, m);
+    if ((i & 31) == 0) out.a[b] = make_float2(d, d * static_cast<float>(sum));
+}
+
+// 1024 threads for a group of 3072, 384 for one of 384: with one block per token, latency is the cost.
+// The sum is taken as 256 chains of i, i + 256, ..., then over warps.
+template <int GROUP> constexpr int kNormThreads = GROUP == H ? 1024 : GROUP;
+template <int GROUP>
+__global__ void k_group_norm(const float *x, const float *gate, const float *w, float *y, int n, D2Affine f, D2QuantOut out) {
+    constexpr int TH = kNormThreads<GROUP>, N = GROUP / TH;
+    __shared__ float s_v[GROUP], s_sum[8], s_inv;
+    const int tid = threadIdx.x, t = blockIdx.y, col = blockIdx.x * GROUP + tid;
+    const size_t base = static_cast<size_t>(t) * n;
+    float v[N];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = col + TH * j;
+        v[j] = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) s_v[tid + TH * j] = v[j];
+    __syncthreads();
+    if (tid < 256) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < GROUP; i += 256)
+            if (i + tid < GROUP) sum += s_v[i + tid] * s_v[i + tid];
+        sum = ops::warp_sum(sum);
+        if ((tid & 31) == 0) s_sum[tid >> 5] = sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += s_sum[i];
+        s_inv = rsqrtf(total / GROUP + D2_RMS_EPS);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = col + TH * j;
+        float r = v[j] * inv * w[i];
+        if (f.a) r = f.a[i] * r;
+        if (f.b) r += f.b[i];
+        if (f.z) r += f.c ? f.c[i] * f.z[base + i] : f.z[base + i];
+        y[base + i] = r;
+        d_quant_out(out, r, t, i, n);
     }
 }
 
-__global__ void k_affine(float *y, const float *x, const float *a, const float *b, const float *c,
-                         const float *z, int n) {
+__global__ void k_affine(float *y, const float *x, D2Affine f, int n, D2QuantOut out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const size_t o = static_cast<size_t>(blockIdx.y) * n + i;
-    float v = a ? a[i] * x[o] : x[o];
-    if (b) v += b[i];
-    if (z) v += c ? c[i] * z[o] : z[o];
+    float v = f.a ? f.a[i] * x[o] : x[o];
+    if (f.b) v += f.b[i];
+    if (f.z) v += f.c ? f.c[i] * f.z[o] : f.z[o];
     y[o] = v;
+    d_quant_out(out, v, blockIdx.y, i, n);
 }
 
-__global__ void k_relu_sq(float *x, int n) {
+__global__ void k_relu_sq(float *x, int n, D2QuantOut out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const size_t o = static_cast<size_t>(blockIdx.y) * n + i;
-    const float v = fmaxf(x[o], 0.0f);
-    x[o] = v * v;
+    float v = fmaxf(x[o], 0.0f);
+    v *= v;
+    x[o] = v;
+    d_quant_out(out, v, blockIdx.y, i, n);
 }
 
 __global__ void k_state_update(float *state, const float *xr, const float *p, const float *bias, const float *g) {
@@ -82,21 +138,36 @@ __global__ void k_state_update(float *state, const float *xr, const float *p, co
     state[o] = s + g[i] * ops::sigmoid(p[o] + bias[i]) * (xr[o] - s);
 }
 
-__global__ void k_conv(const float *x, const float *w, float *hist, float *out, int out_stride, int n, int T) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n) return;
-    const float4 wc = reinterpret_cast<const float4 *>(w)[c];
-    float h0 = hist[c], h1 = hist[n + c], h2 = hist[2 * n + c];
-    for (int t = 0; t < T; ++t) {
-        const float v = x[static_cast<size_t>(t) * n + c];
-        out[static_cast<size_t>(t) * out_stride + c] = ops::silu(wc.w * v + wc.z * h2 + wc.y * h1 + wc.x * h0);
-        h0 = h1; h1 = h2; h2 = v;
+constexpr int kConvTok = 16;
+// Block = 256 channels of one of the three inputs x kConvTok tokens. hist holds the 3 tokens before the chunk; only the
+// blocks of the first tokens read it, so they also replace it.
+__global__ void k_conv(const float *v, const float *k, const float *q, const float *w, float *hist, float *out, int T) {
+    int c = blockIdx.x * 256;
+    const float *x = v;
+    int n = D2_CONV_V, off = 0;
+    if (c >= D2_CONV_V + D2_CONV_KEY) { x = q; n = D2_CONV_Q; off = D2_CONV_V + D2_CONV_KEY; }
+    else if (c >= D2_CONV_V) { x = k; n = D2_CONV_KEY; off = D2_CONV_V; }
+    c += threadIdx.x - off;
+    const int t0 = blockIdx.y * kConvTok;
+    const float4 wc = reinterpret_cast<const float4 *>(w)[off + c];
+    float *hp = hist + static_cast<size_t>(off) * 3 + c;
+    auto at = [&](int t) { return t < 0 ? hp[static_cast<size_t>(t + 3) * n] : x[static_cast<size_t>(t) * n + c]; };
+    float h0 = at(t0 - 3), h1 = at(t0 - 2), h2 = at(t0 - 1);
+    if (t0 == 0) {
+        const float n0 = at(T - 3), n1 = at(T - 2), n2 = at(T - 1);
+        hp[0] = n0; hp[n] = n1; hp[2 * static_cast<size_t>(n)] = n2;
     }
-    hist[c] = h0; hist[n + c] = h1; hist[2 * n + c] = h2;
+    for (int t = t0; t < min(t0 + kConvTok, T); ++t) {
+        const float xv = x[static_cast<size_t>(t) * n + c];
+        out[static_cast<size_t>(t) * D2_CONV_DIM + off + c] = ops::silu(wc.w * xv + wc.z * h2 + wc.y * h1 + wc.x * h0);
+        h0 = h1; h1 = h2; h2 = xv;
+    }
 }
 
-__global__ void k_l2norm(float *x, int stride, float scale) {
-    float *p = x + static_cast<size_t>(blockIdx.y) * stride + blockIdx.x * 64 + threadIdx.x;
+// Segments of 64 channels: 24 keys per token, then 8 queries scaled by dk^-0.5 = 0.125.
+__global__ void k_l2norm(float *x) {
+    const float scale = blockIdx.x < D2_CONV_KEY / 64 ? 1.0f : 0.125f;
+    float *p = x + static_cast<size_t>(blockIdx.y) * D2_CONV_DIM + D2_CONV_V + blockIdx.x * 64 + threadIdx.x;
     const float a = p[0], b = p[32];
     const float m = rsqrtf(ops::warp_sum(a * a + b * b) + D2_L2_EPS) * scale;
     p[0] = a * m;
@@ -104,41 +175,81 @@ __global__ void k_l2norm(float *x, int stride, float scale) {
 }
 
 // One warp per value head, lane = value column: the 64 rows of that column stay in registers for all T tokens.
+// Inputs are staged kGdpTok tokens at a time, so the serial recurrence only waits for shared memory.
+constexpr int kGdpTok = 8;
 __global__ void __launch_bounds__(32) k_gdp(const float *__restrict__ conv, const float *__restrict__ a,
                                             const float *__restrict__ b, const float *__restrict__ A_log,
                                             const float *__restrict__ dt_bias, float *__restrict__ state,
                                             float *__restrict__ out, int T) {
     const int h = blockIdx.x, lane = threadIdx.x;
     const int kh = h / (D2_GDP_HV / D2_GDP_HK);
+    __shared__ float4 s_kq[kGdpTok][D2_GDP_M + 1][D2_GDP_DK / 4]; // the keys, then the query
+    __shared__ float s_v[kGdpTok][D2_GDP_M][D2_GDP_DV];
+    __shared__ float s_g[kGdpTok][D2_GDP_M + 1]; // step gates, then the decay
+    static_assert(kGdpTok * (D2_GDP_M + 1) == 32, "one gate per lane");
     float *sp = state + static_cast<size_t>(h) * D2_GDP_DK * D2_GDP_DV + lane;
     float s[D2_GDP_DK];
     #pragma unroll
     for (int i = 0; i < D2_GDP_DK; ++i) s[i] = sp[i * D2_GDP_DV];
     const float rate = expf(A_log[h]), bias = dt_bias[h];
 
-    for (int t = 0; t < T; ++t) {
-        const float *ct = conv + static_cast<size_t>(t) * D2_CONV_DIM;
-        const float ax = a[static_cast<size_t>(t) * D2_GDP_HV + h] + bias;
-        const float decay = expf(-rate * (ax > 20.0f ? ax : log1pf(expf(ax))));
+    for (int t0 = 0; t0 < T; t0 += kGdpTok) {
+        const int nt = min(kGdpTok, T - t0);
         #pragma unroll
-        for (int i = 0; i < D2_GDP_DK; ++i) s[i] *= decay;
-        #pragma unroll 1
-        for (int m = 0; m < D2_GDP_M; ++m) {
-            const float *kp = ct + D2_CONV_V + (m * D2_GDP_HK + kh) * D2_GDP_DK;
-            float k[D2_GDP_DK];
-            float pred = 0.0f;
+        for (int t = 0; t < kGdpTok; ++t) {
+            if (t >= nt) break;
+            const float *ct = conv + static_cast<size_t>(t0 + t) * D2_CONV_DIM;
             #pragma unroll
-            for (int i = 0; i < D2_GDP_DK; ++i) { k[i] = kp[i]; pred += k[i] * s[i]; }
-            const float v = ct[(m * D2_GDP_HV + h) * D2_GDP_DV + lane];
-            const float err = (v - pred) * ops::sigmoid(b[(static_cast<size_t>(t) * D2_GDP_M + m) * D2_GDP_HV + h]);
+            for (int j = 0; j < 2; ++j) { // 4 vectors of 16 float4
+                const int m = 2 * j + (lane >> 4);
+                s_kq[t][m][lane & 15] = reinterpret_cast<const float4 *>(ct + D2_CONV_V + (m * D2_GDP_HK + kh) * D2_GDP_DK)[lane & 15];
+            }
             #pragma unroll
-            for (int i = 0; i < D2_GDP_DK; ++i) s[i] += k[i] * err;
+            for (int m = 0; m < D2_GDP_M; ++m) s_v[t][m][lane] = ct[(m * D2_GDP_HV + h) * D2_GDP_DV + lane];
         }
-        const float *qp = ct + D2_CONV_V + D2_CONV_KEY + kh * D2_GDP_DK;
-        float y = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < D2_GDP_DK; ++i) y += qp[i] * s[i];
-        out[static_cast<size_t>(t) * H + h * D2_GDP_DV + lane] = y;
+        {
+            const int t = lane >> 2, m = lane & 3;
+            if (t < nt) {
+                if (m < D2_GDP_M) {
+                    s_g[t][m] = ops::sigmoid(b[(static_cast<size_t>(t0 + t) * D2_GDP_M + m) * D2_GDP_HV + h]);
+                } else {
+                    const float ax = a[static_cast<size_t>(t0 + t) * D2_GDP_HV + h] + bias;
+                    s_g[t][m] = expf(-rate * (ax > 20.0f ? ax : log1pf(expf(ax))));
+                }
+            }
+        }
+        __syncthreads();
+        for (int t = 0; t < nt; ++t) {
+            const float decay = s_g[t][D2_GDP_M];
+            #pragma unroll
+            for (int i = 0; i < D2_GDP_DK; ++i) s[i] *= decay;
+            #pragma unroll 1
+            for (int m = 0; m < D2_GDP_M; ++m) {
+                float4 k[D2_GDP_DK / 4];
+                float pred = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < D2_GDP_DK / 4; ++i) k[i] = s_kq[t][m][i];
+                #pragma unroll
+                for (int i = 0; i < D2_GDP_DK / 4; ++i) {
+                    pred += k[i].x * s[4 * i]; pred += k[i].y * s[4 * i + 1];
+                    pred += k[i].z * s[4 * i + 2]; pred += k[i].w * s[4 * i + 3];
+                }
+                const float err = (s_v[t][m][lane] - pred) * s_g[t][m];
+                #pragma unroll
+                for (int i = 0; i < D2_GDP_DK / 4; ++i) {
+                    s[4 * i] += k[i].x * err; s[4 * i + 1] += k[i].y * err;
+                    s[4 * i + 2] += k[i].z * err; s[4 * i + 3] += k[i].w * err;
+                }
+            }
+            float y = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < D2_GDP_DK / 4; ++i) {
+                const float4 q = s_kq[t][D2_GDP_M][i];
+                y += q.x * s[4 * i]; y += q.y * s[4 * i + 1]; y += q.z * s[4 * i + 2]; y += q.w * s[4 * i + 3];
+            }
+            out[static_cast<size_t>(t0 + t) * H + h * D2_GDP_DV + lane] = y;
+        }
+        __syncthreads();
     }
     #pragma unroll
     for (int i = 0; i < D2_GDP_DK; ++i) sp[i * D2_GDP_DV] = s[i];
@@ -241,6 +352,11 @@ __global__ void k_kv_decode(const uint8_t *cache, float *out) {
         cache + static_cast<size_t>(blockIdx.y) * kRowBytes<BITS>, i / D2_HEAD_DIM, (i / 32) % 4, i % 32);
 }
 
+__device__ __forceinline__ float4 d_half4(uint2 v) {
+    auto f = [](uint32_t h) { return quant::fp16_to_float(static_cast<uint16_t>(h)); };
+    return make_float4(f(v.x & 0xffffu), f(v.x >> 16), f(v.y & 0xffffu), f(v.y >> 16));
+}
+
 constexpr int kKeyTile = 32;   // keys decoded into shared memory at a time
 constexpr int kTokPerBlock = 8;
 constexpr int kAttnWarps = 3 * kTokPerBlock; // one warp per query: 3 query heads of one KV head x 8 tokens
@@ -271,6 +387,21 @@ __global__ void __launch_bounds__(kAttnThreads) k_attention(
 
     float m = -INFINITY, sum = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int k0 = first; k0 < block_end; k0 += kKeyTile) {
+        if constexpr (BK == 16 && BV == 16) { // one warp per key, 4 values per lane
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int key = warp + j * kAttnWarps, i = k0 + key;
+                if (key >= kKeyTile) break;
+                uint2 k = make_uint2(0u, 0u), v = k;
+                if (i < block_end) {
+                    const size_t at = static_cast<size_t>(i) * kRowBytes<16> + kvh * D2_HEAD_DIM * 2 + lane * 8;
+                    k = *reinterpret_cast<const uint2 *>(kc + at);
+                    v = *reinterpret_cast<const uint2 *>(vc + at);
+                }
+                s_k[key * 32 + lane] = d_half4(k);
+                s_v[key * 32 + lane] = d_half4(v);
+            }
+        } else
         // item = (key, group of 32) -> one warp per item
         for (int item = warp; item < kKeyTile * 4; item += kAttnWarps) {
             const int key = item >> 2, g = item & 3, i = k0 + key;
@@ -290,14 +421,7 @@ __global__ void __launch_bounds__(kAttnThreads) k_attention(
                 const float4 kv = s_k[i * 32 + lane];
                 s[i] = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
             }
-            // reduce-scatter over the warp: afterwards lane i holds the dot product with key i
-            #pragma unroll
-            for (int n = kKeyTile / 2; n > 0; n >>= 1) {
-                const int hi = (lane & n) ? n : 0;
-                #pragma unroll
-                for (int i = 0; i < n; ++i)
-                    s[i] = s[i + hi] + __shfl_xor_sync(0xffffffffu, s[i + (n - hi)], n);
-            }
+            ops::warp_sum_halving<16, kKeyTile>(s, lane); // afterwards lane i holds the dot product with key i
             const float score = k0 + lane < n_valid ? s[0] * scale : -INFINITY;
             float tm = score;
             #pragma unroll
@@ -375,15 +499,16 @@ void d2_embed(const void *d_table, uint32_t qtype, const int32_t *d_ids, float *
     k_embed<<<dim3(H / 256, T), 256, 0, s>>>(static_cast<const uint8_t *>(d_table), qtype, d_ids, d_out);
 }
 void d2_group_norm(const float *x, const float *gate, const float *w, float *y, int n, int group, int T,
-                   cudaStream_t s) {
-    k_group_norm<<<dim3(n / group, T), 256, 0, s>>>(x, gate, w, y, n, group);
+                   cudaStream_t s, const D2Affine &f, const D2QuantOut &out) {
+    const dim3 grid(n / group, T);
+    if (group == H) k_group_norm<H><<<grid, kNormThreads<H>, 0, s>>>(x, gate, w, y, n, f, out);
+    else k_group_norm<D2_NORM_GROUP_DIM><<<grid, kNormThreads<D2_NORM_GROUP_DIM>, 0, s>>>(x, gate, w, y, n, f, out);
 }
-void d2_affine(float *y, const float *x, const float *a, const float *b, const float *c, const float *z,
-               int n, int T, cudaStream_t s) {
-    k_affine<<<dim3((n + 255) / 256, T), 256, 0, s>>>(y, x, a, b, c, z, n);
+void d2_affine(float *y, const float *x, const D2Affine &f, int n, int T, cudaStream_t s, const D2QuantOut &out) {
+    k_affine<<<dim3((n + 255) / 256, T), 256, 0, s>>>(y, x, f, n, out);
 }
-void d2_relu_sq(float *x, int n, int T, cudaStream_t s) {
-    k_relu_sq<<<dim3((n + 255) / 256, T), 256, 0, s>>>(x, n);
+void d2_relu_sq(float *x, int n, int T, cudaStream_t s, const D2QuantOut &out) {
+    k_relu_sq<<<dim3((n + 255) / 256, T), 256, 0, s>>>(x, n, out);
 }
 void d2_state_update(float *state, const float *xr, const float *p, const float *bias, const float *g,
                      int T, cudaStream_t s) {
@@ -392,16 +517,10 @@ void d2_state_update(float *state, const float *xr, const float *p, const float 
 void d2_gdp_mixer(const float *v, const float *k, const float *q, const float *conv_w, float *hist, float *conv,
                   const float *a, const float *b, const float *A_log, const float *dt_bias, float *state, float *out,
                   int T, cudaStream_t s) {
-    const float *src[3] = {v, k, q};
-    const int width[3] = {D2_CONV_V, D2_CONV_KEY, D2_CONV_Q};
-    for (int i = 0, off = 0; i < 3; off += width[i++])
-        k_conv<<<(width[i] + 255) / 256, 256, 0, s>>>(src[i], conv_w + static_cast<size_t>(off) * D2_CONV_K,
-                                                      hist + static_cast<size_t>(off) * 3, conv + off,
-                                                      D2_CONV_DIM, width[i], T);
-    // segments of D2_GDP_DK: 24 keys per token, then 8 queries scaled by dk^-0.5 = 0.125
+    static_assert(D2_CONV_V % 256 == 0 && D2_CONV_KEY % 256 == 0 && D2_CONV_Q % 256 == 0, "k_conv blocks");
+    k_conv<<<dim3(D2_CONV_DIM / 256, (T + kConvTok - 1) / kConvTok), 256, 0, s>>>(v, k, q, conv_w, hist, conv, T);
     static_assert(D2_GDP_DK == 64, "k_l2norm is written for 64");
-    k_l2norm<<<dim3(D2_CONV_KEY / D2_GDP_DK, T), 32, 0, s>>>(conv + D2_CONV_V, D2_CONV_DIM, 1.0f);
-    k_l2norm<<<dim3(D2_GDP_HK, T), 32, 0, s>>>(conv + D2_CONV_V + D2_CONV_KEY, D2_CONV_DIM, 0.125f);
+    k_l2norm<<<dim3((D2_CONV_KEY + D2_CONV_Q) / D2_GDP_DK, T), 32, 0, s>>>(conv);
     k_gdp<<<D2_GDP_HV, 32, 0, s>>>(conv, a, b, A_log, dt_bias, state, out, T);
 }
 void d2_wht(float *x, int n, bool inverse, cudaStream_t s) {
