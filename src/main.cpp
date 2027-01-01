@@ -64,6 +64,9 @@ int main(int argc, char **argv) {
         } else if (a == "--mtp-margin" && i + 1 < argc) {
             cfg.mtp_margin_tau = (float)atof(argv[++i]);
         }
+        else if (a == "--draft-model" && i + 1 < argc) cfg.draft_model = argv[++i];
+        else if (a == "--draft-vocab" && i + 1 < argc) cfg.draft_vocab = argv[++i];
+        else if (a == "--draft-conf" && i + 1 < argc) cfg.draft_conf = (float)atof(argv[++i]);
         else if (a == "--no-graph") cfg.use_graph = false;
         else if (a == "--no-doorbell") cfg.use_doorbell = false;
         else if (a == "--admit" && i + 1 < argc) cfg.admit_max = atoi(argv[++i]);
@@ -166,15 +169,17 @@ int main(int argc, char **argv) {
             tot.ms_verify += st.ms_verify; tot.ms_commit += st.ms_commit; tot.ms_draft += st.ms_draft;
             tot.drafted += st.drafted; tot.accepted += st.accepted;
             tot.lookup_steps += st.lookup_steps; tot.mtp_steps += st.mtp_steps;
+            tot.rounds += st.rounds;
         }
         printf("\n[LEANLAB_SUITE] %d tok | total=%.3fs (%.2f agg) | pf=%.3fs | dec=%.3fs -> %.2f agg DEC tok/s (mean %.2f) | slots=%d%s\n",
                tot_tok, tot_s, (double)tot_tok / tot_s, tot_pf_s, tot_dec_s,
                (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots(),
                eng.mtp_pinned() ? " (mtp_pinned)" : "");
         if (cfg.prof) {
-            printf("[LEANLAB_SUITE] Prof totals: verify=%.1f ms commit=%.1f ms draft=%.1f ms acc=%.1f%% (%d/%d) lk_steps=%d mtp_steps=%d\n",
+            printf("[LEANLAB_SUITE] Prof totals: verify=%.1f ms commit=%.1f ms draft=%.1f ms acc=%.1f%% (%d/%d) lk_steps=%d mtp_steps=%d rounds=%d (%.2f tok/round)\n",
                    tot.ms_verify, tot.ms_commit, tot.ms_draft, tot.drafted ? 100.0 * tot.accepted / tot.drafted : 0.0,
-                   tot.accepted, tot.drafted, tot.lookup_steps, tot.mtp_steps);
+                   tot.accepted, tot.drafted, tot.lookup_steps, tot.mtp_steps, tot.rounds,
+                   tot.rounds ? (double)(tot_tok - (int)suite.size()) / tot.rounds : 0.0);
             printf("[policy] %s\n", eng.policy_summary().c_str());
         }
         return save_profile() ? 0 : 1;

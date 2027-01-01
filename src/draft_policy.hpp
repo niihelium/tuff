@@ -43,7 +43,14 @@ public:
                            int match_len,
                            bool mtp_checked,
                            bool mtp_agreed,
-                           int mtp_T = 0) const;
+                           int mtp_T = 0,
+                           double draft_rate = 0.0) const;
+
+    // Block drafter (DFlash-2): one flat draft cost per round, whatever the window.
+    // Its measured tokens/ms, or the expected rate of a draft already paid for, is pick_lookup's `draft_rate`.
+    void observe_block(int T, int accepted, double verify_ms, double commit_ms, double draft_ms);
+    double block_rate() const { return block_ms_ > 0.0 ? block_tok_ / block_ms_ : 0.0; }
+    double paid_rate(double tokens, int T) const { return tokens / round_cost_ms(T, 0); }
 
     struct MtpChainState {
         double q = 1.0;
@@ -93,6 +100,7 @@ private:
 
     double mtp_expected_tokens(int T) const;
     double round_cost_ms(int T, int draft_steps) const;
+    void observe_commit_cost(double ms);
 
     int max_t_ = Q4_MAX_VERIFY_T;
     double switch_margin_ = 0.02;
@@ -103,6 +111,8 @@ private:
 
     double commit_ms_ = 0.0;
     double commit_n_ = 0.0;
+
+    double block_tok_ = 0.0, block_ms_ = 0.0; // EWMA per block-drafted round
 
     double draft_step_ms_ = 0.0;
     double draft_step_n_ = 0.0;

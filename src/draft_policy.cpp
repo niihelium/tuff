@@ -40,6 +40,7 @@ void DraftPolicy::reset() {
     // prompts; reset per-prompt acceptance statistics so prose/code switches adapt cleanly.
     mtp_tok_.fill(0.0);
     mtp_n_.fill(0.0);
+    block_tok_ = block_ms_ = 0.0;
     lk_ok_.fill(0.0);
     lk_bad_.fill(0.0);
     mg_ok_.fill(0.0);
@@ -187,6 +188,25 @@ void DraftPolicy::observe_verify_cost(int T, double ms) {
     cost_n_[T] += 1.0;
 }
 
+void DraftPolicy::observe_commit_cost(double commit_ms) {
+    if (commit_ms > 0.0 && std::isfinite(commit_ms)) {
+        const double cs = commit_n_ > 0.0 ? std::clamp(commit_ms, 0.4 * commit_ms_, 2.0 * commit_ms_) : commit_ms;
+        const double alpha = std::max(kCostAlpha, 1.0 / (commit_n_ + 1.0));
+        commit_ms_ = commit_n_ > 0.0 ? (1.0 - alpha) * commit_ms_ + alpha * cs : cs;
+        commit_n_ += 1.0;
+    }
+}
+
+void DraftPolicy::observe_block(int T, int accepted, double verify_ms, double commit_ms, double draft_ms) {
+    observe_verify_cost(T, verify_ms);
+    observe_commit_cost(commit_ms);
+    const double ms = verify_ms + commit_ms + draft_ms;
+    if (!(ms > 0.0) || !std::isfinite(ms)) return;
+    const double a = block_ms_ > 0.0 ? kTokAlpha : 1.0;
+    block_tok_ += a * (accepted + 1 - block_tok_);
+    block_ms_ += a * (ms - block_ms_);
+}
+
 void DraftPolicy::observe_lookup(int T,
                                  int accepted,
                                  int match_len,
@@ -197,12 +217,7 @@ void DraftPolicy::observe_lookup(int T,
     const double vms = verify_ms > 0.0 ? verify_ms : (total_ms > 0.0 ? total_ms : 0.0);
     if (vms > 0.0) observe_verify_cost(T, vms);
 
-    if (commit_ms > 0.0 && std::isfinite(commit_ms)) {
-        const double cs = commit_n_ > 0.0 ? std::clamp(commit_ms, 0.4 * commit_ms_, 2.0 * commit_ms_) : commit_ms;
-        const double alpha = std::max(kCostAlpha, 1.0 / (commit_n_ + 1.0));
-        commit_ms_ = commit_n_ > 0.0 ? (1.0 - alpha) * commit_ms_ + alpha * cs : cs;
-        commit_n_ += 1.0;
-    }
+    observe_commit_cost(commit_ms);
 
     if (T >= 2) {
         const int acc = std::clamp(accepted, 0, T - 1);
@@ -224,12 +239,7 @@ void DraftPolicy::observe_mtp(int T,
     const double vms = verify_ms > 0.0 ? verify_ms : (total_ms > 0.0 ? total_ms : 0.0);
     if (vms > 0.0) observe_verify_cost(T, vms);
 
-    if (commit_ms > 0.0 && std::isfinite(commit_ms)) {
-        const double cs = commit_n_ > 0.0 ? std::clamp(commit_ms, 0.4 * commit_ms_, 2.0 * commit_ms_) : commit_ms;
-        const double alpha = std::max(kCostAlpha, 1.0 / (commit_n_ + 1.0));
-        commit_ms_ = commit_n_ > 0.0 ? (1.0 - alpha) * commit_ms_ + alpha * cs : cs;
-        commit_n_ += 1.0;
-    }
+    observe_commit_cost(commit_ms);
 
     if (drafted > 0 && draft_ms > 0.0 && std::isfinite(draft_ms)) {
         const double step = draft_ms / static_cast<double>(drafted);
@@ -260,7 +270,8 @@ DraftPolicy::LookupPick DraftPolicy::pick_lookup(int avail_k,
                                                  int match_len,
                                                  bool mtp_checked,
                                                  bool mtp_agreed,
-                                                 int mtp_T) const {
+                                                 int mtp_T,
+                                                 double draft_rate) const {
     LookupPick out;
     if (avail_k <= 0 || match_len < 3) return out;
 
@@ -273,7 +284,9 @@ DraftPolicy::LookupPick DraftPolicy::pick_lookup(int avail_k,
     // while lookup pays zero draft cost.
     const int mtp_cap = std::min(kMtpMaxT, max_t_);
     double base = 0.0;
-    if (mtp_T >= 1) {
+    if (draft_rate > 0.0) {
+        base = draft_rate;
+    } else if (mtp_T >= 1) {
         const int t_ref = std::clamp(mtp_T, 1, mtp_cap);
         base = mtp_expected_tokens(t_ref) / round_cost_ms(t_ref, t_ref - 1);
     } else {

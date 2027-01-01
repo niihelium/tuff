@@ -40,6 +40,7 @@ inline constexpr const char *kEnvPinnedArena = "TUFF_PINNED_ARENA"; // default O
 inline constexpr const char *kEnvPfCpuShare = "TUFF_PF_CPU_SHARE"; // default ON (layer-major prefill of short prompts: rarely used missed experts run on the CPU)
 inline constexpr const char *kEnvPfCpuMaxCnt = "TUFF_PF_CPU_MAX_CNT"; // default 12 (an expert serving at most this many tokens of the super-chunk may go to the CPU)
 inline constexpr const char *kEnvPfCpuMaxPrompt = "TUFF_PF_CPU_MAX_PROMPT"; // default 2048 (longest prompt that uses TUFF_PF_CPU_SHARE)
+inline constexpr const char *kEnvDflash2 = "TUFF_DFLASH2"; // default unset (0: ignore --draft-model; else the DFlash-2 pack to use when --draft-model is absent)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;

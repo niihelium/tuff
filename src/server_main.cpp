@@ -859,6 +859,9 @@ int main(int argc, char **argv) {
                    "  --lookup-max-t <n>         max lookup verify window (default: 12)\n"
                    "  --mtp-vocab <n>            draft head vocab cap (default: 96000)\n"
                    "  --mtp-margin <f>           margin threshold (default: 2.5)\n"
+                   "  --draft-model <pack>       DFlash-2 drafter instead of MTP; --spec then allows 0..7 (default: 7)\n"
+                   "  --draft-vocab <file>       int32 ids the DFlash-2 head scores (default: first --mtp-vocab rows)\n"
+                   "  --draft-conf <p>           DFlash-2 cumulative confidence cutoff (default: 0.35)\n"
                    "  --pin-mtp                  pin all 256 blk.40 experts in VRAM\n"
                    "  --no-pin-mtp               keep blk.40 in the shared cache (default)\n"
                    "  --reserve-mib <n>          VRAM reserve MiB (default: 256)\n"
@@ -897,6 +900,9 @@ int main(int argc, char **argv) {
         else if (a == "--lookup-max-t" && i + 1 < argc) st.cfg.lookup_max_t = atoi(argv[++i]);
         else if (a == "--mtp-vocab" && i + 1 < argc) st.cfg.mtp_vocab = atoi(argv[++i]);
         else if (a == "--mtp-margin" && i + 1 < argc) st.cfg.mtp_margin_tau = (float)atof(argv[++i]);
+        else if (a == "--draft-model" && i + 1 < argc) st.cfg.draft_model = argv[++i];
+        else if (a == "--draft-vocab" && i + 1 < argc) st.cfg.draft_vocab = argv[++i];
+        else if (a == "--draft-conf" && i + 1 < argc) st.cfg.draft_conf = (float)atof(argv[++i]);
         else if (a == "--pin-mtp") st.cfg.pin_mtp = true;
         else if (a == "--no-pin-mtp") st.cfg.pin_mtp = false;
         else if (a == "--reserve-mib" && i + 1 < argc) st.cfg.reserve_mib = atoi(argv[++i]);
