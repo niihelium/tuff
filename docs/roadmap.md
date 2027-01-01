@@ -57,6 +57,7 @@ Previous Strata comparisons used the stale `0.1.99` (`v0.2.47`) binary and pre-I
 - **Pinned expert pack (`TUFF_PINNED_ARENA=1`, default off):** keeps `experts_gpu.q4p` in page-locked RAM, so uploads skip the staging copy. Costs the size of the file in RAM (`15.7 GiB` on UD3.5) and a read of the file at every start.
 - **Stage 2 — Kernels (`900–1,150 tok/s` [est]):**
   - **Status: done, default on** (`TUFF_PF_DENSE_FAST`, `TUFF_PF_MOE_BIGTILE`, `TUFF_PF_QSA_FAST`, `TUFF_PF_GDN_FAST`; `0` restores the old kernels). `4,554-tok`, `--pf-chunk 512`: UD3.5 `484 → 1,111 tok/s`, Q3_K `426 → 1,085 tok/s`. Upload wait is now visible (`dma_wait` `0.7–0.9 s`): see Stage 3. `Q2_0` expert layers still use the 8-token kernels.
+  - **Second pass, default on** (`TUFF_PF_Q80_PIPE`, `TUFF_PF_GDN_CHUNK`): `cp.async` two-stage `Q8_0` GEMM (bit-identical, `1.2–2.1x` at `T=512`) and a 16-token FP32 GDN scan (`2.0x`). `4,554-tok`, `--pf-chunk 512`, same session, flags off → on: UD3.5 `1,091 → 1,181 tok/s`, Q3_K `1,044 → 1,136 tok/s`; Pass A `-18%` on both.
   - Larger expert tiles than `Q4_PF_MOE_TILE=8`, then fused `sm_86` int8 `mma.sync` MoE kernels (`IQ3_S`/`IQ4_XS` GU + SwiGLU + `Q4_K` down).
   - Dense prefill upgrades: BF16/F32 GEMM/TC path (93 MB F32 + 71 MB BF16) and batched path for `nextn_eh_proj` (`Q4_K` MTP warm-up currently falls back to 4-row `dense_gemv`).
 
@@ -71,7 +72,7 @@ Previous Strata comparisons used the stale `0.1.99` (`v0.2.47`) binary and pre-I
 | 4.3 | **MTP async graph chain (mapped `h_out_` spin)** | dsh #5 | `+5–8%` decode while MTP active | M / Low | Remove per-step `cudaStreamSynchronize` (`src/engine.cu:2104,2235`) using per-step graphs + mapped pinned token/margin buffers (Strata `core/mtp.cpp:3069-3345`). |
 | 4.4 | **Hugepage-backed anonymous CPU expert buffer** | Claude #6 | `0–10%` of CPU-miss time | S / Low (~16.6 GB RAM) | Only if Priority 2 `smaps` confirms `MADV_HUGEPAGE` no-ops on `ntfs3`. |
 | 4.5 | **Strata `sm_86` graph branches (`SIDE_MIXER=2`) + HC/dense fusion** | dsh #6 (Claude lower: `0–3%`) | `+2–8%` short-ctx decode (more long-ctx) | M–L / Low–Med | Fork GDN `beta_alpha` beside `attn_qkv_gate` and QSA indexer beside Q/K/V; fuse HC up + gate-reduce, fold GDN output `q8_1` quant; evaluate `Q8_V70` / `sh9` act staging. |
-| 4.6 | **`QSA_ROWS` register-resident block scorer** (`H89`) | dsh §2(c) | `~0%` short-ctx, `+1–3%` at `4K–131K` | M / Low (bit-exact) | Long-context follow-up (`qsa_select.cu:4518-4669`). |
+| 4.6 | **`QSA_ROWS` register-resident block scorer** (`H89`) — **done, `TUFF_QSA_ROWS=1` by default** | dsh §2(c) | Kernel only, simulated `128K` context: `T=4` `194 → 60 us`, `T=512` `23.9 → 4.4 ms`; `~0%` at `4K`. Long-context end to end not measured | M / bit-exact | Also tiles prefill queries by 8. Parity: `tests/test_prefill_kernels.cu`. |
 | 4.7 | **DFlash-2 block drafter** | Both | **`+6.4%` mean / `+8.3–9.2%` code** (measured in Strata v0.2.48) | L / Med–High | **Cleared lowered gate** (above `+10%` was too strict for single-digit decode gains). Local pack fits (`taps 19,23,27,31,35`); reuse resident `Q6_K` head, apply `draft-conf 0.35` window cap so `T=8` misses don't overwhelm 8 GB. |
 
 ---

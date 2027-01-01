@@ -2358,6 +2358,96 @@ void k_gemm_q8_0_q8_1_mma_t(
     }
 }
 
+// Same sums and float order as k_gemm_q8_0_q8_1_mma_t (bit-identical) with two stages: while 4 blocks of k compute, the
+// next 4 load by cp.async, and one barrier per round covers both. CTA = 64 rows x 64 tokens, one warp = 16 rows.
+// Needs in_dim % 256 == 0 and 16-byte aligned W, X: a weight row is then a multiple of 272 bytes, and an odd round (at
+// 8 mod 16) is copied from 8 bytes earlier, so every round is 144 bytes for a weight row and for a token.
+__global__ __launch_bounds__(128)
+void k_gemm_q8_0_q8_1_mma_pipe(
+    const uint8_t * __restrict__ W,
+    const DenseQ81Block * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows,
+    int T
+) {
+    constexpr int M = 64, TG = M / 8, KS = 4;
+    constexpr int RS = 36; // words per staged row or token
+    const int nb   = in_dim >> 5;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31, s = lane & 3;
+    const int tok_tile = blockIdx.x * M, row_tile = blockIdx.y * M;
+    const int rl = (tid >> 5) * 16 + (lane >> 2), row = row_tile + rl;
+
+    __shared__ __align__(16) uint32_t s_w[2][M * RS];
+    __shared__ __align__(16) uint32_t s_x[2][M * RS];
+
+    // Rows and tokens past the end stay unset: their results are not written.
+    auto stage = [&](int r) {
+        for (int j = tid; j < M * RS / 4; j += 128) {
+            const int l = j / (RS / 4), p = j % (RS / 4);
+            if (row_tile + l < n_rows) {
+                ops::cp_async16(s_w[r & 1] + l * RS + p * 4,
+                                W + (static_cast<size_t>(row_tile + l) * nb + r * KS) * sizeof(BlkQ8_0) - (r & 1) * 8 + p * 16);
+            }
+            if (tok_tile + l < T) {
+                ops::cp_async16(s_x[r & 1] + l * RS + p * 4,
+                                reinterpret_cast<const uint8_t *>(X + static_cast<size_t>(tok_tile + l) * nb + r * KS) + p * 16);
+            }
+        }
+    };
+
+    float acc[TG][4];
+    #pragma unroll
+    for (int g = 0; g < TG; ++g)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g][i] = 0.0f;
+
+    const int rounds = nb / KS;
+    stage(0);
+    for (int r = 0; r < rounds; ++r) {
+        ops::cp_async_wait();
+        __syncthreads(); // round r is staged, and round r - 1 is done with the other buffer
+        if (r + 1 < rounds) stage(r + 1);
+        #pragma unroll
+        for (int k = 0; k < KS; ++k) {
+            const uint32_t *r0 = s_w[r & 1] + rl * RS + (r & 1) * 2 + (k * 34) / 4, *r1 = r0 + 8 * RS;
+            uint32_t a0, a1, a2, a3; float d0, d1;
+            if (k & 1) {
+                a0 = r0[1 + s]; a2 = r0[5 + s]; a1 = r1[1 + s]; a3 = r1[5 + s];
+                d0 = d_fp16(r0[0] >> 16); d1 = d_fp16(r1[0] >> 16);
+            } else {
+                a0 = __funnelshift_r(r0[s], r0[s + 1], 16); a2 = __funnelshift_r(r0[s + 4], r0[s + 5], 16);
+                a1 = __funnelshift_r(r1[s], r1[s + 1], 16); a3 = __funnelshift_r(r1[s + 4], r1[s + 5], 16);
+                d0 = d_fp16(r0[0] & 0xffff); d1 = d_fp16(r1[0] & 0xffff);
+            }
+            #pragma unroll
+            for (int g = 0; g < TG; ++g) {
+                const uint32_t *x = s_x[r & 1] + g * 8 * RS + k * 9; // {d, qs[8]} of 8 tokens, RS apart
+                const uint32_t *xp = x + (lane >> 2) * RS + 1 + s;
+                const float x0 = __uint_as_float(x[2 * s * RS]), x1 = __uint_as_float(x[(2 * s + 1) * RS]);
+                int c[4];
+                ops::mma_m16n8k32_biased(c, a0, a1, a2, a3, xp[0], xp[4]);
+                acc[g][0] += (d0 * x0) * ops::mma_f32(c[0]);
+                acc[g][1] += (d0 * x1) * ops::mma_f32(c[1]);
+                acc[g][2] += (d1 * x0) * ops::mma_f32(c[2]);
+                acc[g][3] += (d1 * x1) * ops::mma_f32(c[3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < TG; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int tok = tok_tile + g * 8 + 2 * s + i;
+            if (tok >= T) continue;
+            float *y = Y + static_cast<size_t>(tok) * n_rows + row;
+            if (row < n_rows) y[0] = acc[g][i];
+            if (row + 8 < n_rows) y[8] = acc[g][2 + i];
+        }
+    }
+}
+
 // FP32 GEMM for chunked prefill, weights F32, BF16 or Q4_K (dequantized while staging).
 // CTA = 64 tokens x 64 rows, thread tile 4 x 4; 32 columns of k staged per round.
 template <int QT>
@@ -2690,7 +2780,10 @@ void dense_gemv_prefill(
         const uint8_t *w = reinterpret_cast<const uint8_t *>(W.dev);
         const int gx = (T + 63) / 64;
         if (W.qtype == QT_Q8_0 && d_q8) {
-            if (W.out_dim >= 512) {
+            const bool aligned = ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(d_q8)) & 15) == 0;
+            if ((W.in_dim & 255) == 0 && aligned && runtime::env_on(runtime::kEnvPfQ80Pipe, true)) {
+                k_gemm_q8_0_q8_1_mma_pipe<<<dim3(gx, (W.out_dim + 63) / 64), 128, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
+            } else if (W.out_dim >= 512) {
                 k_gemm_q8_0_q8_1_mma_t<8, 1, 8><<<dim3(gx, (W.out_dim + 127) / 128), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
             } else {
                 k_gemm_q8_0_q8_1_mma_t<4, 2, 4><<<dim3(gx, (W.out_dim + 63) / 64), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);

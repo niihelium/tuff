@@ -124,6 +124,10 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
   - Tuff files: `src/dflash2_drafter.{hpp,cu}` (DF2P v1 loader, context ring, causal block,
     top-16 selector), `tests/test_dflash2.py` (numpy port of the reference math).
   - Weights are not included: `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0.
+- **Chunked GDN prefill scan (algebra; kernel written for Tuff):**
+  - Reference: `gdn_chunk_prep_kernel` / `gdn_chunk_scan_kernel` in `engine/src/prefill/kernels.cu`.
+  - Tuff kernel: `k_gdn_state_update_prefill_chunk` in `src/kernels_gdn_qsa.cu`. It takes 16 tokens per step instead
+    of 32, one block per value head, and solves the tokens in order instead of inverting `I + A`.
 - **QSA / indexer sparse attention (ported/adapted):**
   - Upstream checkout commit: `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2`
     (`/home/nii/src/Strata`, Dec 2026); Strata is MIT, Copyright (c) 2026 Niko1221

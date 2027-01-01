@@ -29,6 +29,26 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// warp_sum of N = 2^n values at once, same bits: each exchange halves the values a lane still holds, so N <= 32
+// values take about N shuffles instead of 5 N. With M = 16 the sum of value i ends in v[0] of lanes i * 32 / N and up.
+// A smaller M sums over groups of 2 M lanes. Recursive, because ptxas keeps v on the stack if this is a loop.
+template <int M, int N, int SZ>
+__device__ __forceinline__ void warp_sum_halving(float (&v)[SZ], int lane) {
+    if constexpr (M > 0) {
+        if constexpr (N > 1) {
+            const bool up = lane & M;
+            #pragma unroll
+            for (int i = 0; i < N / 2; ++i) {
+                const float a = v[i], b = v[i + N / 2];
+                v[i] = (up ? b : a) + __shfl_xor_sync(0xffffffffu, up ? a : b, M);
+            }
+        } else {
+            v[0] += __shfl_xor_sync(0xffffffffu, v[0], M);
+        }
+        warp_sum_halving<M / 2, (N > 1 ? N / 2 : 1)>(v, lane);
+    }
+}
+
 __device__ __forceinline__ float warp_max(float v) {
     #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) {

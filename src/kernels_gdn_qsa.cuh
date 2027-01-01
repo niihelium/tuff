@@ -195,6 +195,19 @@ void attn_prep_rope_kv_devpos(
     int layer_id,
     cudaStream_t s);
 
+// Indexer block scores sum_h relu(q_h . k_b) for T queries at pos0.. (or *d_pos0..); called by the two below.
+void qsa_block_scores(
+    const float *d_pooled,
+    const float *d_ix_q,
+    int pos0,
+    const int *d_pos0,
+    int T,
+    int n_blocks,
+    int scores_stride,
+    float *d_scores,
+    cudaStream_t s
+);
+
 // QSA indexer projection + block pooling + block top-k selection + shared-KV GQA attention.
 // Matches runtime/include/qwen4_qsa.cuh math; applies inverse Signed-FWHT-256 on V output in KV_K8V4 mode.
 // Note: d_ix_scores must hold at least max(T * max_blocks, T * Q4_IDX_DIM) floats because it is

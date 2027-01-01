@@ -30,5 +30,12 @@ __device__ __forceinline__ void mma_m16n8k16_biased(int (&c)[4], uint32_t a0, ui
         : "r"(a0), "r"(a1), "r"(b0), "r"(kMmaBias));
 }
 
+// Non-blocking 16-byte copy, both addresses 16-byte aligned. Readable by the block after cp_async_wait + __syncthreads.
+__device__ __forceinline__ void cp_async16(void *shared, const void *global) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(shared))), "l"(global));
+}
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_all;" ::); }
+
 } // namespace ops
 } // namespace leanlab
