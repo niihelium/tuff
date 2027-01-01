@@ -3822,7 +3822,7 @@ static void moe_launch_grouped_hits_impl(
     }
 
     // Multi-slice dispatch for T = 5..Q4_MAX_VERIFY_T (static unroll at CUDA graph capture time).
-    static const bool wide = runtime::env_on(runtime::kEnvWideT, false);
+    static const bool wide = runtime::env_on(runtime::kEnvWideT, true);
     const int step = wide ? 8 : 4;
     for (int t0 = 0; t0 < T; t0 += step) {
         const int c = (T - t0 > step) ? step : (T - t0);

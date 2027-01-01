@@ -2547,11 +2547,15 @@ static void dispatch_dense_gemv_wide_t(
             k_gemv_bf16_t<N_TOK><<<(W.out_dim + 3) / 4, 128, 0, s>>>(
                 reinterpret_cast<const uint16_t *>(W.dev), d_x, d_y, W.in_dim, W.out_dim);
             break;
+        case QT_F32:
+            k_gemv_f32_t<N_TOK><<<(W.out_dim + 3) / 4, 128, 0, s>>>(
+                reinterpret_cast<const float *>(W.dev), d_x, d_y, W.in_dim, W.out_dim);
+            break;
     }
 }
 
 static bool wide_on() {
-    static const bool on = runtime::env_on(runtime::kEnvWideT, false);
+    static const bool on = runtime::env_on(runtime::kEnvWideT, true);
     return on;
 }
 
@@ -2624,10 +2628,10 @@ void dense_gemv(
     if (T <= 0 || W.in_dim <= 0 || W.out_dim <= 0 || !W.dev) return;
     const int nb_q8 = W.in_dim >> 5;
     const bool q8_in = d_q8 && (W.in_dim & 31) == 0;
-    const bool wide = wide_on() && (W.qtype == QT_BF16 ||
+    const bool wide = wide_on() && (W.qtype == QT_BF16 || W.qtype == QT_F32 ||
                                     (W.qtype == QT_Q8_0 && q8_in) ||
                                     (W.qtype == QT_Q6_K && q8_in && (W.in_dim % QK_K) == 0));
-    const size_t smem_per_tok = W.qtype == QT_BF16 ? 0 : static_cast<size_t>(nb_q8) * 36ULL;
+    const size_t smem_per_tok = W.qtype == QT_BF16 || W.qtype == QT_F32 ? 0 : static_cast<size_t>(nb_q8) * 36ULL;
     // Even block count only; T=1 stays on the old kernel (already at the DRAM read ceiling).
     const bool q6_i4 = q6_i4_on() && W.qtype == QT_Q6_K && q8_in &&
                        (W.in_dim % (2 * QK_K)) == 0 && W.out_dim >= 4096;

@@ -9,7 +9,7 @@ namespace runtime {
 // same semantics: unset => default_on; set => atoi(value) != 0.
 inline constexpr const char *kEnvSplitKAttn = "TUFF_SPLIT_K_ATTN"; // default ON
 inline constexpr const char *kEnvFusedShexp = "TUFF_FUSED_SHEXP"; // default ON
-inline constexpr const char *kEnvWideT      = "TUFF_WIDE_T";      // default OFF
+inline constexpr const char *kEnvWideT      = "TUFF_WIDE_T";      // default ON (T >= 5: one weight pass per up to 8/12 tokens, bit-identical)
 inline constexpr const char *kEnvFusedGdn   = "TUFF_FUSED_GDN";   // reserved (default ON)
 inline constexpr const char *kEnvOpt4Aff    = "TUFF_OPT4_AFF";    // default ON (+13.6% prefill, +13.9% agg DEC)
 inline constexpr const char *kEnvAdmitOverlap = "TUFF_ADMIT_OVERLAP"; // default OFF (opt-in for synergy tests)
