@@ -60,6 +60,12 @@ static inline bool zen3_q45k_enabled() {
     return on;
 }
 
+// Part of the Zen 3 Q4_K family, so TUFF_ZEN3_Q45K=0 disables it too.
+static inline bool iter3_q4k_enabled() {
+    static const bool on = env_on(runtime::kEnvIter3CpuQ4k, true) && zen3_q45k_enabled();
+    return on;
+}
+
 static inline bool zen3_iq_enabled() {
     static const bool on = env_on(runtime::kEnvZen3Iq, true);
     return on;
@@ -1133,11 +1139,17 @@ static inline void q4k_rows_chunk_zen3(const uint8_t *w, size_t row_bytes, int n
 static inline bool q4k_rows_zen3(const uint8_t *w, size_t row_bytes, int n,
                                  const block_q8_K *const *act, int nt,
                                  float *const *out, int r0, int r1) {
-    if (n != Q4_INTER || nt < 2 || nt > 4) return false;
+    const bool wide = iter3_q4k_enabled();
+    if (n != Q4_INTER || nt < (wide ? 1 : 2) || nt > (wide ? 8 : 4)) return false;
     switch (nt) {
+        case 1: q4k_rows_chunk_zen3<1>(w, row_bytes, n, act, out, r0, r1); break;
         case 2: q4k_rows_chunk_zen3<2>(w, row_bytes, n, act, out, r0, r1); break;
         case 3: q4k_rows_chunk_zen3<3>(w, row_bytes, n, act, out, r0, r1); break;
-        default: q4k_rows_chunk_zen3<4>(w, row_bytes, n, act, out, r0, r1); break;
+        case 4: q4k_rows_chunk_zen3<4>(w, row_bytes, n, act, out, r0, r1); break;
+        case 5: q4k_rows_chunk_zen3<5>(w, row_bytes, n, act, out, r0, r1); break;
+        case 6: q4k_rows_chunk_zen3<6>(w, row_bytes, n, act, out, r0, r1); break;
+        case 7: q4k_rows_chunk_zen3<7>(w, row_bytes, n, act, out, r0, r1); break;
+        default: q4k_rows_chunk_zen3<8>(w, row_bytes, n, act, out, r0, r1); break;
     }
     return true;
 }
@@ -1624,6 +1636,22 @@ static inline void dot_row_dispatch(uint32_t qt, int n, const uint8_t *row,
         }
         return;
     }
+    if (qt == QT_Q4_K && iter3_q4k_enabled()) {
+        const auto *w = reinterpret_cast<const block_q4_K *>(row);
+        for (int p = 0; p < nt; p += 8) {
+            switch (std::min(8, nt - p)) {
+                case 1: q4k_dot_zen3_t<1>(n, w, yk + p, out + p); break;
+                case 2: q4k_dot_zen3_t<2>(n, w, yk + p, out + p); break;
+                case 3: q4k_dot_zen3_t<3>(n, w, yk + p, out + p); break;
+                case 4: q4k_dot_zen3_t<4>(n, w, yk + p, out + p); break;
+                case 5: q4k_dot_zen3_t<5>(n, w, yk + p, out + p); break;
+                case 6: q4k_dot_zen3_t<6>(n, w, yk + p, out + p); break;
+                case 7: q4k_dot_zen3_t<7>(n, w, yk + p, out + p); break;
+                default: q4k_dot_zen3_t<8>(n, w, yk + p, out + p); break;
+            }
+        }
+        return;
+    }
     if (zen3_q45k_enabled() && nt >= 2 && nt <= 4) {
         if (qt == QT_Q4_K) {
             const auto *w = reinterpret_cast<const block_q4_K *>(row);
@@ -1816,13 +1844,14 @@ static void run_job_worker(JobCtx *c) {
         iq_t8(c->desc.gate_qtype) && iq_t8(c->desc.up_qtype);
     const bool zen3_dn_iq = zen3_iq && iq_t8(c->desc.down_qtype);
     const int gu_tok_chunk = (zen3_gu || zen3_gu_iq) ? 8 : 4;
-    const int dn_tok_chunk = (zen3_dn || zen3_dn_iq) ? 8 : 4;
+    const bool q4k_dn8 = iter3_q4k_enabled() && c->desc.down_qtype == QT_Q4_K;
+    const int dn_tok_chunk = (zen3_dn || zen3_dn_iq || q4k_dn8) ? 8 : 4;
     const bool zen3_q45k = zen3_q45k_enabled();
     const bool zen3_gu45k = zen3_q45k && n_embd == Q4_N_EMBD &&
         inter == Q4_INTER && c->desc.gate_qtype == c->desc.up_qtype &&
         (c->desc.gate_qtype == QT_Q4_K || c->desc.gate_qtype == QT_Q5_K) &&
         c->desc.gate_bytes == c->desc.up_bytes;
-    alignas(32) float zen3_down_buf[4][kMaxMoEEmbd];
+    alignas(32) float zen3_down_buf[8][kMaxMoEEmbd];
 
     // Phase A: Gate + Up + SiLU (1 weight load reused across all nt tokens of expert u)
     for (;;) {
@@ -1947,9 +1976,11 @@ static void run_job_worker(JobCtx *c) {
 
             if (zen3_q45k && n_embd == Q4_N_EMBD && inter == Q4_INTER &&
                 (c->desc.down_qtype == QT_Q4_K || c->desc.down_qtype == QT_Q5_K) &&
-                nt >= 2 && nt <= 4) {
-                float *dptr[4] = {zen3_down_buf[0], zen3_down_buf[1],
-                                  zen3_down_buf[2], zen3_down_buf[3]};
+                (q4k_dn8 ? nt <= 8 : nt >= 2 && nt <= 4)) {
+                float *dptr[8] = {zen3_down_buf[0], zen3_down_buf[1],
+                                  zen3_down_buf[2], zen3_down_buf[3],
+                                  zen3_down_buf[4], zen3_down_buf[5],
+                                  zen3_down_buf[6], zen3_down_buf[7]};
                 const bool ok = c->desc.down_qtype == QT_Q4_K
                     ? q4k_rows_zen3(dw, c->down_rb, inter, yk, nt, dptr, r0, r1)
                     : q5k_rows_zen3(dw, c->down_rb, 0, inter, yk, nt, dptr, r0, r1);
@@ -2312,6 +2343,88 @@ static inline void dot_tile_iq4xs(int nb, const uint8_t *row, size_t rb, int nr,
     }
 }
 
+// -----------------------------------------------------------------------------
+// Prefill Q4_K: unpack kPfRows weight rows once, then run all nt tokens against
+// them. The FP32 FMA and horizontal-sum order is that of q4k_dot_zen3_t, so
+// outputs are bit-identical to it. u4 x i8 maddubs pairs stay within int16.
+// -----------------------------------------------------------------------------
+struct Q4kPfBlk {
+    __m256i w[8];  // u8 codes [0,15]
+    __m256i sc[8]; // int16 group scales
+    __m128i mm;    // int16 group mins
+    float   dw, dm;
+};
+
+static inline void unpack_row_q4k(const block_q4_K *x, int nb, Q4kPfBlk *out) {
+    const __m256i lowmask = _mm256_set1_epi8(15);
+    for (int i = 0; i < nb; ++i) {
+        Q4kPfBlk &o = out[i];
+        o.dw = fp16_to_fp32(x[i].d);
+        o.dm = -fp16_to_fp32(x[i].dmin);
+        const __m128i sm = q45k_unpack_scales(x[i].scales);
+        const __m256i sc = _mm256_broadcastsi128_si256(sm);
+        o.mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        for (int g = 0; g < 4; ++g) {
+            const __m256i raw = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i *>(x[i].qs + 32 * g));
+            o.w[2 * g] = _mm256_and_si256(raw, lowmask);
+            o.w[2 * g + 1] = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+            o.sc[2 * g] = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            o.sc[2 * g + 1] = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+        }
+    }
+}
+
+template <int R>
+static inline void dot_unpacked_q4k(const Q4kPfBlk (*rows)[kPfMaxNb], int nb,
+                                    const block_q8_K *y, const int *tok, int nt,
+                                    float *__restrict out, int stride) {
+    for (int t = 0; t < nt; ++t) {
+        const block_q8_K *yt = y + static_cast<size_t>(tok ? tok[t] : t) * nb;
+        __m256 acc[R];
+        __m128 accm[R];
+        for (int r = 0; r < R; ++r) {
+            acc[r] = _mm256_setzero_ps();
+            accm[r] = _mm_setzero_ps();
+        }
+        for (int i = 0; i < nb; ++i) {
+            __m256i sumi[R];
+            for (int r = 0; r < R; ++r) sumi[r] = _mm256_setzero_si256();
+            #pragma GCC unroll 8
+            for (int c = 0; c < 8; ++c) {
+                const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(yt[i].qs + c * 32));
+                #pragma GCC unroll 4
+                for (int r = 0; r < R; ++r) {
+                    sumi[r] = _mm256_add_epi32(sumi[r], q45k_madd_group(rows[r][i].w[c], q8v, rows[r][i].sc[c]));
+                    asm("" : "+x"(sumi[r])); // GCC otherwise spills every partial sum
+                }
+            }
+            const __m128i pairs = q45k_unpack_min_pairs(yt[i]);
+            for (int r = 0; r < R; ++r) {
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(rows[r][i].dw * yt[i].d),
+                                         _mm256_cvtepi32_ps(sumi[r]), acc[r]);
+                accm[r] = _mm_fmadd_ps(_mm_set1_ps(rows[r][i].dm * yt[i].d),
+                                       _mm_cvtepi32_ps(_mm_madd_epi16(pairs, rows[r][i].mm)), accm[r]);
+            }
+        }
+        for (int r = 0; r < R; ++r) out[r * stride + t] = hsum_float_8(acc[r]) + hsum_float_4(accm[r]);
+    }
+}
+
+static inline void dot_tile_q4k(int nb, const uint8_t *row, size_t rb, int nr,
+                                const block_q8_K *y, const int *tok, int nt,
+                                float *out, int stride) {
+    Q4kPfBlk rows[kPfRows][kPfMaxNb];
+    for (int r = 0; r < nr; ++r)
+        unpack_row_q4k(reinterpret_cast<const block_q4_K *>(row + r * rb), nb, rows[r]);
+    if (nr == kPfRows) {
+        dot_unpacked_q4k<kPfRows>(rows, nb, y, tok, nt, out, stride);
+    } else {
+        for (int r = 0; r < nr; ++r)
+            dot_unpacked_q4k<1>(rows + r, nb, y, tok, nt, out + r * stride, stride);
+    }
+}
+
 // nr (<= kPfRows) consecutive weight rows against nt tokens: out[r * stride + t].
 static inline void dot_tile(uint32_t qt, int n, const uint8_t *row, size_t rb, int nr,
                             const block_q8_K *y, const Q80Act *yq0, const int *tok, int nt,
@@ -2323,6 +2436,10 @@ static inline void dot_tile(uint32_t qt, int n, const uint8_t *row, size_t rb, i
     }
     if (nt >= kPfMinNt && nb <= kPfMaxNb && qt == QT_Q2_K) {
         dot_tile_unpacked<false, block_q2_K>(n / kQK_K, row, rb, nr, y, tok, nt, out, stride);
+        return;
+    }
+    if (iter3_q4k_enabled() && nt >= kPfMinNt && nb <= kPfMaxNb && qt == QT_Q4_K) {
+        dot_tile_q4k(nb, row, rb, nr, y, tok, nt, out, stride);
         return;
     }
     if (zen3_iq_enabled() && nt >= kPfMinNt && nb <= kPfMaxNb &&
