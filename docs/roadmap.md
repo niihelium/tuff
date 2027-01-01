@@ -1,5 +1,7 @@
 # Roadmap
 
+> **Strategic Principle (2027-01-02):** **TUFF** is our research testbed for **exotic/experimental architectures** (e.g. `Dory 2`, `LFM3`, weight-space programming / runtime LoRA & task-vector injections, novel lossless kernels). If an upstream runtime (e.g. `Strata`) already delivers **80–90%** of peak performance on a mainstream model, **use upstream directly** (and backport clean wins) instead of spending time duplicating optimization work. Spend engineering time on research.
+
 What to build and test next, ordered by priority from the dual read-only audits (`TUFF main@6865f11` vs `Strata v0.2.48 / 0ad1f3d24`, RTX 3070 Laptop `sm_86` 8 GB + Ryzen 9 5900HX Zen 3). Measured history lives in the [experiment log](experiment-log.md); model notes live in the [README](../README.md#models).
 
 ## Completed feature set (`main @ 6865f11`)
