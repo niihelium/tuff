@@ -3600,6 +3600,12 @@ void moe_launch_grouped_hits_devn(
         d_act, d_act_q8, d_block_out, max_uniq, d_n_uniq, T, stream);
 }
 
+// Skipping a kernel here would silently drop every cached expert of the layer.
+[[noreturn]] static void pf_unsupported_qtype(const char *what, uint32_t qtype) {
+    fprintf(stderr, "[leanlab] FATAL: no prefill MoE kernel for %s qtype %u\n", what, qtype);
+    abort();
+}
+
 void moe_launch_prefill_hits(
     const LayerExpDescGPU &desc,
     const uint8_t *const *d_gu_ptrs,
@@ -3658,7 +3664,7 @@ void moe_launch_prefill_hits(
             break;
         case QT_Q4_K: {
             const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q4_K, Q4_N_EMBD), 16));
-            if (!d_x_f32) break;
+            if (!d_x_f32) pf_unsupported_qtype("gate/up without FP32 input", desc.gate_qtype);
             moe_gu_q45k_pf_kernel<false, TT><<<grid_gu, block, 0, stream>>>(
                 d_gu_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_x_f32, d_act,
                 desc.gu_qs_off, stride, n_tasks);
@@ -3666,14 +3672,14 @@ void moe_launch_prefill_hits(
         }
         case QT_Q5_K: {
             const uint32_t stride = static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(QT_Q5_K, Q4_N_EMBD), 16));
-            if (!d_x_f32) break;
+            if (!d_x_f32) pf_unsupported_qtype("gate/up without FP32 input", desc.gate_qtype);
             moe_gu_q45k_pf_kernel<true, TT><<<grid_gu, block, 0, stream>>>(
                 d_gu_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_x_f32, d_act,
                 desc.gu_qs_off, stride, n_tasks);
             break;
         }
         default:
-            break;
+            pf_unsupported_qtype("gate/up", desc.gate_qtype);
     }
 
     dim3 grid_q((kDnQ8Row + kWarps - 1) / kWarps, n_pairs);
@@ -3725,7 +3731,7 @@ void moe_launch_prefill_hits(
             break;
         }
         default:
-            break;
+            pf_unsupported_qtype("down", desc.down_qtype);
     }
 }
 
