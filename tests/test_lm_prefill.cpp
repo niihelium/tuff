@@ -3,7 +3,8 @@
 // slightly, so results depend on which experts are cached).
 // Needs a model pack and GPU. Build & run (from repo root, after building tuff; add -I/-L for your CUDA toolkit if needed):
 //   g++ -std=gnu++20 -O2 -Isrc tests/test_lm_prefill.cpp build/libtuff_core.a -lcudart -lcuda -lpthread -o /tmp/test_lm_prefill && /tmp/test_lm_prefill PACK_DIR SHARD1_GGUF PLE_GGUF PROMPTS
-// PROMPTS has one "name|id,id,..." line per prompt.
+// PROMPTS has one "name|id,id,..." line per prompt. A 2,100-token prompt made from them is always added: with S=1024
+// its chunks are 1024 and 1076, so the joined tail is the longest one.
 #include "engine.hpp"
 #include <algorithm>
 #include <chrono>
@@ -30,9 +31,22 @@ int main(int argc, char **argv) {
     const Mode modes[] = {{"chunked", "0", "4096"}, {"chunked again", "0", "4096"},
                           {"layer-major", "1", "4096"}, {"layer-major S=1024", "1", "1024"}};
     std::ifstream in(argv[4]);
-    std::string line;
-    bool pass = true;
+    std::vector<std::string> lines;
+    std::string line, all;
     while (std::getline(in, line)) {
+        lines.push_back(line);
+        all += line.substr(line.find('|') + 1) + ",";
+    }
+    if (all.size() < 2) return 1;
+    std::string tail = "tail-join|";
+    for (size_t i = 0, k = 0; k < 2100; ++i) {
+        const char c = all[i % all.size()];
+        tail += c;
+        k += c == ',';
+    }
+    lines.push_back(tail);
+    bool pass = true;
+    for (const std::string &line : lines) {
         std::vector<int32_t> prompt;
         std::stringstream ids(line.substr(line.find('|') + 1));
         for (std::string id; std::getline(ids, id, ',');) prompt.push_back(atoi(id.c_str()));

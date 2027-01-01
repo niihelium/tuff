@@ -739,11 +739,16 @@ size_t ExpertCache::reclaim_tail_bytes(void *compute_stream, void *copy_stream, 
 }
 
 uint8_t *ExpertCache::replace(int layer, int victim, int expert, uint32_t freq) {
+    if (!d_arena_ || layer < 0 || layer >= spec_.n_total_layers || victim < 0 || victim >= spec_.n_experts ||
+        expert < 0 || expert >= spec_.n_experts) return nullptr;
+    if (mtp_pinned_ && layer == spec_.mtp_layer_idx) return nullptr; // device tables point at these slots
     int32_t *map = map_.data() + (size_t)layer * spec_.n_experts;
     const int si = map[victim];
+    if (si < 0 || si >= active_slots_ || map[expert] >= 0) return nullptr;
+    Slot &s = slots_[si];
+    if (s.layer != layer || s.expert_id != victim) return nullptr;
     map[victim] = -1;
     map[expert] = si;
-    Slot &s = slots_[si];
     s.expert_id = expert;
     s.freq = std::min<uint32_t>(freq, 65535);
     s.last_tick = tick_;
@@ -751,9 +756,12 @@ uint8_t *ExpertCache::replace(int layer, int victim, int expert, uint32_t freq) 
     return d_arena_ + s.offset;
 }
 
-void ExpertCache::refill_empty_slots(void *copy_stream, const uint32_t *use_counts) {
+bool ExpertCache::refill_empty_slots(void *copy_stream, const uint32_t *use_counts) {
+    if (!d_arena_ || !use_counts) return false;
     cudaStream_t st = static_cast<cudaStream_t>(copy_stream);
-    for (int l = 0; l < spec_.n_total_layers; ++l) {
+    std::vector<int> filled;
+    bool ok = true;
+    for (int l = 0; ok && l < spec_.n_total_layers; ++l) {
         const size_t base = (size_t)l * spec_.n_experts;
         std::vector<int> absent;
         for (int si : layer_slots_[l]) {
@@ -776,10 +784,21 @@ void ExpertCache::refill_empty_slots(void *copy_stream, const uint32_t *use_coun
             s.last_tick = tick_;
             s.prof_rank = prof_rank_[base + e];
             map_[base + e] = si;
-            cudaMemcpyAsync(d_arena_ + s.offset, host_blob(l, e), s.bytes, cudaMemcpyHostToDevice, st);
+            filled.push_back(si);
+            ok = cudaMemcpyAsync(d_arena_ + s.offset, host_blob(l, e), s.bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
+            if (!ok) break;
         }
     }
-    cudaStreamSynchronize(st);
+    ok = (cudaStreamSynchronize(st) == cudaSuccess) && ok;
+    if (ok) return true;
+    for (int si : filled) { // contents unknown: leave these slots empty
+        Slot &s = slots_[si];
+        map_[(size_t)s.layer * spec_.n_experts + s.expert_id] = -1;
+        s.layer = s.expert_id = -1;
+        s.freq = 0;
+        s.last_tick = 0;
+    }
+    return false;
 }
 
 void ExpertCache::wait_admits(void *compute_stream) {

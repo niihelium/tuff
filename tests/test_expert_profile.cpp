@@ -109,9 +109,15 @@ int main() {
     std::vector<uint32_t> uses((size_t)Q4_TOTAL_LAYERS * E, 0);
     uses[5 * E + 250] = 7;
     CHECK(!use.resident(5, 250));
-    use.refill_empty_slots(nullptr, uses.data());
+    CHECK(!use.refill_empty_slots(nullptr, nullptr));
+    CHECK(use.refill_empty_slots(nullptr, uses.data()));
     CHECK(use.resident(5, 250) && use.resident(6, 0) && !use.resident(6, 255));
+    // Out of range, absent victim, expert already resident: refused without a change.
+    CHECK(!use.replace(-1, 0, 255, 9) && !use.replace(Q4_TOTAL_LAYERS, 0, 255, 9) && !use.replace(6, -1, 255, 9));
+    CHECK(!use.replace(6, 0, (int)E, 9) && !use.replace(6, 254, 255, 9) && !use.replace(6, 0, 1, 9) && !use.replace(6, 0, 0, 9));
+    CHECK(use.resident(6, 0) && use.resident(6, 1) && !use.resident(6, 255));
     uint8_t *dst = use.replace(6, 0, 255, 9);
+    CHECK(dst);
     CHECK(!use.resident(6, 0) && use.resident(6, 255));
     CHECK(cudaMemcpy(dst, use.host_blob(6, 255), SLOT, cudaMemcpyHostToDevice) == cudaSuccess);
     int n_res = 0;

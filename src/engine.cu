@@ -208,7 +208,8 @@ struct PfScratch {
         return cudaMallocHost(p, bytes) == cudaSuccess;
     }
 
-    bool alloc(int cap_tokens, int max_ctx) {
+    // With `measure` set, allocates nothing and adds up an upper bound of the device bytes alloc() takes.
+    bool alloc(int cap_tokens, int max_ctx, size_t *measure = nullptr) {
         free_all();
         const size_t c = static_cast<size_t>(cap_tokens);
         const size_t max_pairs = c * Q4_K_USED;
@@ -216,8 +217,11 @@ struct PfScratch {
         const int max_blocks = (max_ctx + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK;
         const size_t ix_stride = static_cast<size_t>(std::max(Q4_IDX_DIM, max_blocks));
         bool ok = true;
+        constexpr size_t PAGE = 2ULL << 20; // the driver backs cudaMalloc with 2 MiB pages
 #define PF_DALLOC(field, bytes) \
-        do { void *_p = nullptr; ok = ok && dev_alloc(&_p, (bytes)); field = reinterpret_cast<decltype(field)>(_p); } while (0)
+        do { void *_p = nullptr; \
+             if (measure) *measure += ((bytes) + PAGE - 1) / PAGE * PAGE; else ok = ok && dev_alloc(&_p, (bytes)); \
+             field = reinterpret_cast<decltype(field)>(_p); } while (0)
 #define PF_HALLOC(field, bytes) \
         do { void *_p = nullptr; ok = ok && host_alloc(&_p, (bytes)); field = reinterpret_cast<decltype(field)>(_p); } while (0)
         PF_DALLOC(d_res_hc, c * Q4_HC_DIM * sizeof(float));
@@ -261,6 +265,7 @@ struct PfScratch {
         const size_t up_bytes = 2 * Q4_N_EXPERTS * sizeof(uint8_t *) + max_tasks * 3 * sizeof(int)
                               + max_pairs * (sizeof(int) + sizeof(float)) + 7 * 8;
         PF_DALLOC(d_meta, up_bytes);
+        if (measure) return true;
 
         PF_HALLOC(h_emb, c * Q4_N_EMBD * sizeof(float));
         PF_HALLOC(h_cur, c * Q4_N_EMBD * sizeof(float));
@@ -2954,7 +2959,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     const int S_cfg = std::clamp(runtime::env_int(runtime::kEnvLmSuperChunk, 4096), 512, 8192);
     // Absorb a short tail: a small extra super-chunk would stream most experts again.
     auto chunk_at = [&](int off) { return (n - off <= S_cfg + S_cfg / 4) ? n - off : S_cfg; };
-    const int S_max = chunk_at(0);
+    int S_max = 0; // the joined tail can be longer than every chunk before it
+    for (int off = 0; off < n; off += chunk_at(off)) S_max = std::max(S_max, chunk_at(off));
 
     LmTimer tm;
     tm.on = d.cfg.prof;
@@ -2963,6 +2969,13 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     const size_t free0 = vmm_query_free_vram();
     size_t released = 0;
     bool ok = false;
+    // After the first chunk starts, model state has advanced: a failure is an error, not a fallback.
+    auto cu = [&](cudaError_t e) {
+        if (e == cudaSuccess) return true;
+        d.check_cuda("prefill_layer_major");
+        d.verify_failed = true;
+        return false;
+    };
     {
         PfScratch scr;
         LmScratch lm;
@@ -2975,8 +2988,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
         lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, 32), 2 * GROUP, 128) / GROUP;
         ring_slots = lm.n_groups * GROUP;
 
-        // PfScratch takes ~430 KiB/token; keep 64 MiB free for the driver.
-        const size_t need = lm.carve_dev(S_max, need_f32) + (size_t)cap * (448ULL << 10) + (64ULL << 20);
+        size_t need = lm.carve_dev(S_max, need_f32) + (64ULL << 20); // keep 64 MiB free for the driver
+        (void)scr.alloc(cap, d.cfg.max_ctx, &need);
         if (free0 < need) released = d.cache.release_tail_bytes(need - free0, d.stream, d.copy_stream);
         ok = scr.alloc(cap, d.cfg.max_ctx) && lm.alloc(S_max, need_f32);
 
@@ -2986,6 +2999,11 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
 
         for (int off = 0; ok && off < n; ++n_chunks) {
             const int S = chunk_at(off);
+            if (S > S_max) {
+                fprintf(stderr, "[leanlab] LM-Prefill: super-chunk of %d exceeds the workspace (%d)\n", S, S_max);
+                d.verify_failed = true;
+                break;
+            }
             const int pos = pos0 + off;
             d.cache.wait_admits(d.stream);
             for (int t = 0; t < S; ++t) d.tok_hist[pos + t] = tokens[off + t];
@@ -3001,12 +3019,12 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             });
             for (int t0 = 0; t0 < S; t0 += cap) {
                 const int C = std::min(cap, S - t0);
-                cudaMemcpyAsync(scr.d_cur, lm.h_emb + (size_t)t0 * Q4_N_EMBD, (size_t)C * Q4_N_EMBD * sizeof(float),
-                                cudaMemcpyHostToDevice, d.stream);
+                if (!cu(cudaMemcpyAsync(scr.d_cur, lm.h_emb + (size_t)t0 * Q4_N_EMBD,
+                                        (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyHostToDevice, d.stream))) break;
                 dense_hc_init(scr.d_cur, rows_at(t0).res_hc, C, d.stream);
             }
 
-            for (int il = 0; il < Q4_N_LAYERS; ++il) {
+            for (int il = 0; il < Q4_N_LAYERS && !d.verify_failed; ++il) {
                 const LayerExpDescGPU &ld = d.expg_hdr.layers[il];
                 const bool f32_gu = ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
 
@@ -3017,24 +3035,24 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     // Deferred combine of the previous layer: leaves d_xn of these rows for the mixer.
                     if (il > 0) d.pf_combine(il - 1, scr, r, C);
                     d.pf_mixer_router(il, scr, r, lm.h_ple + (size_t)t0 * Q4_PLE_DIM, pos + t0, C);
-                    cudaMemcpyAsync(lm.h_top_idx + (size_t)t0 * Q4_K_USED, scr.d_top_idx,
-                                    (size_t)C * Q4_K_USED * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
-                    cudaMemcpyAsync(lm.h_top_w + (size_t)t0 * Q4_K_USED, scr.d_top_w,
-                                    (size_t)C * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
-                    if (f32_gu) {
-                        cudaMemcpyAsync(lm.d_x_f32 + (size_t)t0 * Q4_N_EMBD, scr.d_cur,
-                                        (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
-                    }
-                    if (t0 + C >= S) cudaEventRecord(scr.ev_router, d.stream);
+                    if (!cu(cudaMemcpyAsync(lm.h_top_idx + (size_t)t0 * Q4_K_USED, scr.d_top_idx,
+                                            (size_t)C * Q4_K_USED * sizeof(int), cudaMemcpyDeviceToHost, d.stream)) ||
+                        !cu(cudaMemcpyAsync(lm.h_top_w + (size_t)t0 * Q4_K_USED, scr.d_top_w,
+                                            (size_t)C * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream)) ||
+                        (f32_gu &&
+                         !cu(cudaMemcpyAsync(lm.d_x_f32 + (size_t)t0 * Q4_N_EMBD, scr.d_cur,
+                                             (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice, d.stream))) ||
+                        (t0 + C >= S && !cu(cudaEventRecord(scr.ev_router, d.stream)))) break;
                     d.pf_shexp(il, scr, r, C);
                 }
+                if (d.verify_failed) break;
                 if (il + 1 == Q4_PLE_LAYER) { // overlaps this layer's GPU work
                     d.cpu_pool.parallel_for(S, [&](int t) {
                         d.compute_ple_host(tokens[off + t], pos + t, lm.h_ple + (size_t)t * Q4_PLE_DIM);
                     });
                 }
                 // Also proves that the previous layer's metadata upload and timer marks have completed.
-                cudaEventSynchronize(scr.ev_router);
+                if (!cu(cudaEventSynchronize(scr.ev_router))) break;
                 tm.collect();
                 tm.mark(LmTimer::PASS_A, d.stream);
 
@@ -3119,8 +3137,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     p_tok[j] = i / Q4_K_USED;
                     p_w[j] = lm.h_top_w[i];
                 }
-                cudaMemcpyAsync(lm.d_meta, lm.h_meta, o_w + (size_t)n_pairs * sizeof(float),
-                                cudaMemcpyHostToDevice, d.stream);
+                if (!cu(cudaMemcpyAsync(lm.d_meta, lm.h_meta, o_w + (size_t)n_pairs * sizeof(float),
+                                        cudaMemcpyHostToDevice, d.stream))) break;
 
                 auto dev = [&](size_t o) { return lm.d_meta + o; };
                 auto launch = [&](const Batch &b) {
@@ -3155,25 +3173,30 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     while (hb < h_to) launch(batches[hb++]);
                     tm.mark(LmTimer::HIT, d.stream);
                     uint8_t *h_grp = lm.h_ring + (size_t)s0 * lm.stride;
-                    cudaEventSynchronize(lm.ev_dma[g]);                 // host slots: last upload has left them
+                    if (!cu(cudaEventSynchronize(lm.ev_dma[g]))) break; // host slots: last upload has left them
                     d.cpu_pool.parallel_for(cnt_g, [&](int i) {
                         memcpy(h_grp + (size_t)i * lm.stride, d.cache.host_blob(il, order[u0 + i]), ld.slot_bytes);
                     });
-                    cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0);   // ring slots: last kernels are done
-                    cudaMemcpyAsync(lm.d_ring + (size_t)s0 * lm.stride, h_grp,
-                                    (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
-                                    cudaMemcpyHostToDevice, d.copy_stream);
-                    cudaEventRecord(lm.ev_dma[g], d.copy_stream);
-                    cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0);
+                    // Ring slots: wait for their last kernels. Waiting on a never-recorded event is a no-op.
+                    if (!cu(cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0)) ||
+                        !cu(cudaMemcpyAsync(lm.d_ring + (size_t)s0 * lm.stride, h_grp,
+                                            (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
+                                            cudaMemcpyHostToDevice, d.copy_stream)) ||
+                        !cu(cudaEventRecord(lm.ev_dma[g], d.copy_stream)) ||
+                        !cu(cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0))) break;
                     tm.mark(LmTimer::DMA_WAIT, d.stream);
                     while (mb < batches.size() && batches[mb].u_end <= u0 + cnt_g) launch(batches[mb++]);
                     for (int u = u0; u < u0 + cnt_g; ++u) {
                         const int e = order[u];
                         if (victim_of[e] < 0) continue;
-                        cudaMemcpyAsync(d.cache.replace(il, victim_of[e], e, cnt[e]), gu[u], ld.slot_bytes,
-                                        cudaMemcpyDeviceToDevice, d.stream);
+                        uint8_t *dst = d.cache.replace(il, victim_of[e], e, cnt[e]);
+                        if (!dst) continue; // refused: the victim stays resident
+                        if (!cu(cudaMemcpyAsync(dst, gu[u], ld.slot_bytes, cudaMemcpyDeviceToDevice, d.stream))) {
+                            (void)d.cache.replace(il, e, victim_of[e], cnt[victim_of[e]]); // slot still holds the victim
+                            break;
+                        }
                     }
-                    cudaEventRecord(lm.ev_done[g], d.stream);
+                    if (d.verify_failed || !cu(cudaEventRecord(lm.ev_done[g], d.stream))) break;
                     tm.mark(LmTimer::MISS_GPU, d.stream);
                 }
             }
@@ -3199,7 +3222,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 }
             }
             tm.mark(LmTimer::HEAD, d.stream);
-            cudaStreamSynchronize(d.stream);
+            if (!cu(cudaStreamSynchronize(d.stream))) break;
             tm.collect();
             tm.marks.clear();
 
@@ -3213,7 +3236,9 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
     const double t_reload = now_ms();
     if (released > 0) {
         d.cache.reclaim_tail_bytes(d.stream, d.copy_stream, free0);
-        d.cache.refill_empty_slots(d.copy_stream, uses.data());
+        if (!d.cache.refill_empty_slots(d.copy_stream, uses.data())) {
+            fprintf(stderr, "[leanlab] LM-Prefill: cache refill failed, its slots stay empty\n");
+        }
     }
     if (!ok) {
         fprintf(stderr, "[leanlab] LM-Prefill: workspace does not fit, using chunked prefill\n");
