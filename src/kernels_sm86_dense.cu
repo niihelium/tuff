@@ -560,6 +560,136 @@ k_gemv_q6_K_q8_1_smem_t(
     }
 }
 
+// TUFF_ITER4_Q6K: same math and accumulation order as k_gemv_q6_K_q8_1_smem_t (bit-identical),
+// but X is staged transposed so each lane gets its four x words (and four d's) from one 16B
+// smem load each. Requires even nb and N_TOK 2..8; dense_gemv keeps everything else on the old kernel.
+// Geometry is the fastest spill-free (STACK/LOCAL 0) choice measured per N_TOK on sm_86.
+constexpr int q6_i4_rows(int n_tok) { return (n_tok == 2 || n_tok == 6 || n_tok == 7) ? 8 : 16; }
+constexpr int q6_i4_min_blocks(int n_tok) {
+    return q6_i4_rows(n_tok) == 8 ? (n_tok == 7 ? 3 : 5) : (n_tok <= 4 ? 3 : 2);
+}
+
+template <int N_TOK>
+__global__ void __launch_bounds__(q6_i4_rows(N_TOK) * 32, q6_i4_min_blocks(N_TOK))
+k_gemv_q6_K_q8_1_i4_t(
+    const uint8_t * __restrict__ W,
+    const DenseQ81Block * __restrict__ X,
+    float * __restrict__ Y,
+    int in_dim,
+    int n_rows
+) {
+    const int nb    = in_dim / QK_K;
+    const int nb_q8 = in_dim >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int r     = blockIdx.x * q6_i4_rows(N_TOK) + (threadIdx.x >> 5);
+
+    // s_x4[(t * nb_q8 + xb) * 2 + seg] = word seg of x-blocks xb..xb+3 (xb % 4 == 0).
+    extern __shared__ __align__(16) uint8_t smem[];
+    int   *s_xqs = reinterpret_cast<int *>(smem);
+    float *s_xd  = reinterpret_cast<float *>(smem + static_cast<size_t>(N_TOK) * nb_q8 * 32);
+    const int4   *s_x4  = reinterpret_cast<const int4 *>(s_xqs);
+    const float4 *s_xd4 = reinterpret_cast<const float4 *>(s_xd);
+
+    const int total_i32 = N_TOK * nb_q8 * 8;
+    for (int i = threadIdx.x; i < total_i32; i += blockDim.x) {
+        const int blk = i >> 3;
+        const int seg_i = i & 7;
+        s_xqs[((blk & ~3) << 3) + (seg_i << 2) + (blk & 3)] = reinterpret_cast<const int *>(X[blk].qs)[seg_i];
+    }
+    for (int i = threadIdx.x; i < N_TOK * nb_q8; i += blockDim.x) {
+        s_xd[i] = X[i].d;
+    }
+    __syncthreads();
+    if (r >= n_rows) return;
+
+    const uint8_t *row = W + static_cast<size_t>(r) * static_cast<size_t>(nb) * sizeof(BlkQ6_K);
+
+    const int sub     = lane >> 4;
+    const int l       = lane & 15;
+    const int base    = lane & 16;
+    const int n_bit   = (l >> 3) & 1;
+    const int seg     = l & 7;
+    const int shift_is = (seg >> 2) << 3;
+    const int xb_off  = n_bit << 2;
+    const int ql0_idx = (n_bit << 4) + seg;
+    const int ql1_idx = ql0_idx + 8;
+    const int qh0_idx = 32 + (n_bit << 3) + seg;
+    const int sc_idx  = 48 + (l & 3);
+
+    float sum[N_TOK];
+    #pragma unroll
+    for (int t = 0; t < N_TOK; ++t) sum[t] = 0.0f;
+
+    // Weight decode as in k_gemv_q6_K_q8_1_smem_t.
+    for (int b = 0; b < nb; b += 2) {
+        const int b_idx = b + sub;
+        const uint8_t *bp = row + static_cast<size_t>(b_idx) * sizeof(BlkQ6_K);
+        const uintptr_t bp_addr = reinterpret_cast<uintptr_t>(bp);
+        const uint32_t hi = (bp_addr & 2u) ? 16u : 0u;
+        const uint32_t *a_bp = reinterpret_cast<const uint32_t *>(bp_addr & ~static_cast<uintptr_t>(3));
+
+        const uint32_t w_ql0 = __ldcs(a_bp + ql0_idx);
+        const uint32_t w_ql1 = __ldcs(a_bp + ql1_idx);
+        const uint32_t w_qh0 = __ldcs(a_bp + qh0_idx);
+        const uint32_t w_sc  = __ldcs(a_bp + sc_idx);
+        const uint16_t sc_14_15 = __ldcs(reinterpret_cast<const uint16_t *>(bp + 206));
+        const uint16_t d_u16    = __ldcs(reinterpret_cast<const uint16_t *>(bp + 208));
+
+        const uint32_t ql0_s1 = __shfl_sync(0xffffffffu, w_ql0, base + ((l + 1) & 15));
+        const uint32_t ql1_s0 = __shfl_sync(0xffffffffu, w_ql1, base + (l & 8));
+        const uint32_t ql0_hi = (seg < 7) ? ql0_s1 : ql1_s0;
+
+        const uint32_t ql1_s1 = __shfl_sync(0xffffffffu, w_ql1, base + ((l + 1) & 15));
+        const uint32_t ql0_n1 = __shfl_sync(0xffffffffu, w_ql0, base + 8);
+        const uint32_t qh0_n0 = __shfl_sync(0xffffffffu, w_qh0, base + 0);
+        const uint32_t ql1_hi = (seg < 7) ? ql1_s1 : (n_bit ? qh0_n0 : ql0_n1);
+
+        const uint32_t qh0_s1 = __shfl_sync(0xffffffffu, w_qh0, base + ((l + 1) & 15));
+        const uint32_t sc_0   = __shfl_sync(0xffffffffu, w_sc,  base + 0);
+        const uint32_t qh0_hi = (l == 15) ? sc_0 : qh0_s1;
+
+        const uint32_t sc_s1  = __shfl_sync(0xffffffffu, w_sc,  base + ((l + 1) & 3));
+        const uint32_t sc_hi  = ((l & 3) == 3) ? static_cast<uint32_t>(sc_14_15) : sc_s1;
+
+        const int ql_0 = static_cast<int>(__funnelshift_r(w_ql0, ql0_hi, hi));
+        const int ql_1 = static_cast<int>(__funnelshift_r(w_ql1, ql1_hi, hi));
+        const int qh_0 = static_cast<int>(__funnelshift_r(w_qh0, qh0_hi, hi));
+        const uint32_t sc_al = __funnelshift_r(w_sc, sc_hi, hi);
+
+        const uint32_t sc_w0 = __shfl_sync(0xffffffffu, sc_al, base + (n_bit << 1) + 0);
+        const uint32_t sc_w1 = __shfl_sync(0xffffffffu, sc_al, base + (n_bit << 1) + 1);
+
+        const int q1_4 = d_center_q6k_4(( ql_0       & 0x0F0F0F0F) | ((qh_0 << 4) & 0x30303030));
+        const int q2_4 = d_center_q6k_4(( ql_1       & 0x0F0F0F0F) | ((qh_0 << 2) & 0x30303030));
+        const int q3_4 = d_center_q6k_4(((ql_0 >> 4) & 0x0F0F0F0F) | ( qh_0       & 0x30303030));
+        const int q4_4 = d_center_q6k_4(((ql_1 >> 4) & 0x0F0F0F0F) | ((qh_0 >> 2) & 0x30303030));
+
+        const float d = d_fp16(d_u16);
+        const float ds0 = d * static_cast<float>(static_cast<int8_t>((sc_w0 >> shift_is) & 0xffu));
+        const float ds2 = d * static_cast<float>(static_cast<int8_t>((sc_w0 >> (shift_is + 16)) & 0xffu));
+        const float ds4 = d * static_cast<float>(static_cast<int8_t>((sc_w1 >> shift_is) & 0xffu));
+        const float ds6 = d * static_cast<float>(static_cast<int8_t>((sc_w1 >> (shift_is + 16)) & 0xffu));
+
+        const int xb_base = (b_idx << 3) + xb_off;
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            const int db = t * nb_q8 + xb_base;
+            const int4 x4 = s_x4[(db << 1) + seg];
+            const float4 xd = s_xd4[db >> 2];
+            sum[t] += ds0 * xd.x * static_cast<float>(__dp4a(q1_4, x4.x, 0))
+                    + ds2 * xd.y * static_cast<float>(__dp4a(q2_4, x4.y, 0))
+                    + ds4 * xd.z * static_cast<float>(__dp4a(q3_4, x4.z, 0))
+                    + ds6 * xd.w * static_cast<float>(__dp4a(q4_4, x4.w, 0));
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < N_TOK; ++t) {
+        sum[t] = d_warp_sum(sum[t]);
+        if (lane == 0) Y[static_cast<size_t>(t) * n_rows + r] = sum[t];
+    }
+}
+
 template <int N_TOK>
 __global__ void k_gemv_q6_K_q8_1_t(
     const uint8_t * __restrict__ W,
@@ -2226,6 +2356,32 @@ static bool wide_on() {
     return on;
 }
 
+static bool q6_i4_on() {
+    static const bool on = runtime::env_on(runtime::kEnvIter4Q6k, true);
+    return on;
+}
+
+template <int N_TOK>
+static void launch_q6_i4_t(const DevTensor &W, const DenseQ81Block *d_q8, float *d_y, cudaStream_t s) {
+    constexpr int rows = q6_i4_rows(N_TOK);
+    const size_t smem = static_cast<size_t>(N_TOK) * (W.in_dim >> 5) * 36ULL;
+    k_gemv_q6_K_q8_1_i4_t<N_TOK><<<(W.out_dim + rows - 1) / rows, rows * 32, smem, s>>>(
+        reinterpret_cast<const uint8_t *>(W.dev), d_q8, d_y, W.in_dim, W.out_dim);
+}
+
+// n_tok 2..8.
+static void dispatch_q6_i4(int n_tok, const DevTensor &W, const DenseQ81Block *d_q8, float *d_y, cudaStream_t s) {
+    switch (n_tok) {
+        case 2: launch_q6_i4_t<2>(W, d_q8, d_y, s); break;
+        case 3: launch_q6_i4_t<3>(W, d_q8, d_y, s); break;
+        case 4: launch_q6_i4_t<4>(W, d_q8, d_y, s); break;
+        case 5: launch_q6_i4_t<5>(W, d_q8, d_y, s); break;
+        case 6: launch_q6_i4_t<6>(W, d_q8, d_y, s); break;
+        case 7: launch_q6_i4_t<7>(W, d_q8, d_y, s); break;
+        case 8: launch_q6_i4_t<8>(W, d_q8, d_y, s); break;
+    }
+}
+
 // Columns for the next weight pass, never more than rem. smem_per_tok = 0: no smem limit.
 static int pick_chunk(int rem, bool wide, size_t smem_per_tok) {
     constexpr size_t kMaxSmem = 48ULL * 1024ULL;
@@ -2273,12 +2429,22 @@ void dense_gemv(
                                     (W.qtype == QT_Q8_0 && q8_in) ||
                                     (W.qtype == QT_Q6_K && q8_in && (W.in_dim % QK_K) == 0));
     const size_t smem_per_tok = W.qtype == QT_BF16 ? 0 : static_cast<size_t>(nb_q8) * 36ULL;
+    // Even block count only; T=1 stays on the old kernel (already at the DRAM read ceiling).
+    const bool q6_i4 = q6_i4_on() && W.qtype == QT_Q6_K && q8_in &&
+                       (W.in_dim % (2 * QK_K)) == 0 && W.out_dim >= 4096;
     int off = 0;
     while (off < T) {
         const int chunk = pick_chunk(T - off, wide, smem_per_tok);
         const float *xp = d_x + static_cast<size_t>(off) * W.in_dim;
         const DenseQ81Block *qp = d_q8 ? (d_q8 + static_cast<size_t>(off) * nb_q8) : nullptr;
         float *yp = d_y + static_cast<size_t>(off) * W.out_dim;
+        const int n4 = T - off < 8 ? T - off : 8;
+        // chunk == 12 (TUFF_WIDE_T) is already a single pass: leave it.
+        if (q6_i4 && chunk != 12 && n4 >= 2 && n4 * smem_per_tok <= 48ULL * 1024ULL) {
+            dispatch_q6_i4(n4, W, qp, yp, s);
+            off += n4;
+            continue;
+        }
         switch (chunk) {
             case 1: dispatch_dense_gemv_t<1>(W, xp, qp, yp, s); break;
             case 2: dispatch_dense_gemv_t<2>(W, xp, qp, yp, s); break;
