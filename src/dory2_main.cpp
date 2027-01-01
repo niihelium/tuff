@@ -428,7 +428,7 @@ void run_tag_op(TagOp &o, const char *tag, float *d_h, int T, cudaStream_t s) {
         CUDA_OK(cudaMemcpyAsync(row, o.in, H * 4, cudaMemcpyHostToDevice, s));
     } else {
         CUDA_OK(cudaMemcpyAsync(o.scratch, o.in, H * 4, cudaMemcpyHostToDevice, s));
-        d2_affine(row, row, nullptr, o.scratch, nullptr, nullptr, H, 1, s);
+        d2_affine(row, row, {nullptr, o.scratch}, H, 1, s);
     }
     o.fired = true;
 }

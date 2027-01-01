@@ -303,6 +303,52 @@ __global__ void k_gemv_q8_0_q8_1_smem_t(
     }
 }
 
+// k_gemv_q8_0_q8_1_smem_t<1> (bit-identical) over up to 4 matrices with the same input, ROWS rows per block.
+// X is staged as raw 16-byte words: its 36-byte blocks keep their layout.
+struct Q80Set {
+    const uint8_t *W[4];
+    float *Y[4];
+    int rows[4];
+};
+
+template <int ROWS>
+__global__ void __launch_bounds__(ROWS * 32) k_gemv_q8_0_multi(Q80Set set, const uint4 * __restrict__ X, int in_dim) {
+    const uint8_t * __restrict__ W = nullptr;
+    float * __restrict__ Y = nullptr;
+    int n_rows = 0, blk = blockIdx.x; // block blk of the matrix it falls in
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) { // constant indices: a variable one would move the set to the stack
+        const int blocks = (set.rows[m] + ROWS - 1) / ROWS;
+        if (!W && blk < blocks) { W = set.W[m]; Y = set.Y[m]; n_rows = set.rows[m]; }
+        else if (!W) blk -= blocks;
+    }
+    const int nb = in_dim >> 5, lane = threadIdx.x & 31, r = blk * ROWS + (threadIdx.x >> 5);
+
+    extern __shared__ uint8_t smem[];
+    #pragma unroll 4
+    for (int i = threadIdx.x; i < nb * 9 / 4; i += ROWS * 32) reinterpret_cast<uint4 *>(smem)[i] = X[i];
+    __syncthreads();
+    if (r >= n_rows) return;
+
+    const int *s_x = reinterpret_cast<const int *>(smem);
+    const uint8_t * __restrict__ row = W + static_cast<size_t>(r) * nb * sizeof(BlkQ8_0);
+    float sum = 0.0f;
+    #pragma unroll 3 // +2% decode: loads of the next half blocks are issued early
+    for (int i = lane; i < nb * 2; i += 32) {
+        const uint8_t *bp = row + static_cast<size_t>(i >> 1) * sizeof(BlkQ8_0);
+        const uint16_t *p = reinterpret_cast<const uint16_t *>(bp + 2 + ((i & 1) << 4));
+        const float dw = d_fp16(*reinterpret_cast<const uint16_t *>(bp));
+        const int *xb = s_x + (i >> 1) * 9, *xq = xb + 1 + ((i & 1) << 2);
+        int acc = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc = __dp4a(static_cast<int>(p[2 * j]) | (static_cast<int>(p[2 * j + 1]) << 16), xq[j], acc);
+        sum += dw * __int_as_float(xb[0]) * static_cast<float>(acc);
+    }
+    sum = d_warp_sum(sum);
+    if (lane == 0) Y[r] = sum;
+}
+
 template <int N_TOK>
 __global__ void k_gemv_q8_0_q8_1_t(
     const uint8_t * __restrict__ W,
@@ -2765,6 +2811,27 @@ void dense_gemv(
         }
         off += chunk;
     }
+}
+
+bool dense_gemv_q8_0_multi(const DevTensor *const *W, int n, const DenseQ81Block *d_q8, float *const *d_y, cudaStream_t s) {
+    if (n < 1 || n > 4 || !d_q8 || (reinterpret_cast<uintptr_t>(d_q8) & 15)) return false;
+    const int in = W[0]->in_dim;
+    const size_t smem = static_cast<size_t>(in >> 5) * sizeof(DenseQ81Block);
+    if (in <= 0 || (in & 127) || smem > 48ULL * 1024ULL) return false; // whole 16-byte words of 36-byte blocks
+    const int rows = in >= 8192 ? 16 : 8; // staging a wide input costs as much as a few rows
+    Q80Set set{};
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!W[i]->dev || W[i]->qtype != QT_Q8_0 || W[i]->in_dim != in || W[i]->out_dim <= 0) return false;
+        set.W[i] = static_cast<const uint8_t *>(W[i]->dev);
+        set.Y[i] = d_y[i];
+        set.rows[i] = W[i]->out_dim;
+        blocks += (W[i]->out_dim + rows - 1) / rows;
+    }
+    const uint4 *x = reinterpret_cast<const uint4 *>(d_q8);
+    if (rows == 16) k_gemv_q8_0_multi<16><<<blocks, 512, smem, s>>>(set, x, in);
+    else k_gemv_q8_0_multi<8><<<blocks, 256, smem, s>>>(set, x, in);
+    return true;
 }
 
 void dense_gemv_prefill(
