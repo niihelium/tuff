@@ -226,6 +226,9 @@ void dense_argmax_margin(
 
 // Mapped-memory system-scope doorbell signaling (1-block, 1-thread).
 void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s);
+// H2D copy of a small pinned buffer by a kernel: unlike cudaMemcpyAsync it does not queue behind uploads of other
+// streams on the copy engine. Both buffers are 16-byte aligned and hold `bytes` rounded up to 16.
+void dense_copy_pinned(void *d_dst, const void *h_src, size_t bytes, cudaStream_t s);
 void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s, int sleep_ns = 64);
 
 // MTP layer 40 input builder (matches qwen4_gpu.cu k_mtp_enorm_repeat + k_mtp_hnorm_concat).

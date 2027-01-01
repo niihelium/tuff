@@ -1,6 +1,6 @@
 // Layer-major prefill must leave the same model state as chunked prefill: teacher-forces one continuation after
-// each mode and compares full logits. A second chunked run gives the noise floor (CPU and GPU expert kernels differ
-// slightly, so results depend on which experts are cached). Both of those use the original prefill kernels; the modes
+// each mode and compares full logits. Three more chunked runs give the noise floor (CPU and GPU expert kernels differ
+// slightly, so results depend on which experts are cached); single repeats vary several-fold. Those four use the original prefill kernels; the modes
 // after them use the fast ones (TUFF_PF_*), so they are checked too.
 // Needs a model pack and GPU. Build & run (from repo root, after building tuff; add -I/-L for your CUDA toolkit if needed):
 //   g++ -std=gnu++20 -O2 -Isrc tests/test_lm_prefill.cpp build/libtuff_core.a -lcudart -lcuda -lpthread -o /tmp/test_lm_prefill && /tmp/test_lm_prefill PACK_DIR SHARD1_GGUF PLE_GGUF PROMPTS
@@ -30,10 +30,13 @@ int main(int argc, char **argv) {
     LeanLabEngine eng;
     if (!eng.init(cfg)) return 1;
 
-    struct Mode { const char *name, *lm, *super, *fast; };
+    struct Mode { const char *name, *lm, *super, *fast, *early = "0", *ring = "96"; };
     const Mode modes[] = {{"chunked", "0", "4096", "0"}, {"chunked again", "0", "4096", "0"},
+                          {"chunked again", "0", "4096", "0"}, {"chunked again", "0", "4096", "0"},
                           {"chunked fast", "0", "4096", "1"},
-                          {"layer-major", "1", "4096", "1"}, {"layer-major S=1024", "1", "1024", "1"}};
+                          {"layer-major", "1", "4096", "1"}, {"layer-major S=1024", "1", "1024", "1"},
+                          {"early DMA", "1", "4096", "1", "1"}, {"early DMA S=1024", "1", "1024", "1", "1"},
+                          {"early DMA ring=16", "1", "4096", "1", "1", "16"}}; // the ring wraps many times per layer
     std::ifstream in(argv[4]);
     std::vector<std::string> lines;
     std::string line, all;
@@ -61,6 +64,8 @@ int main(int argc, char **argv) {
         for (const Mode &m : modes) {
             setenv("TUFF_LM_PREFILL", m.lm, 1);
             setenv("TUFF_LM_SUPER_CHUNK", m.super, 1);
+            setenv("TUFF_LM_EARLY_DMA", m.early, 1);
+            setenv("TUFF_LM_RING_SLOTS", m.early[0] == '1' ? m.ring : "32", 1);
             for (const char *f : {"TUFF_PF_DENSE_FAST", "TUFF_PF_MOE_BIGTILE", "TUFF_PF_QSA_FAST", "TUFF_PF_GDN_FAST"}) setenv(f, m.fast, 1);
             eng.reset();
             const auto t0 = std::chrono::steady_clock::now();
@@ -93,7 +98,7 @@ int main(int argc, char **argv) {
             }
             if (eng.has_cuda_error() || eng.verify_failed()) return 1;
             const double kl_mean = kl_sum / STEPS;
-            if (&m == &modes[1]) noise = kl_mean;
+            if (&m >= &modes[1] && &m <= &modes[3]) noise = std::max(noise, kl_mean);
             const bool ok = is_ref || (std::isfinite(kl_mean) && kl_mean < std::max(0.01, 4.0 * noise));
             pass = pass && ok;
             printf("%-10s n=%d %-19s %7.1f tok/s", line.substr(0, line.find('|')).c_str(), n, m.name, n / s);

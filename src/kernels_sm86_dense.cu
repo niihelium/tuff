@@ -1651,6 +1651,11 @@ __global__ void k_dense_add_vec_if(
     }
 }
 
+__global__ void k_dense_copy16(uint4 * __restrict__ dst, const uint4 * __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 __global__ void k_dense_ring_doorbell(volatile int *d_flag, int val) {
     __threadfence_system();
     *d_flag = val;
@@ -2422,6 +2427,22 @@ void k_gemm_f32_tile_t(
     }
 }
 
+// One FP32 weight row (shared-expert gate): one warp per token, same summation order as k_gemv_16_32_blk_t.
+__global__ __launch_bounds__(256)
+void k_dot_f32_pf(const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y, int in_dim, int T) {
+    const int tok = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (tok >= T) return;
+    const float4 *w = reinterpret_cast<const float4 *>(W);
+    const float4 *x = reinterpret_cast<const float4 *>(X + static_cast<size_t>(tok) * in_dim);
+    float sum = 0.0f;
+    for (int i = lane; i < in_dim >> 2; i += 32) {
+        const float4 a = w[i], b = x[i];
+        sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    sum = d_warp_sum(sum);
+    if (lane == 0) Y[tok] = sum;
+}
+
 template <int NT, int ROWS, bool IS_BF16>
 __global__ __launch_bounds__(ROWS * 32, 2)
 void k_gemv_16_32_blk_t(
@@ -2656,6 +2677,10 @@ void dense_gemv_prefill(
             } else {
                 k_gemm_q8_0_q8_1_mma_t<4, 2, 4><<<dim3(gx, (W.out_dim + 63) / 64), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
             }
+            return;
+        }
+        if (W.qtype == QT_F32 && W.out_dim == 1) {
+            k_dot_f32_pf<<<(T + 7) / 8, 256, 0, s>>>(reinterpret_cast<const float *>(W.dev), d_x, d_y, W.in_dim, T);
             return;
         }
         // The FP32 tile needs several token tiles to beat the row kernels below.
@@ -3085,6 +3110,11 @@ void dense_argmax_margin(
         d_logits, vocab, d_blk_val, d_blk_val2, d_blk_idx);
     k_dense_argmax_margin_stage2<<<dim3(1, T), 256, 0, s>>>(
         d_blk_val, d_blk_val2, d_blk_idx, n_blk, vocab, d_best_tok, d_margin);
+}
+
+void dense_copy_pinned(void *d_dst, const void *h_src, size_t bytes, cudaStream_t s) {
+    const int n = static_cast<int>((bytes + 15) / 16);
+    if (n > 0) k_dense_copy16<<<(n + 255) / 256, 256, 0, s>>>(static_cast<uint4 *>(d_dst), static_cast<const uint4 *>(h_src), n);
 }
 
 void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s) {

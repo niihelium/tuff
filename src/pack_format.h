@@ -48,6 +48,12 @@ constexpr int Q4_PF_MAX_CHUNK = 512; // Max chunked-prefill chunk size (C <= 512
 static_assert((Q4_IDX_TAIL_RING & (Q4_IDX_TAIL_RING - 1)) == 0 &&
               Q4_IDX_TAIL_RING >= Q4_MAX_VERIFY_T + Q4_IDX_BLOCK - 1, "indexer tail ring too small");
 
+// Pooled indexer keys of positions [0, n_pos): one Q4_IDX_DIM row per block, shared by all Q4_IDX_HEADS query heads.
+constexpr size_t q4_ix_pooled_bytes(int n_pos) {
+    return ((size_t)n_pos + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK * Q4_IDX_DIM * sizeof(float);
+}
+static_assert(q4_ix_pooled_bytes(32768) == (size_t)8192 * 512 && q4_ix_pooled_bytes(32769) == (size_t)8193 * 512);
+
 static constexpr inline bool q4_is_attn(int il) {
     // Full attention + QSA on layers 3, 7, ..., 39 and MTP layer 40
     return (il == Q4_MTP_LAYER) || ((il & 3) == 3);

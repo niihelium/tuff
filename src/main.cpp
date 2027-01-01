@@ -133,6 +133,7 @@ int main(int argc, char **argv) {
             if (run_failed("warmup")) return 2;
         }
         int tot_tok = 0; double tot_s = 0.0, tot_pf_s = 0.0, tot_dec_s = 0.0, sum_tps = 0.0;
+        leanlab::StepStats tot{};
         for (auto &it : suite) {
             eng.reset();
             eng.reset_stats();
@@ -162,12 +163,20 @@ int main(int argc, char **argv) {
                    it.first.c_str(), gen, pf_s, dec_s, dec_tps, eng.cache_hit_rate(), acc_pct, st.accepted, st.drafted,
                    st.lookup_accepted, st.lookup_drafted, st.lookup_steps);
             tot_tok += gen; tot_s += dt; tot_pf_s += pf_s; tot_dec_s += dec_s; sum_tps += dec_tps;
+            tot.ms_verify += st.ms_verify; tot.ms_commit += st.ms_commit; tot.ms_draft += st.ms_draft;
+            tot.drafted += st.drafted; tot.accepted += st.accepted;
+            tot.lookup_steps += st.lookup_steps; tot.mtp_steps += st.mtp_steps;
         }
         printf("\n[LEANLAB_SUITE] %d tok | total=%.3fs (%.2f agg) | pf=%.3fs | dec=%.3fs -> %.2f agg DEC tok/s (mean %.2f) | slots=%d%s\n",
                tot_tok, tot_s, (double)tot_tok / tot_s, tot_pf_s, tot_dec_s,
                (double)(tot_tok - (int)suite.size()) / tot_dec_s, sum_tps / (double)suite.size(), eng.cache_slots(),
                eng.mtp_pinned() ? " (mtp_pinned)" : "");
-        if (cfg.prof) printf("[policy] %s\n", eng.policy_summary().c_str());
+        if (cfg.prof) {
+            printf("[LEANLAB_SUITE] Prof totals: verify=%.1f ms commit=%.1f ms draft=%.1f ms acc=%.1f%% (%d/%d) lk_steps=%d mtp_steps=%d\n",
+                   tot.ms_verify, tot.ms_commit, tot.ms_draft, tot.drafted ? 100.0 * tot.accepted / tot.drafted : 0.0,
+                   tot.accepted, tot.drafted, tot.lookup_steps, tot.mtp_steps);
+            printf("[policy] %s\n", eng.policy_summary().c_str());
+        }
         return save_profile() ? 0 : 1;
     }
 

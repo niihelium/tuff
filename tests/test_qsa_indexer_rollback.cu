@@ -3,6 +3,7 @@
 // Build & run (from repo root):
 //   nvcc -std=c++17 -O3 -arch=sm_86 --expt-relaxed-constexpr -Isrc tests/test_qsa_indexer_rollback.cu src/kernels_gdn_qsa.cu src/kernels_sm86_dense.cu -o /tmp/test_qsa_indexer_rollback && /tmp/test_qsa_indexer_rollback
 #include "kernels_gdn_qsa.cuh"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -124,6 +125,24 @@ int main() {
         check(end, "chain", 0, seq, 0);
     }
     printf("chained-window: pass=%d fail=%d\n", pass - p1, fail - f1);
+
+    // The engine commits q4_ix_pooled_bytes(n) for n positions: the last blocks must land inside it, next to its end.
+    for (int ctx : {8192, 32768, 131072}) {
+        const size_t bytes = q4_ix_pooled_bytes(ctx), guard = 64 << 10;
+        float *real = d_pooled;
+        d_pooled = dalloc(bytes + guard);
+        CK(cudaMemset(d_pooled, 0xff, bytes + guard));
+        for (int p = ctx - Q4_IDX_TAIL_RING; p < ctx; ++p) append(&committed[(size_t)(p % NPOS) * IN], p, 1);
+        std::vector<uint8_t> h(Q4_IDX_DIM * sizeof(float) + guard);
+        CK(cudaMemcpy(h.data(), (uint8_t *)d_pooled + bytes - Q4_IDX_DIM * sizeof(float), h.size(), cudaMemcpyDeviceToHost));
+        const auto ff = [](uint8_t b) { return b == 0xff; };
+        const auto end = h.begin() + Q4_IDX_DIM * sizeof(float);
+        const bool ok = !std::all_of(h.begin(), end, ff) && std::all_of(end, h.end(), ff);
+        ok ? ++pass : ++fail;
+        printf("pooled arena ctx=%d: %zu bytes, last block inside %s\n", ctx, bytes, ok ? "ok" : "FAIL");
+        CK(cudaFree(d_pooled));
+        d_pooled = real;
+    }
     printf("TOTAL pass=%d fail=%d\n", pass, fail);
     return fail ? 1 : 0;
 }
