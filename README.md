@@ -43,6 +43,13 @@ cmake --build build -j$(nproc)
 ./build/tuff-server --port 8089 -c 32768 --spec 3
 ```
 
+### DFlash-2 drafter (opt-in)
+`--draft-model PACK` (or `TUFF_DFLASH2=PACK`; `TUFF_DFLASH2=0` turns it off) replaces the MTP drafter with a DF2P v1 pack
+of `RadixArk/Qwen4-35B-A3B-Dflash2`. Suffix lookup still goes first. `--spec` then allows 0..7 drafts (default 7;
+4 and 6 are rounded down to 3 and 5, because the verify windows are 1, 2, 3, 4, 6 and 8, plus 12 for lookup only),
+`--draft-conf P` (default 0.35) stops a draft once the product of its probabilities falls below P, and `--draft-vocab FILE`
+scores a list of int32 token ids instead of the first `--mtp-vocab` rows (about 170 MiB more VRAM). The drafter takes about 176 expert slots on an 8 GB card.
+
 ## Pack
 ```bash
 python3 tools/q4pack.py \

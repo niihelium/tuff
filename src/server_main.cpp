@@ -343,10 +343,10 @@ GenResult run_generation(int fd,
     // Exact sequence of tokens committed into GDN+QSA recurrent/KV state.
     std::vector<int32_t> committed = prompt;
     int pos = (int)prompt.size();
-    const bool mtp_or_lookup = (st.cfg.use_mtp || st.cfg.use_lookup);
+    const bool use_spec = st.cfg.use_mtp || st.cfg.use_lookup || st.eng.dflash_active();
     const bool sampling_active = (sampling.temp > 0.0f || q35_sampling_needs_logits(&sampling));
-    const bool use_greedy_spec = (sampling.temp <= 0.0f && !q35_sampling_needs_logits(&sampling) && mtp_or_lookup);
-    const bool use_sampled_spec = (sampling_active && mtp_or_lookup);
+    const bool use_greedy_spec = (sampling.temp <= 0.0f && !q35_sampling_needs_logits(&sampling) && use_spec);
+    const bool use_sampled_spec = (sampling_active && use_spec);
     if (!use_greedy_spec) {
         const size_t need_logits = (size_t)leanlab::Q4_MAX_VERIFY_T * (size_t)leanlab::Q4_VOCAB;
         if (st.logits_buf.size() < need_logits) st.logits_buf.resize(need_logits);
@@ -859,6 +859,9 @@ int main(int argc, char **argv) {
                    "  --lookup-max-t <n>         max lookup verify window (default: 12)\n"
                    "  --mtp-vocab <n>            draft head vocab cap (default: 96000)\n"
                    "  --mtp-margin <f>           margin threshold (default: 2.5)\n"
+                   "  --draft-model <pack>       DFlash-2 drafter instead of MTP; --spec then allows 0..7 (default: 7; 4 and 6 act as 3 and 5)\n"
+                   "  --draft-vocab <file>       int32 ids the DFlash-2 head scores (default: first --mtp-vocab rows)\n"
+                   "  --draft-conf <p>           DFlash-2 cumulative confidence cutoff (default: 0.35)\n"
                    "  --pin-mtp                  pin all 256 blk.40 experts in VRAM\n"
                    "  --no-pin-mtp               keep blk.40 in the shared cache (default)\n"
                    "  --reserve-mib <n>          VRAM reserve MiB (default: 256)\n"
@@ -897,6 +900,9 @@ int main(int argc, char **argv) {
         else if (a == "--lookup-max-t" && i + 1 < argc) st.cfg.lookup_max_t = atoi(argv[++i]);
         else if (a == "--mtp-vocab" && i + 1 < argc) st.cfg.mtp_vocab = atoi(argv[++i]);
         else if (a == "--mtp-margin" && i + 1 < argc) st.cfg.mtp_margin_tau = (float)atof(argv[++i]);
+        else if (a == "--draft-model" && i + 1 < argc) st.cfg.draft_model = argv[++i];
+        else if (a == "--draft-vocab" && i + 1 < argc) st.cfg.draft_vocab = argv[++i];
+        else if (a == "--draft-conf" && i + 1 < argc) st.cfg.draft_conf = (float)atof(argv[++i]);
         else if (a == "--pin-mtp") st.cfg.pin_mtp = true;
         else if (a == "--no-pin-mtp") st.cfg.pin_mtp = false;
         else if (a == "--reserve-mib" && i + 1 < argc) st.cfg.reserve_mib = atoi(argv[++i]);

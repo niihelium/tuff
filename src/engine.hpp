@@ -1,5 +1,6 @@
 #pragma once
 #include "pack_format.h"
+#include "dflash2_drafter.hpp"
 #include "hooks.h"
 #include "kernels_gdn_qsa.cuh"
 #include <cstdint>
@@ -29,6 +30,10 @@ struct EngineConfig {
     int         lookup_max_t = Q4_MAX_VERIFY_T; // max verify window T for lookup (<= 12)
     int         spec_depth   = 3; // MTP draft depth (max Q4_MTP_MAX_T - 1; verify T = depth + 1)
     int         mtp_vocab    = 96000; // draft head cap (0 = full 248320; lossless because verify uses full)
+    std::string draft_model;          // DFlash-2 pack (--draft-model or TUFF_DFLASH2): replaces the MTP drafter
+    std::string draft_vocab;          // optional int32 ids the DFlash-2 head scores (default: the first mtp_vocab rows)
+    float       draft_conf   = 0.35f; // draft while the product of selector probabilities stays at or above this
+    int         draft_depth  = DFlash2Drafter::kDrafts; // --spec with a DFlash-2 pack (0 = no drafter; init rounds down to 1, 2, 3, 5 or 7)
     float       mtp_tau      = 0.25f;
     float       mtp_margin_tau = 2.5f; // Phase 1.5/1.7 proven sweet spot (pass 0 for pure adaptive DraftPolicy)
     bool        use_hc_fuse  = true;  // Phase 1.7: H9 fused hc_combine_norm + hc_mix_prenorm
@@ -52,10 +57,11 @@ inline void use_pack_profile(EngineConfig &cfg) {
     fprintf(stderr, "[leanlab] Using pack profile %s\n", path.c_str());
 }
 
-// --spec N, limited to the MTP window.
+// --spec N, limited to the MTP window (DFlash-2 has its own limit).
 inline void set_spec_depth(EngineConfig &cfg, int depth) {
     cfg.spec_depth = depth < 0 ? 0 : (depth > Q4_MTP_MAX_T - 1 ? Q4_MTP_MAX_T - 1 : depth);
-    if (cfg.spec_depth != depth) fprintf(stderr, "[leanlab] --spec %d clamped to %d\n", depth, cfg.spec_depth);
+    cfg.draft_depth = depth < 0 ? 0 : (depth > DFlash2Drafter::kDrafts ? DFlash2Drafter::kDrafts : depth);
+    if (cfg.spec_depth != depth && cfg.draft_model.empty()) fprintf(stderr, "[leanlab] --spec %d clamped to %d\n", depth, cfg.spec_depth);
     cfg.use_mtp = cfg.spec_depth > 0;
 }
 
@@ -63,6 +69,7 @@ inline void set_spec_depth(EngineConfig &cfg, int depth) {
 inline bool has_ctx_room(const EngineConfig &cfg, int pos) { return pos + Q4_MAX_VERIFY_T + 2 < cfg.max_ctx; }
 
 struct StepStats {
+    int    rounds         = 0; // verify passes
     int    tokens_emitted = 0;
     int    drafted        = 0;
     int    accepted       = 0;
@@ -127,6 +134,7 @@ public:
     uint64_t cache_hits() const;
     uint64_t cache_misses() const;
     bool mtp_pinned() const;
+    bool dflash_active() const; // the DFlash-2 drafter is loaded (--draft-model or TUFF_DFLASH2)
     std::string policy_summary() const;
     bool has_cuda_error() const;
     bool verify_failed() const; // last prefill/spec_step could not run a verify; cleared by reset()/prefill()
@@ -137,6 +145,8 @@ private:
     // Layer-major prefill; false (nothing run) if its workspace does not fit.
     bool prefill_layer_major(const int32_t *tokens, int n, int pos0, int32_t *last_am);
     bool mtp_catchup(int pos0, const int32_t *next_tokens, int T);
+    // Draft after next_tok (position ctx_pos + 1): suffix lookup first, else DFlash-2 or MTP.
+    void choose_next_draft(int32_t next_tok, int ctx_pos, int res_idx, double &draft_ms_out);
     struct Impl;
     Impl *impl_ = nullptr;
 };

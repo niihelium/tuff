@@ -118,6 +118,12 @@ Tuff incorporates code, architecture specs, and mathematical formulations inspir
   - `src/tuff_prefill_gemm.cu`: `RawW` fetch/store dequantize-to-fp16 specializations and
     dispatch for `GGML_TYPE_Q2_0`, `GGML_TYPE_Q2_K`, `GGML_TYPE_Q3_K`.
   - `src/qwen4_engine.c`, `src/qwen4_cpu_expert.c`: CPU fallback dequant/dot paths.
+- **DFlash-2 block drafter (math and pack format; kernels written for Tuff):**
+  - References: `terminal/tools/dflash2/dflash2_ref.py`, `engine/src/core/dflash2.cpp`,
+    `engine/src/kernels/cuda/dflash2.cu`, `engine/include/strata/core/tap_plan.hpp`.
+  - Tuff files: `src/dflash2_drafter.{hpp,cu}` (DF2P v1 loader, context ring, causal block,
+    top-16 selector), `tests/test_dflash2.py` (numpy port of the reference math).
+  - Weights are not included: `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0.
 - **QSA / indexer sparse attention (ported/adapted):**
   - Upstream checkout commit: `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2`
     (`/home/nii/src/Strata`, Dec 2026); Strata is MIT, Copyright (c) 2026 Niko1221

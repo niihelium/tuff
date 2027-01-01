@@ -25,6 +25,7 @@ add_library(tuff_core STATIC
     src/kernels_sm86_moe.cu
     src/kernels_sm86_dense.cu
     src/kernels_gdn_qsa.cu
+    src/dflash2_drafter.cu
     src/engine.cu
     src/models/config_check.cpp
 )

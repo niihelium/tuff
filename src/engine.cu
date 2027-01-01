@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -178,6 +179,7 @@ struct MmapFile {
 struct PfRows {
     float *res_hc, *block_out, *inject;
     MoeQ81Block *moe_xq8;
+    DFlash2Drafter::Taps taps{}; // DFlash-2 context rows, when wanted
 };
 
 struct LayerWeights {
@@ -499,6 +501,15 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
     uint8_t    *d_pcie_scratch[PCIE_SLOTS]{};
     uint8_t    *h_pcie_stage[PCIE_SLOTS]{};
 
+    // DFlash-2 drafter (--draft-model), its committed-row taps of one verify window or prefill chunk
+    std::unique_ptr<DFlash2Drafter> dflash;
+    void *d_taps = nullptr;
+    DFlash2Drafter::Taps verify_taps() const { return DFlash2Drafter::Taps::at(d_taps, Q4_MAX_VERIFY_T); }
+    void tap(int il, const float *cur, int T, const DFlash2Drafter::Taps &out) {
+        const int i = DFlash2Drafter::tap_index(il);
+        if (dflash && out.q && i >= 0) DFlash2Drafter::tap(cur, i, T, out, stream);
+    }
+
     // Suffix lookup + adaptive DraftPolicy
     SuffixDrafter suffix_drafter{3, 32, 1u << 17};
     DraftPolicy   policy{Q4_MAX_VERIFY_T, 0.02};
@@ -804,6 +815,7 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
                                      scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
                                      scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
             }
+            tap(il, scr.d_cur, C, r.taps);
             dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, stream);
             dense_gemv_prefill(L.attn_q, scr.d_cur, scr.d_xq8, scr.d_qfull, C, stream);
             dense_gemv_prefill(L.attn_k, scr.d_cur, scr.d_xq8, scr.d_kcur,  C, stream);
@@ -838,6 +850,7 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
                                      scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
                                      scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
             }
+            tap(il, scr.d_cur, C, r.taps);
             dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, stream);
             dense_gemv_prefill(L.attn_qkv_gate,  scr.d_cur, scr.d_xq8, scr.d_qkvz, C, stream);
             dense_gemv_prefill(L.ssm_beta_alpha, scr.d_cur, scr.d_xq8, scr.d_ba,   C, stream);
@@ -995,10 +1008,22 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     if (runtime::env_on(runtime::kEnvOpt4Aff, true)) {
         pin_current_thread_to_cpu(kOpt4MainCpu);
     }
+    if (const char *e = std::getenv(runtime::kEnvDflash2)) {
+        if (!strcmp(e, "0")) d.cfg.draft_model.clear();
+        else if (d.cfg.draft_model.empty()) d.cfg.draft_model = e;
+    }
+    d.cfg.draft_depth = std::clamp(d.cfg.draft_depth, 0, DFlash2Drafter::kDrafts);
+    d.cfg.draft_conf = std::isfinite(d.cfg.draft_conf) ? std::clamp(d.cfg.draft_conf, 0.0f, 1.0f) : EngineConfig{}.draft_conf;
+    if (d.cfg.draft_depth == 0) d.cfg.draft_model.clear();
+    const bool dflash = !d.cfg.draft_model.empty();
+    if (dflash) {
+        d.cfg.use_mtp = d.cfg.pin_mtp = false;
+        d.cfg.reserve_mib += 32; // wider windows than MTP's: room for their graphs in sampled decoding
+    }
     if (d.cfg.spec_depth > Q4_MTP_MAX_T - 1) d.cfg.spec_depth = Q4_MTP_MAX_T - 1;
     if (d.cfg.spec_depth < 0) d.cfg.spec_depth = 0;
     if (d.cfg.lookup_max_t > Q4_MAX_VERIFY_T) d.cfg.lookup_max_t = Q4_MAX_VERIFY_T;
-    const int min_lookup_t = d.cfg.spec_depth > 3 ? d.cfg.spec_depth + 1 : 4;
+    const int min_lookup_t = dflash ? std::max(4, d.cfg.draft_depth + 1) : d.cfg.spec_depth > 3 ? d.cfg.spec_depth + 1 : 4;
     if (d.cfg.lookup_max_t < min_lookup_t) d.cfg.lookup_max_t = min_lookup_t;
     if (d.cfg.pf_chunk < 1) d.cfg.pf_chunk = 1;
     if (d.cfg.pf_chunk > Q4_PF_MAX_CHUNK) d.cfg.pf_chunk = Q4_PF_MAX_CHUNK;
@@ -1009,8 +1034,13 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
         if (sz <= d.cfg.lookup_max_t) sizes_mask |= (1u << sz);
     }
-    if (d.cfg.spec_depth == 4) sizes_mask |= 1u << 5; // T=5 only for --spec 4; spec <= 3 keeps its window set
+    if (d.cfg.spec_depth == 4 && !dflash) sizes_mask |= 1u << 5; // T=5 only for MTP --spec 4; spec <= 3 keeps its window set
     d.policy.set_sizes_mask(sizes_mask);
+    if (dflash) { // no T=5 or 7: sampled decoding keeps a second graph set in the VRAM reserve. T=12 is lookup's alone.
+        const int depth = d.policy.fit(d.cfg.draft_depth + 1) - 1;
+        if (depth != d.cfg.draft_depth) fprintf(stderr, "[leanlab] DFlash-2: %d drafts rounded down to %d (verify windows 1,2,3,4,6,8)\n", d.cfg.draft_depth, depth);
+        d.cfg.draft_depth = depth;
+    }
 
     std::string p_dense = cfg.pack_dir + "/dense.q4p";
     std::string p_expg  = cfg.pack_dir + "/experts_gpu.q4p";
@@ -1059,18 +1089,41 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
 
     // Upload entire dense.q4p payload in one contiguous VRAM slab (native Q8_0 HC, NO BF16 bloat!)
     d.dense_bytes = (size_t)(d.dense_hdr.total_bytes - d.dense_hdr.data_offset);
+    const TensorDesc *td = (const TensorDesc *)(d.f_dense.ptr + sizeof(DenseHeader));
+    // DFlash-2 replaces the MTP layer: leave its tensors [cut0, cut1) out if nothing else lies between them.
+    size_t cut0 = 0, cut1 = 0;
+    if (dflash) {
+        const std::string mtp = "blk." + std::to_string(Q4_MTP_LAYER) + ".";
+        auto is_mtp = [&](const TensorDesc &t) { return !strncmp(t.name, mtp.c_str(), mtp.size()); };
+        cut0 = d.dense_bytes;
+        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (is_mtp(td[i])) cut0 = std::min(cut0, (size_t)td[i].offset);
+        cut1 = d.dense_bytes;
+        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (!is_mtp(td[i]) && td[i].offset >= cut0) cut1 = std::min(cut1, (size_t)td[i].offset);
+        bool split = false; // an MTP tensor reaches past the cut, or another tensor reaches into it
+        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) {
+            const size_t end = (size_t)td[i].offset + (size_t)td[i].size_bytes;
+            split |= is_mtp(td[i]) ? end > cut1 : td[i].offset < cut0 && end > cut0;
+        }
+        if (split) cut0 = cut1 = 0;
+    }
+    const size_t file_bytes = d.dense_bytes, cut = cut1 - cut0;
+    d.dense_bytes -= cut;
     if (cudaMalloc(&d.d_dense_slab, d.dense_bytes) != cudaSuccess) {
         fprintf(stderr, "[leanlab] dense cudaMalloc(%zu MiB) failed\n", d.dense_bytes >> 20);
         return false;
     }
-    cudaMemcpy(d.d_dense_slab, d.f_dense.ptr + d.dense_hdr.data_offset, d.dense_bytes, cudaMemcpyHostToDevice);
+    const uint8_t *dense_src = d.f_dense.ptr + d.dense_hdr.data_offset;
+    if ((cut0 > 0 && cudaMemcpy(d.d_dense_slab, dense_src, cut0, cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (cut1 < file_bytes && cudaMemcpy(d.d_dense_slab + cut0, dense_src + cut1, file_bytes - cut1, cudaMemcpyHostToDevice) != cudaSuccess)) {
+        fprintf(stderr, "[leanlab] dense.q4p upload failed\n");
+        return false;
+    }
     fprintf(stderr, "[leanlab] dense.q4p loaded: %.1f MiB VRAM (native Q8_0 HC, %u tensors)\n",
             (double)d.dense_bytes / (1024.0 * 1024.0), d.dense_hdr.n_tensors);
 
-    const TensorDesc *td = (const TensorDesc *)(d.f_dense.ptr + sizeof(DenseHeader));
     for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) {
         DevTensor dt{};
-        dt.dev = d.d_dense_slab + td[i].offset;
+        if (td[i].offset < cut0 || td[i].offset >= cut1) dt.dev = d.d_dense_slab + td[i].offset - (td[i].offset >= cut1 ? cut : 0);
         dt.qtype = td[i].qtype;
         dt.in_dim = (int)td[i].dims[0];
         dt.out_dim = (td[i].ndims > 1) ? (int)td[i].dims[1] : 1;
@@ -1301,15 +1354,30 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         }
     }
 
+    if (dflash) { // before the cache takes the rest of the VRAM
+        std::vector<float> mask(Q4_N_EMBD);
+        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off, d.dense_hdr.tok_embd_qtype, Q4_N_EMBD,
+                         DFlash2Drafter::kMaskToken, mask.data());
+        const uint8_t *head_host = nullptr;
+        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (!strcmp(td[i].name, "output.weight")) head_host = dense_src + td[i].offset;
+        d.dflash = std::make_unique<DFlash2Drafter>();
+        if (cudaMalloc(&d.d_taps, DFlash2Drafter::tap_bytes(std::max(d.cfg.pf_chunk, Q4_MAX_VERIFY_T))) != cudaSuccess ||
+            !d.dflash->init(d.cfg.draft_model.c_str(), d.out_weight, head_host, d.cfg.draft_vocab.c_str(), d.cfg.mtp_vocab,
+                            mask.data(), d.d_logits, d.cfg.use_graph, d.stream)) {
+            fprintf(stderr, "[leanlab] DFlash-2 drafter init failed\n");
+            return false;
+        }
+    }
+
     // Carve remaining VRAM minus reserve_mib into open_sized expert cache!
     size_t free_b = vmm_query_free_vram();
-    size_t res_b  = (size_t)cfg.reserve_mib << 20;
+    size_t res_b  = (size_t)d.cfg.reserve_mib << 20;
     size_t budget = (free_b > res_b) ? (free_b - res_b) : 0;
     fprintf(stderr, "[leanlab] VRAM free before cache: %.1f MiB (reserve %d MiB -> budget %.1f MiB)\n",
-            (double)free_b / (1024.0 * 1024.0), cfg.reserve_mib, (double)budget / (1024.0 * 1024.0));
+            (double)free_b / (1024.0 * 1024.0), d.cfg.reserve_mib, (double)budget / (1024.0 * 1024.0));
     if (!d.cache.init(d.expg_hdr, d.f_expg.ptr, budget,
                       cfg.profile_path.empty() ? nullptr : cfg.profile_path.c_str(),
-                      d.copy_stream, cfg.pin_mtp && cfg.use_mtp, qwen4_cache_spec(), d.f_expg.pinned)) {
+                      d.copy_stream, d.cfg.pin_mtp && d.cfg.use_mtp, qwen4_cache_spec(), d.f_expg.pinned)) {
         return false;
     }
 
@@ -1334,7 +1402,7 @@ bool LeanLabEngine::precapture_verify() {
     d.cfg.admit_max = 0;
     d.cache_touch = false;
 
-    const int max_t = d.cfg.use_lookup ? d.cfg.lookup_max_t : (d.cfg.use_mtp ? d.cfg.spec_depth + 1 : 1);
+    const int max_t = d.cfg.use_lookup ? d.cfg.lookup_max_t : (d.dflash ? d.cfg.draft_depth + 1 : d.cfg.use_mtp ? d.cfg.spec_depth + 1 : 1);
     int32_t toks[Q4_MAX_VERIFY_T], am[Q4_MAX_VERIFY_T];
     for (int t = 0; t < Q4_MAX_VERIFY_T; ++t) toks[t] = 1000 + t;
     int n_graphs = 0;
@@ -1398,6 +1466,8 @@ void LeanLabEngine::shutdown() {
             d.g_pre_fail[il][t] = d.g_shexp_fail[il][t] = false;
         }
     }
+    d.dflash.reset();
+    cudaFree(d.d_taps); d.d_taps = nullptr;
     d.destroy();
     if (d.ev_t0) { cudaEventDestroy(d.ev_t0); d.ev_t0 = nullptr; }
     if (d.ev_t1) { cudaEventDestroy(d.ev_t1); d.ev_t1 = nullptr; }
@@ -1492,6 +1562,7 @@ void LeanLabEngine::reset() {
     if (d.tok_hist) memset(d.tok_hist, 0, (size_t)d.cfg.max_ctx * sizeof(int32_t));
     d.suffix_drafter.reset();
     d.policy.reset();
+    if (d.dflash) d.dflash->reset();
     d.pending_n = 0;
     d.pending_pos = -1;
     d.pending_is_lookup = false;
@@ -1580,6 +1651,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                 dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
                                              d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
                             }
+                            d.tap(il, d.d_cur, T, d.verify_taps());
                             dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
                             dense_gemv(L.attn_q, d.d_cur, d.d_xq8, d.d_qfull, T, d.stream);
                             dense_gemv(L.attn_k, d.d_cur, d.d_xq8, d.d_kcur,  T, d.stream);
@@ -1611,6 +1683,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
                                 dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
                                              d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
                             }
+                            d.tap(il, d.d_cur, T, d.verify_taps());
                             dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
                             // Write directly into GDN verify tape (eliminates 60 D2D memcpy/step!)
                             dense_gemv(L.attn_qkv_gate,  d.d_cur, d.d_xq8, d.d_tape_qkvz[L.gdn_idx], T, d.stream);
@@ -2025,6 +2098,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
         if (L.is_attn) {
             dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
                          d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+            d.tap(il, d.d_cur, T, d.verify_taps());
             dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
             dense_gemv(L.attn_q, d.d_cur, d.d_xq8, d.d_qfull, T, d.stream);
             dense_gemv(L.attn_k, d.d_cur, d.d_xq8, d.d_kcur,  T, d.stream);
@@ -2057,6 +2131,7 @@ bool LeanLabEngine::forward_verify(const int32_t *tokens, int T, int pos0,
             auto run_pre_router = [&]() {
                 dense_hc_mix(d.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
                              d.d_xn, d.d_lo_inj, d.d_lo_packed, d.d_hc_gate, d.d_cur, d.d_inject, 1, T, d.stream, d.d_xq8);
+                d.tap(il, d.d_cur, T, d.verify_taps());
                 dense_quant_q8_1(d.d_cur, d.d_xq8, Q4_N_EMBD, T, d.stream);
                 dense_gemv(L.attn_qkv_gate,  d.d_cur, d.d_xq8, d.d_tape_qkvz[L.gdn_idx], T, d.stream);
                 dense_gemv(L.ssm_beta_alpha, d.d_cur, d.d_xq8, d.d_tape_ba[L.gdn_idx],   T, d.stream);
@@ -2257,6 +2332,7 @@ void LeanLabEngine::commit_verify(int n_accept, int pos0, const int32_t *tokens)
     if (d.cfg.use_lookup) d.suffix_drafter.append(tokens, (size_t)n_accept);
     // Single fused launch replays ONLY the n_accept tokens into ALL 30 persistent GDN states!
     gdn_commit_all(d.d_gdn_commit_descs, Impl::N_GDN, n_accept, d.stream);
+    if (d.dflash) d.dflash->context(d.verify_taps(), n_accept, pos0, d.stream);
     // Exact PLE conv history rollback on partial speculative accept
     if (d.last_verify_T > 1 && n_accept < d.last_verify_T) {
         dense_ple_save_ckpt(d.d_ple_hist_step[n_accept - 1], d.d_ple_hist, d.stream);
@@ -2614,51 +2690,79 @@ bool LeanLabEngine::mtp_catchup(int pos0, const int32_t *next_tokens, int T) {
     return true;
 }
 
+void LeanLabEngine::choose_next_draft(int32_t next_tok, int ctx_pos, int res_idx, double &draft_ms_out) {
+    Impl &d = *impl_;
+    draft_ms_out = 0.0;
+    d.pending_is_lookup = false;
+    d.pending_match_len = 0;
+    d.pending_n = 0;
+    d.pending_pos = ctx_pos + 1;
+
+    int32_t lk_buf[Q4_MAX_VERIFY_T];
+    int lk_k = 0, lk_match = 0;
+    if (d.cfg.use_lookup) {
+        lk_k = d.suffix_drafter.propose_after(&next_tok, 1, d.cfg.lookup_max_t - 1, lk_buf, &lk_match);
+        if (lk_k > 0) {
+            auto lp = d.policy.pick_lookup(lk_k, lk_match, false, false, 0, d.policy.block_rate());
+            if (lp.take && lp.k > 0) {
+                for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
+                d.pending_n = lp.k;
+                d.pending_is_lookup = true;
+                d.pending_match_len = lk_match;
+                return;
+            }
+        }
+    }
+
+    if (d.dflash) {
+        const double td0 = now_ms();
+        float emb[Q4_N_EMBD], prob[DFlash2Drafter::kDrafts];
+        int32_t tok[DFlash2Drafter::kDrafts];
+        host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off, d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok, emb);
+        if (!d.dflash->draft(emb, next_tok, ctx_pos + 1, tok, prob, d.stream)) return d.check_cuda("dflash2_draft");
+        draft_ms_out = now_ms() - td0;
+        int n = 0;
+        double p = 1.0, expect = 1.0;
+        while (n < d.cfg.draft_depth && (p *= prob[n]) >= d.cfg.draft_conf) { expect += p; ++n; }
+        n = d.policy.fit(1 + n) - 1;
+        if (lk_k > 0 && tok[0] == lk_buf[0]) {
+            auto lp = d.policy.pick_lookup(lk_k, lk_match, true, true, 1 + n, d.policy.paid_rate(expect, 1 + n));
+            if (lp.take && lp.k > n) {
+                for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
+                d.pending_n = lp.k;
+                d.pending_is_lookup = true;
+                d.pending_match_len = lk_match;
+                return;
+            }
+        }
+        for (int i = 0; i < n; ++i) d.pending_draft[i] = tok[i];
+        d.pending_n = n;
+        return;
+    }
+
+    if (d.cfg.use_mtp) {
+        double td0 = now_ms();
+        int mn = mtp_draft(next_tok, ctx_pos, res_idx, d.pending_draft, d.cfg.spec_depth, nullptr);
+        draft_ms_out = now_ms() - td0;
+        if (d.cfg.use_lookup && lk_k > 0 && mn > 0 && d.pending_draft[0] == lk_buf[0]) {
+            auto lp = d.policy.pick_lookup(lk_k, lk_match, true, true, 1 + mn);
+            if (lp.take && lp.k > mn) {
+                for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
+                d.pending_n = lp.k;
+                d.pending_is_lookup = true;
+                d.pending_match_len = lk_match;
+                return;
+            }
+        }
+        d.pending_n = mn;
+    }
+}
+
 int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, StepStats *st) {
     Impl &d = *impl_;
 
-    auto choose_next_draft = [&](int32_t next_tok, int ctx_pos, int res_idx, double &draft_ms_out) {
-        draft_ms_out = 0.0;
-        d.pending_is_lookup = false;
-        d.pending_match_len = 0;
-        d.pending_n = 0;
-        d.pending_pos = ctx_pos + 1;
-
-        int32_t lk_buf[Q4_MAX_VERIFY_T];
-        int lk_k = 0, lk_match = 0;
-        if (d.cfg.use_lookup) {
-            lk_k = d.suffix_drafter.propose_after(&next_tok, 1, d.cfg.lookup_max_t - 1, lk_buf, &lk_match);
-            if (lk_k > 0) {
-                auto lp = d.policy.pick_lookup(lk_k, lk_match, false, false);
-                if (lp.take && lp.k > 0) {
-                    for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
-                    d.pending_n = lp.k;
-                    d.pending_is_lookup = true;
-                    d.pending_match_len = lk_match;
-                    return;
-                }
-            }
-        }
-
-        if (d.cfg.use_mtp) {
-            double td0 = now_ms();
-            int mn = mtp_draft(next_tok, ctx_pos, res_idx, d.pending_draft, d.cfg.spec_depth, nullptr);
-            draft_ms_out = now_ms() - td0;
-            if (d.cfg.use_lookup && lk_k > 0 && mn > 0 && d.pending_draft[0] == lk_buf[0]) {
-                auto lp = d.policy.pick_lookup(lk_k, lk_match, true, true, 1 + mn);
-                if (lp.take && lp.k > mn) {
-                    for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
-                    d.pending_n = lp.k;
-                    d.pending_is_lookup = true;
-                    d.pending_match_len = lk_match;
-                    return;
-                }
-            }
-            d.pending_n = mn;
-        }
-    };
-
-    if ((!d.cfg.use_mtp && !d.cfg.use_lookup) || d.pending_n <= 0 || d.pending_pos != pos) {
+    if ((!d.cfg.use_mtp && !d.cfg.use_lookup && !d.dflash) || d.pending_n <= 0 || d.pending_pos != pos) {
+        const double prev_ms = d.pending_pos == pos ? d.pending_draft_ms : 0.0;
         int32_t am[1] = {0};
         double t0 = now_ms();
         if (!forward_verify(&curr_token, 1, pos, am, nullptr, nullptr)) {
@@ -2674,9 +2778,12 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
         double draft_ms = 0.0;
         if (d.mtp_catchup_on) (void)mtp_catchup(pos, am, 1);
         choose_next_draft(am[0], pos, 0, draft_ms);
+        // A T=1 round that paid for a rejected-by-confidence draft counts against the block drafter.
+        if (d.dflash && prev_ms > 0.0) d.policy.observe_block(1, 0, t1 - t0, t2 - t1, prev_ms);
+        else d.policy.observe_verify_cost(1, t1 - t0);
         d.pending_draft_ms = draft_ms;
-        d.policy.observe_verify_cost(1, t1 - t0);
         if (st) {
+            st->rounds++;
             st->tokens_emitted = 1;
             st->ms_verify += (t1 - t0);
             st->ms_commit += (t2 - t1);
@@ -2723,11 +2830,14 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
 
     const double vms = t1 - t0, cms = t2 - t1;
     if (was_lookup) {
-        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms, d.dflash ? prev_draft_ms : 0.0);
+    } else if (d.dflash) {
+        d.policy.observe_block(T, acc, vms, cms, prev_draft_ms);
     } else {
         d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
     }
     if (st) {
+        st->rounds++;
         st->tokens_emitted = 1 + acc;
         st->drafted += verified_drafted;
         st->accepted += acc;
@@ -2756,48 +2866,8 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
     Impl &d = *impl_;
     if (!logits_buf) return 0;
 
-    auto choose_next_draft = [&](int32_t next_tok, int ctx_pos, int res_idx, double &draft_ms_out) {
-        draft_ms_out = 0.0;
-        d.pending_is_lookup = false;
-        d.pending_match_len = 0;
-        d.pending_n = 0;
-        d.pending_pos = ctx_pos + 1;
-
-        int32_t lk_buf[Q4_MAX_VERIFY_T];
-        int lk_k = 0, lk_match = 0;
-        if (d.cfg.use_lookup) {
-            lk_k = d.suffix_drafter.propose_after(&next_tok, 1, d.cfg.lookup_max_t - 1, lk_buf, &lk_match);
-            if (lk_k > 0) {
-                auto lp = d.policy.pick_lookup(lk_k, lk_match, false, false);
-                if (lp.take && lp.k > 0) {
-                    for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
-                    d.pending_n = lp.k;
-                    d.pending_is_lookup = true;
-                    d.pending_match_len = lk_match;
-                    return;
-                }
-            }
-        }
-
-        if (d.cfg.use_mtp) {
-            double td0 = now_ms();
-            int mn = mtp_draft(next_tok, ctx_pos, res_idx, d.pending_draft, d.cfg.spec_depth, nullptr);
-            draft_ms_out = now_ms() - td0;
-            if (d.cfg.use_lookup && lk_k > 0 && mn > 0 && d.pending_draft[0] == lk_buf[0]) {
-                auto lp = d.policy.pick_lookup(lk_k, lk_match, true, true, 1 + mn);
-                if (lp.take && lp.k > mn) {
-                    for (int i = 0; i < lp.k; ++i) d.pending_draft[i] = lk_buf[i];
-                    d.pending_n = lp.k;
-                    d.pending_is_lookup = true;
-                    d.pending_match_len = lk_match;
-                    return;
-                }
-            }
-            d.pending_n = mn;
-        }
-    };
-
-    if ((!d.cfg.use_mtp && !d.cfg.use_lookup) || d.pending_n <= 0 || d.pending_pos != pos) {
+    if ((!d.cfg.use_mtp && !d.cfg.use_lookup && !d.dflash) || d.pending_n <= 0 || d.pending_pos != pos) {
+        const double prev_ms = d.pending_pos == pos ? d.pending_draft_ms : 0.0;
         double t0 = now_ms();
         if (!forward_verify(&curr_token, 1, pos, nullptr, logits_buf, nullptr)) {
             d.check_cuda("spec_step_sampled_forward_t1");
@@ -2815,9 +2885,12 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
         double draft_ms = 0.0;
         if (d.mtp_catchup_on) (void)mtp_catchup(pos, emitted_out, 1);
         choose_next_draft(emitted_out[0], pos, 0, draft_ms);
+        // A T=1 round that paid for a rejected-by-confidence draft counts against the block drafter.
+        if (d.dflash && prev_ms > 0.0) d.policy.observe_block(1, 0, t1 - t0, t2 - t1, prev_ms);
+        else d.policy.observe_verify_cost(1, t1 - t0);
         d.pending_draft_ms = draft_ms;
-        d.policy.observe_verify_cost(1, t1 - t0);
         if (st) {
+            st->rounds++;
             st->tokens_emitted = 1;
             st->ms_verify += (t1 - t0);
             st->ms_commit += (t2 - t1);
@@ -2877,11 +2950,14 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
 
     const double vms = t1 - t0, cms = t2 - t1;
     if (was_lookup) {
-        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms, d.dflash ? prev_draft_ms : 0.0);
+    } else if (d.dflash) {
+        d.policy.observe_block(T, acc, vms, cms, prev_draft_ms);
     } else {
         d.policy.observe_mtp(T, verified_drafted, acc, used_margins, vms, cms, prev_draft_ms, vms + cms + prev_draft_ms);
     }
     if (st) {
+        st->rounds++;
         st->tokens_emitted = 1 + acc;
         st->drafted += verified_drafted;
         st->accepted += acc;
@@ -2916,6 +2992,8 @@ struct LmScratch {
     // Device (carved from dev)
     PfRows rows{};
     float *d_x_f32 = nullptr; // only for Q4_K/Q5_K gate/up
+    int tap_rows = 0; // only with DFlash-2: taps of the prompt's last positions
+    void *d_taps = nullptr;
     bool cpu_share = false;
     uint8_t *d_x_cpu = nullptr; // only with cpu_share: FFN input rows in the CPU kernels' format (Q8_K or FP32)
     uint8_t *d_meta = nullptr, *d_ring = nullptr;
@@ -2941,6 +3019,7 @@ struct LmScratch {
         rows.inject    = reinterpret_cast<float *>(carve((size_t)S * 16 * sizeof(float)));
         rows.moe_xq8   = reinterpret_cast<MoeQ81Block *>(carve((size_t)S * (Q4_N_EMBD / 32) * sizeof(MoeQ81Block)));
         if (need_f32) d_x_f32 = reinterpret_cast<float *>(carve((size_t)S * Q4_N_EMBD * sizeof(float)));
+        if (tap_rows > 0) d_taps = carve(DFlash2Drafter::tap_bytes(tap_rows));
         if (cpu_share) d_x_cpu = carve((size_t)S * Q4_N_EMBD * sizeof(float));
         d_meta = carve(meta_bytes(S));
         d_ring = carve((size_t)n_groups * GROUP * stride);
@@ -3058,6 +3137,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             need_f32 |= ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
         }
         lm.cpu_share = cpu_lim > 0;
+        if (d.dflash) lm.tap_rows = std::min(S_max, DFlash2Drafter::kWindow + cap);
         lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, early ? 96 : 32), 2 * GROUP, 128) / GROUP;
 
         size_t need = lm.carve_dev(S_max, need_f32) + (64ULL << 20); // keep 64 MiB free for the driver
@@ -3086,9 +3166,13 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
             d.cache.wait_admits(d.stream);
             for (int t = 0; t < S; ++t) d.tok_hist[pos + t] = tokens[off + t];
 
+            // First sub-chunk with a row the drafter can still see after this prompt.
+            const int tap0 = std::max(0, n - DFlash2Drafter::kWindow - off) / cap * cap;
             auto rows_at = [&](int t0) {
+                DFlash2Drafter::Taps taps{};
+                if (d.dflash && t0 >= tap0) taps = DFlash2Drafter::Taps::at(lm.d_taps, lm.tap_rows).row(t0 - tap0);
                 return PfRows{lm.rows.res_hc + (size_t)t0 * Q4_HC_DIM, lm.rows.block_out + (size_t)t0 * Q4_N_EMBD,
-                              lm.rows.inject + (size_t)t0 * 16, lm.rows.moe_xq8 + (size_t)t0 * (Q4_N_EMBD / 32)};
+                              lm.rows.inject + (size_t)t0 * 16, lm.rows.moe_xq8 + (size_t)t0 * (Q4_N_EMBD / 32), taps};
             };
             tm.mark(LmTimer::START, d.stream);
             d.cpu_pool.parallel_for(S, [&](int t) {
@@ -3394,6 +3478,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                                   lm.h_emb + (size_t)t0 * Q4_N_EMBD, pos + t0, T_mtp);
                 }
             }
+            if (d.dflash && tap0 < S) d.dflash->context(DFlash2Drafter::Taps::at(lm.d_taps, lm.tap_rows), S - tap0, pos + tap0, d.stream);
             tm.mark(LmTimer::HEAD, d.stream);
             if (!cu(cudaStreamSynchronize(d.stream))) break;
             tm.collect();
@@ -3488,7 +3573,8 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     }
     if (cap == 0) return legacy_prefill();
 
-    const PfRows rows{scr.d_res_hc, scr.d_block_out, scr.d_inject, scr.d_moe_xq8};
+    const PfRows rows{scr.d_res_hc, scr.d_block_out, scr.d_inject, scr.d_moe_xq8,
+                      d.dflash ? DFlash2Drafter::Taps::at(d.d_taps, cap) : DFlash2Drafter::Taps{}};
     std::vector<int>   miss_ids_buf(static_cast<size_t>(cap) * Q4_K_USED, -1);
     std::vector<float> miss_w_buf(static_cast<size_t>(cap) * Q4_K_USED, 0.0f);
 
@@ -3704,6 +3790,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
             }
         }
 
+        if (d.dflash) d.dflash->context(rows.taps, C, pos0 + off, d.stream);
         if (d.cfg.use_lookup) d.suffix_drafter.append(tokens + off, (size_t)C);
         const int n_ticks = (C + Q4_MAX_VERIFY_T - 1) / Q4_MAX_VERIFY_T;
         for (int k = 0; k < n_ticks; ++k) d.cache.finish_tick(d.copy_stream);
@@ -3718,6 +3805,7 @@ int LeanLabEngine::cache_slots() const { return impl_->cache.total_slots(); }
 uint64_t LeanLabEngine::cache_hits() const { return impl_->cache.hits(); }
 uint64_t LeanLabEngine::cache_misses() const { return impl_->cache.misses(); }
 bool LeanLabEngine::mtp_pinned() const { return impl_->cache.mtp_pinned(); }
+bool LeanLabEngine::dflash_active() const { return impl_->dflash != nullptr; }
 std::string LeanLabEngine::policy_summary() const {
     return impl_->policy.summary() + " mtp_gap=" + std::to_string(impl_->mtp_gap_cells);
 }
