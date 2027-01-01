@@ -21,6 +21,7 @@ inline constexpr const char *kEnvOpt8CpuSpin = "TUFF_OPT8_CPU_SPIN"; // default 
 inline constexpr const char *kEnvCpuSpinMs = "TUFF_CPU_SPIN_MS";    // default 2 ms (Opt 8 worker spin window)
 inline constexpr const char *kEnvOpt9Cache = "TUFF_OPT9_CACHE";    // default ON (Opt 9 cache policy)
 inline constexpr const char *kEnvIter1Nosync = "TUFF_ITER1_NOSYNC"; // default ON (skip stream sync in commit_verify)
+inline constexpr const char *kEnvIter2DnQ4k = "TUFF_ITER2_DN_Q4K"; // default ON (Q4_K down, Q8_1 act: vector loads, chunks of 8 for T>4)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;
