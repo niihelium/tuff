@@ -60,6 +60,11 @@ public:
     uint64_t misses() const { return misses_; }
     void reset_stats() { hits_ = 0; misses_ = 0; }
 
+    // Count routed expert ids of one trunk layer (call only when recording a profile).
+    void record_routes(int layer, const int *expert_ids, int n);
+    // Write route counts as a STRP v1 profile that init() reads back.
+    bool save_profile(const char *path) const;
+
 private:
     struct Slot {
         int32_t  layer       = -1;
@@ -102,6 +107,7 @@ private:
     bool     stage_armed_[STAGE_SLOTS]{};
     int      stage_idx_ = 0;
     std::vector<uint16_t> miss_cnt_;
+    std::vector<uint64_t> route_counts_; // [n_moe_layers * n_experts], not cleared by reset_stats()
     void    *ev_admit_ = nullptr; // cudaEvent_t synchronizing victim reuse & next-tick visibility
     void    *ev_use_   = nullptr; // cudaEvent_t ensuring compute finished reading victim
     bool     admit_queued_ = false;

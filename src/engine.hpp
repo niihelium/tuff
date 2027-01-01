@@ -14,6 +14,7 @@ struct EngineConfig {
     std::string shard1_gguf;        // original shard 1 (for token_embd mmap read)
     std::string ple_gguf;           // original shard 2 ngram-Q8_0 (mmap read)
     std::string profile_path;       // optional expert-profile-real.bin
+    bool        record_profile = false; // count trunk routes for save_profile()
     int         max_ctx      = 8192;
     int         init_ctx     = 2048; // Initial physical VMM commit (elastic growth up to max_ctx)
     KvMode      kv_mode      = KV_INT8;
@@ -100,6 +101,7 @@ public:
     int cache_slots() const;
     double cache_hit_rate() const;
     void reset_stats();
+    bool save_profile(const char *path) const; // STRP v1; needs cfg.record_profile
     uint64_t cache_hits() const;
     uint64_t cache_misses() const;
     bool mtp_pinned() const;
