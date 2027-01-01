@@ -30,13 +30,16 @@ int main(int argc, char **argv) {
     LeanLabEngine eng;
     if (!eng.init(cfg)) return 1;
 
-    struct Mode { const char *name, *lm, *super, *fast, *early = "0", *ring = "96"; };
+    struct Mode { const char *name, *lm, *super, *fast, *early = "0", *ring = "96", *cpu = "0"; };
     const Mode modes[] = {{"chunked", "0", "4096", "0"}, {"chunked again", "0", "4096", "0"},
                           {"chunked again", "0", "4096", "0"}, {"chunked again", "0", "4096", "0"},
                           {"chunked fast", "0", "4096", "1"},
                           {"layer-major", "1", "4096", "1"}, {"layer-major S=1024", "1", "1024", "1"},
                           {"early DMA", "1", "4096", "1", "1"}, {"early DMA S=1024", "1", "1024", "1", "1"},
-                          {"early DMA ring=16", "1", "4096", "1", "1", "16"}}; // the ring wraps many times per layer
+                          {"early DMA ring=16", "1", "4096", "1", "1", "16"}, // the ring wraps many times per layer
+                          {"CPU share", "1", "4096", "1", "1", "96", "1"}, {"CPU share S=1024", "1", "1024", "1", "1", "96", "1"},
+                          {"CPU share, late DMA", "1", "4096", "1", "0", "32", "1"}};
+    setenv("TUFF_PF_CPU_MAX_PROMPT", "8192", 1); // cover the joined tail of the 2,100-token prompt too
     std::ifstream in(argv[4]);
     std::vector<std::string> lines;
     std::string line, all;
@@ -65,6 +68,7 @@ int main(int argc, char **argv) {
             setenv("TUFF_LM_PREFILL", m.lm, 1);
             setenv("TUFF_LM_SUPER_CHUNK", m.super, 1);
             setenv("TUFF_LM_EARLY_DMA", m.early, 1);
+            setenv("TUFF_PF_CPU_SHARE", m.cpu, 1);
             setenv("TUFF_LM_RING_SLOTS", m.early[0] == '1' ? m.ring : "32", 1);
             for (const char *f : {"TUFF_PF_DENSE_FAST", "TUFF_PF_MOE_BIGTILE", "TUFF_PF_QSA_FAST", "TUFF_PF_GDN_FAST"}) setenv(f, m.fast, 1);
             eng.reset();

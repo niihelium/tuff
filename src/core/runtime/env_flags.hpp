@@ -36,6 +36,10 @@ inline constexpr const char *kEnvPfGdnFast = "TUFF_PF_GDN_FAST"; // default ON (
 inline constexpr const char *kEnvLmSuperChunk = "TUFF_LM_SUPER_CHUNK"; // default 4096 tokens (clamped to 512..8192)
 inline constexpr const char *kEnvLmRingSlots = "TUFF_LM_RING_SLOTS"; // default 96 experts with TUFF_LM_EARLY_DMA, else 32 (clamped to 16..128, multiple of 8)
 inline constexpr const char *kEnvLmEarlyDma = "TUFF_LM_EARLY_DMA"; // default ON (layer-major prefill: upload missed experts as each sub-chunk's router reveals them)
+inline constexpr const char *kEnvPinnedArena = "TUFF_PINNED_ARENA"; // default OFF (load experts_gpu.q4p into page-locked RAM: uploads DMA straight from it)
+inline constexpr const char *kEnvPfCpuShare = "TUFF_PF_CPU_SHARE"; // default ON (layer-major prefill of short prompts: rarely used missed experts run on the CPU)
+inline constexpr const char *kEnvPfCpuMaxCnt = "TUFF_PF_CPU_MAX_CNT"; // default 12 (an expert serving at most this many tokens of the super-chunk may go to the CPU)
+inline constexpr const char *kEnvPfCpuMaxPrompt = "TUFF_PF_CPU_MAX_PROMPT"; // default 2048 (longest prompt that uses TUFF_PF_CPU_SHARE)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;

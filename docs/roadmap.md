@@ -53,6 +53,8 @@ Previous Strata comparisons used the stale `0.1.99` (`v0.2.47`) binary and pre-I
   - Keep existing `256–512` sub-chunks for attention/GDN/QSA/router (`Pass A`), then group all `S×K` tokens by expert once per layer (`Pass B`).
   - Ring of ~64 device slots (~105 MiB) + pinned host staging filled on `copy_stream` (`moe_launch_prefill_hits` at `src/kernels_sm86_moe.cu:3603` already takes per-expert pointers). Move final head + MTP warm-up after the last layer.
 - **Stage 3 — Early uploads (`TUFF_LM_EARLY_DMA=1`, default on):** missed experts are uploaded as each Pass A sub-chunk's router reveals them, into a 96-slot ring. `4,554-tok`, `--pf-chunk 512`: `dma_wait` `0.9 s → 0.05 s` on UD3.5.
+- **Stage 4 — CPU share for short prompts (`TUFF_PF_CPU_SHARE=1`, default on):** in prompts of up to 2,048 tokens, missed experts that serve at most 12 tokens run on the CPU instead of being uploaded. UD3.5: `337 → 597 tok/s` at 600 tokens, `520 → 819` at 1,000, `950 → 1213` at 2,000.
+- **Pinned expert pack (`TUFF_PINNED_ARENA=1`, default off):** keeps `experts_gpu.q4p` in page-locked RAM, so uploads skip the staging copy. Costs the size of the file in RAM (`15.7 GiB` on UD3.5) and a read of the file at every start.
 - **Stage 2 — Kernels (`900–1,150 tok/s` [est]):**
   - **Status: done, default on** (`TUFF_PF_DENSE_FAST`, `TUFF_PF_MOE_BIGTILE`, `TUFF_PF_QSA_FAST`, `TUFF_PF_GDN_FAST`; `0` restores the old kernels). `4,554-tok`, `--pf-chunk 512`: UD3.5 `484 → 1,111 tok/s`, Q3_K `426 → 1,085 tok/s`. Upload wait is now visible (`dma_wait` `0.7–0.9 s`): see Stage 3. `Q2_0` expert layers still use the 8-token kernels.
   - Larger expert tiles than `Q4_PF_MOE_TILE=8`, then fused `sm_86` int8 `mma.sync` MoE kernels (`IQ3_S`/`IQ4_XS` GU + SwiGLU + `Q4_K` down).

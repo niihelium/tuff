@@ -229,6 +229,10 @@ void dense_ring_doorbell(volatile int *d_flag, int val, cudaStream_t s);
 // H2D copy of a small pinned buffer by a kernel: unlike cudaMemcpyAsync it does not queue behind uploads of other
 // streams on the copy engine. Both buffers are 16-byte aligned and hold `bytes` rounded up to 16.
 void dense_copy_pinned(void *d_dst, const void *h_src, size_t bytes, cudaStream_t s);
+// Row copy / add by index, n rows of row_bytes (multiple of 16) / n_embd floats. The compact side and the row list may
+// be pinned host memory (same copy-engine reason as above).
+void dense_gather_rows(void *dst, const void *d_src, const int *rows, size_t row_bytes, int n, cudaStream_t s);
+void dense_scatter_add_rows(float *d_dst, const float *src, const int *rows, int n_embd, int n, cudaStream_t s);
 void dense_wait_doorbell(volatile int *d_flag, int val, volatile int *d_abort, cudaStream_t s, int sleep_ns = 64);
 
 // MTP layer 40 input builder (matches qwen4_gpu.cu k_mtp_enorm_repeat + k_mtp_hnorm_concat).
