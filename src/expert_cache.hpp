@@ -49,6 +49,17 @@ public:
     // Returns bytes physically reclaimed.
     size_t reclaim_tail_bytes(void *compute_stream, void *copy_stream, size_t reserve_bytes);
 
+    // Fill active slots left empty by reclaim_tail_bytes with each layer's best absent experts:
+    // most used in `use_counts` [n_total_layers * n_experts] first, then best profile rank. Synchronous.
+    void refill_empty_slots(void *copy_stream, const uint32_t *use_counts);
+    bool resident(int layer, int expert_id) const { return map_[layer * spec_.n_experts + expert_id] >= 0; }
+    // Hand the slot of resident `victim` to absent `expert`; the caller must copy the blob to the returned address.
+    uint8_t *replace(int layer, int victim, int expert, uint32_t freq);
+    // Host address of one expert's GPU-layout blob (hdr.layers[layer].slot_bytes long).
+    const uint8_t *host_blob(int layer, int expert_id) const {
+        return host_base_ + hdr_->layers[layer].file_offset + (size_t)expert_id * hdr_->layers[layer].slot_bytes;
+    }
+
     int total_slots() const { return active_slots_; }
     int max_slots() const { return (int)slots_.size(); }
     static int mtp_slot_quota(); // TUFF_MTP_SLOT_QUOTA

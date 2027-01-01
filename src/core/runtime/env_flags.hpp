@@ -27,6 +27,9 @@ inline constexpr const char *kEnvIter4Q6k = "TUFF_ITER4_Q6K"; // default ON (Q6_
 inline constexpr const char *kEnvMtpCatchup = "TUFF_MTP_CATCHUP"; // default ON (+4.3 pp acc, +1.8% agg DEC 4/4 pairs, T=1 exact; cross-window greedy shifts as with --spec)
 inline constexpr const char *kEnvPrecapture = "TUFF_PRECAPTURE"; // default ON (capture verify graphs at init)
 inline constexpr const char *kEnvMtpSlotQuota = "TUFF_MTP_SLOT_QUOTA"; // default 0 (min cache slots for the unpinned MTP layer, Opt 9 only)
+inline constexpr const char *kEnvLmPrefill = "TUFF_LM_PREFILL"; // default OFF (layer-major prefill, GPU streaming of missed experts)
+inline constexpr const char *kEnvLmSuperChunk = "TUFF_LM_SUPER_CHUNK"; // default 4096 tokens (clamped to 512..8192)
+inline constexpr const char *kEnvLmRingSlots = "TUFF_LM_RING_SLOTS"; // default 32 experts (clamped to 16..128, multiple of 8)
 
 // Short aliases for call sites that only care about the flag kind.
 inline constexpr const char *kSplitKAttn = kEnvSplitKAttn;

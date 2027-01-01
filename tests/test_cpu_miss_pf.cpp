@@ -77,6 +77,13 @@ int main(int argc, char **argv) {
         FILE *f = std::fopen(argv[1], "rb");
         ExpertsCPUHeader h{};
         if (!f || std::fread(&h, sizeof(h), 1, f) != 1) { printf("cannot read %s\n", argv[1]); return 1; }
+        CpuMissPool pool;
+        if (!pool.init(argv[1])) return 1;
+        for (int n : {1, 7, 5000}) { // parallel_for runs every index exactly once
+            std::vector<std::atomic<int>> seen(n);
+            pool.parallel_for(n, [&](int i) { seen[i]++; });
+            for (auto &c : seen) if (c != 1) { printf("FAIL parallel_for n=%d\n", n); return 1; }
+        }
         long real[16] = {};
         for (uint32_t il = 0; il < h.n_layers; ++il) {
             const LayerExpDescCPU &d = h.layers[il];

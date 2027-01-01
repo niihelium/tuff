@@ -126,6 +126,12 @@ struct MmapFile {
     ~MmapFile() { close(); }
 };
 
+// Per-token prefill state that outlives one layer step (chunk scratch or a super-chunk slice).
+struct PfRows {
+    float *res_hc, *block_out, *inject;
+    MoeQ81Block *moe_xq8;
+};
+
 struct LayerWeights {
     bool is_attn = false;
     bool is_ple  = false;
@@ -713,6 +719,192 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
             }
         }
         return true;
+    }
+
+    // Layer `il` up to the router: PLE (from h_ple), attention/GDN with its state update, FFN mix, top-k.
+    void pf_mixer_router(int il, PfScratch &scr, const PfRows &r, const float *h_ple, int pos, int C) {
+        const LayerWeights &L = layers[il];
+        if (L.is_ple) {
+            cudaMemcpyAsync(scr.d_cur, h_ple, (size_t)C * Q4_PLE_DIM * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
+            dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_PLE_DIM, C, stream);
+            // Aliases: qfull <- ple_key (C*8192), block_out <- ple_val (C*2048),
+            //          xn <- ple_gated (C*8192), hc_gate <- ple_norm_conv (C*8192).
+            dense_gemv_prefill(L.ple_key,   scr.d_cur, scr.d_xq8, scr.d_qfull, C, stream);
+            dense_gemv_prefill(L.ple_value, scr.d_cur, scr.d_xq8, r.block_out, C, stream);
+            dense_ple_norm_gate_conv(scr.d_qfull, r.block_out, r.res_hc,
+                                     (const float *)L.ple_norm_k.dev,
+                                     (const float *)L.ple_norm_q.dev,
+                                     (const float *)L.ple_norm_c.dev,
+                                     L.ple_conv1d.dev, L.ple_conv1d.qtype,
+                                     scr.d_xn, scr.d_hc_gate,
+                                     d_ple_hist, r.res_hc, C, stream);
+        }
+
+        const bool prenorm_attn = cfg.use_hc_fuse && (il >= 2);
+        if (L.is_attn) {
+            if (prenorm_attn) {
+                dense_hc_mix_prenorm_prefill(r.res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                             scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                             scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+            } else {
+                dense_hc_mix_prefill(r.res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                     scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                     scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+            }
+            dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, stream);
+            dense_gemv_prefill(L.attn_q, scr.d_cur, scr.d_xq8, scr.d_qfull, C, stream);
+            dense_gemv_prefill(L.attn_k, scr.d_cur, scr.d_xq8, scr.d_kcur,  C, stream);
+            dense_gemv_prefill(L.attn_v, scr.d_cur, scr.d_xq8, scr.d_vcur,  C, stream);
+            attn_prep_rope_kv(scr.d_qfull, scr.d_kcur, scr.d_vcur,
+                              (const float *)L.attn_q_norm.dev, (const float *)L.attn_k_norm.dev,
+                              scr.d_q, scr.d_gate,
+                              vmm_k[L.attn_idx].ptr(), vmm_v[L.attn_idx].ptr(),
+                              cfg.kv_mode, pos, C, il, stream);
+            qsa_indexer_and_attn(L.attn_idx, scr.d_cur, L.ix_q_proj, L.ix_k_proj,
+                                 (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
+                                 ix_pooled_ptr(L.attn_idx), d_ix_raw_tail[L.attn_idx],
+                                 scr.d_ix_q, scr.d_ix_scores, scr.d_ix_ids,
+                                 vmm_k[L.attn_idx].ptr(), vmm_v[L.attn_idx].ptr(),
+                                 cfg.kv_mode, scr.d_q, scr.d_gate, scr.d_attn_pre,
+                                 pos, C, cfg.max_ctx, il, stream);
+            dense_quant_q8_1(scr.d_attn_pre, scr.d_xq8, Q4_N_HEADS * Q4_HEAD_DIM, C, stream);
+            dense_gemv_prefill(L.attn_output, scr.d_attn_pre, scr.d_xq8, r.block_out, C, stream);
+            if (cfg.use_hc_fuse) {
+                dense_hc_combine_norm(r.res_hc, r.block_out, r.inject,
+                                      L.hc_ffn_norm, scr.d_xn, C, stream);
+            } else {
+                dense_hc_combine(r.res_hc, r.block_out, r.inject, C, stream);
+            }
+        } else {
+            if (prenorm_attn) {
+                dense_hc_mix_prenorm_prefill(r.res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                             scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                             scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+            } else {
+                dense_hc_mix_prefill(r.res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
+                                     scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                     scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+            }
+            dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, stream);
+            dense_gemv_prefill(L.attn_qkv_gate,  scr.d_cur, scr.d_xq8, scr.d_qkvz, C, stream);
+            dense_gemv_prefill(L.ssm_beta_alpha, scr.d_cur, scr.d_xq8, scr.d_ba,   C, stream);
+            // All C tokens are accepted during prefill: update persistent GDN state
+            // in place (tmp aliases live state; kernels read whole state before writing).
+            gdn_prefill_forward(L.gdn_idx, scr.d_qkvz, scr.d_ba,
+                                (const float *)L.ssm_conv1d.dev,
+                                (const float *)L.ssm_a.dev,
+                                (const float *)L.ssm_dt_bias.dev,
+                                (const float *)L.ssm_norm.dev,
+                                d_conv_states[L.gdn_idx],
+                                d_ssm_states[L.gdn_idx],
+                                scr.d_qkv_conv, scr.d_out_v, C, stream);
+            dense_quant_q8_1(scr.d_out_v, scr.d_xq8, Q4_SSM_Z_DIM, C, stream);
+            dense_gemv_prefill(L.ssm_out, scr.d_out_v, scr.d_xq8, r.block_out, C, stream);
+            if (cfg.use_hc_fuse) {
+                dense_hc_combine_norm(r.res_hc, r.block_out, r.inject,
+                                      L.hc_ffn_norm, scr.d_xn, C, stream);
+            } else {
+                dense_hc_combine(r.res_hc, r.block_out, r.inject, C, stream);
+            }
+        }
+        if (cfg.use_hc_fuse) {
+            dense_hc_mix_prenorm_prefill(r.res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                                         scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                         scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+        } else {
+            dense_hc_mix_prefill(r.res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
+                                 scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                 scr.d_cur, r.inject, 1, C, stream, scr.d_xq8);
+        }
+        dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, stream);
+        dense_gemv_prefill(L.ffn_gate_inp, scr.d_cur, scr.d_xq8, scr.d_r_logits, C, stream);
+        dense_router_topk(scr.d_r_logits, scr.d_top_idx, scr.d_top_w, C, stream);
+    }
+
+    void pf_shexp(int il, PfScratch &scr, const PfRows &r, int C) {
+        const LayerWeights &L = layers[il];
+        dense_gemv_prefill(L.ffn_gate_shexp, scr.d_cur, scr.d_xq8, scr.d_sg, C, stream);
+        dense_gemv_prefill(L.ffn_up_shexp,   scr.d_cur, scr.d_xq8, scr.d_su, C, stream);
+        dense_swiglu_shexp_set(scr.d_sg, scr.d_su, scr.d_sg, Q4_INTER, C, stream);
+        dense_gemv_prefill(L.ffn_gate_inp_shexp, scr.d_cur, scr.d_xq8, scr.d_sdot, C, stream);
+        dense_quant_q8_1(scr.d_sg, scr.d_xq8, Q4_INTER, C, stream);
+        dense_gemv_prefill(L.ffn_down_shexp, scr.d_sg, scr.d_xq8, scr.d_sd, C, stream);
+        dense_shexp_set_block_out(scr.d_sd, scr.d_sdot, r.block_out, C, stream);
+        moe_launch_quant_q8_1(scr.d_cur, r.moe_xq8, Q4_N_EMBD, C, stream);
+    }
+
+    void pf_combine(int il, PfScratch &scr, const PfRows &r, int C) {
+        if (cfg.use_hc_fuse && il != 0) {
+            const DevTensor &next_wn = (il + 1 < Q4_N_LAYERS)
+                ? layers[il + 1].hc_attn_norm : out_hc_norm;
+            dense_hc_combine_norm(r.res_hc, r.block_out, r.inject,
+                                  next_wn, scr.d_xn, C, stream);
+        } else {
+            dense_hc_combine(r.res_hc, r.block_out, r.inject, C, stream);
+        }
+    }
+
+    // Greedy argmax of the last of C rows; must follow pf_combine of the last layer (reads d_xn).
+    int32_t pf_head(PfScratch &scr, const PfRows &r, int C) {
+        if (cfg.use_hc_fuse) {
+            const float *xn_last = scr.d_xn + (size_t)(C - 1) * Q4_HC_DIM;
+            dense_hc_mix_prenorm_prefill(r.res_hc, out_hc_norm, out_hc_down, out_hc_up,
+                                         const_cast<float *>(xn_last), scr.d_lo_inj, scr.d_lo_packed,
+                                         scr.d_hc_gate, scr.d_cur, r.inject,
+                                         0, 1, stream, scr.d_xq8);
+        } else {
+            const float *rh_last = r.res_hc + (size_t)(C - 1) * Q4_HC_DIM;
+            dense_hc_mix_prefill(rh_last, out_hc_norm, out_hc_down, out_hc_up,
+                                 scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                                 scr.d_cur, r.inject, 0, 1, stream, scr.d_xq8);
+        }
+        dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, 1, stream);
+        dense_gemv_prefill(out_weight, scr.d_cur, scr.d_xq8, d_logits, 1, stream);
+        dense_argmax(d_logits, d_blk_val, d_blk_idx, d_best_tok, 1,
+                     Q4_VOCAB, stream);
+        cudaMemcpyAsync(h_argmax, d_best_tok, sizeof(int),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        return h_argmax[0];
+    }
+
+    // MTP blk.40 K/V + indexer warm-up; toks[0..n_left) is the rest of the prompt from `pos`.
+    void pf_mtp_warm(PfScratch &scr, const PfRows &r, const int32_t *toks, int n_left, int32_t last_am,
+                     float *h_emb, int pos, int T_mtp) {
+        const LayerWeights &ML = layers[Q4_MTP_LAYER];
+        const int hnorm_full = (ML.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
+        note_mtp_write(pos, T_mtp);
+        for (int t = 0; t < T_mtp; ++t) {
+            const int32_t next_tok = (t + 1 < n_left) ? toks[t + 1] : last_am;
+            host_dequant_row(f_shard1.ptr + dense_hdr.tok_embd_gguf_off,
+                             dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
+                             h_emb + (size_t)t * Q4_N_EMBD);
+        }
+        cudaMemcpyAsync(scr.d_cur, h_emb, (size_t)T_mtp * Q4_N_EMBD * sizeof(float),
+                        cudaMemcpyHostToDevice, stream);
+        dense_mtp_build_eh_batch(scr.d_cur, (const float *)ML.nextn_enorm.dev,
+                                 r.res_hc,
+                                 (const float *)ML.nextn_hnorm.dev, hnorm_full,
+                                 scr.d_mtp_eh_in, T_mtp, stream);
+        dense_quant_q8_1(scr.d_mtp_eh_in, scr.d_mtp_xq8, 2 * Q4_N_EMBD,
+                         T_mtp * Q4_HC, stream);
+        dense_gemv_prefill(ML.nextn_eh_proj, scr.d_mtp_eh_in, scr.d_mtp_xq8,
+                           scr.d_mtp_res_hc, T_mtp * Q4_HC, stream);
+        dense_hc_mix_prefill(scr.d_mtp_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
+                             scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
+                             scr.d_cur, r.inject, 1, T_mtp, stream, scr.d_xq8);
+        dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, T_mtp, stream);
+        dense_gemv_prefill(ML.attn_k, scr.d_cur, scr.d_xq8, scr.d_kcur, T_mtp, stream);
+        dense_gemv_prefill(ML.attn_v, scr.d_cur, scr.d_xq8, scr.d_vcur, T_mtp, stream);
+        attn_prep_rope_kv_only(scr.d_kcur, scr.d_vcur,
+                               (const float *)ML.attn_k_norm.dev,
+                               vmm_k[ML.attn_idx].ptr(), vmm_v[ML.attn_idx].ptr(),
+                               cfg.kv_mode, pos, T_mtp, Q4_MTP_LAYER, stream);
+        qsa_indexer_append_only(scr.d_cur, ML.ix_k_proj,
+                                (const float *)ML.ix_k_norm.dev,
+                                ix_pooled_ptr(ML.attn_idx), d_ix_raw_tail[ML.attn_idx],
+                                scr.d_ix_scores, pos, T_mtp, stream);
     }
 
     void compute_ple_host(int32_t tok, int pos, float *out_emb) {
@@ -2654,10 +2846,392 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
     return 1 + acc;
 }
 
+// Layer-major prefill workspace: per-token state of one super-chunk plus the expert streaming ring.
+struct LmScratch {
+    static constexpr int GROUP = 8; // experts streamed and launched together
+    static constexpr int MAX_TASKS_SLACK = Q4_N_EXPERTS;
+    size_t stride = 0;
+    int n_groups = 0;
+    uint8_t *dev = nullptr, *host = nullptr;
+    // Device (carved from dev)
+    PfRows rows{};
+    float *d_x_f32 = nullptr; // only for Q4_K/Q5_K gate/up
+    uint8_t *d_meta = nullptr, *d_ring = nullptr;
+    // Pinned host (carved from host)
+    float *h_emb = nullptr, *h_ple = nullptr, *h_top_w = nullptr;
+    int *h_top_idx = nullptr;
+    uint8_t *h_meta = nullptr, *h_ring = nullptr;
+    std::vector<cudaEvent_t> ev_dma, ev_done; // per ring group: upload finished / kernels finished reading
+
+    static size_t max_tasks(int S) { return (size_t)S * Q4_K_USED / Q4_PF_MOE_TILE + MAX_TASKS_SLACK; }
+    static size_t meta_bytes(int S) {
+        return 2 * Q4_N_EXPERTS * sizeof(uint8_t *) + max_tasks(S) * 3 * sizeof(int) +
+               (size_t)S * Q4_K_USED * (sizeof(int) + sizeof(float));
+    }
+    // With null bases this only measures; returns the bytes needed.
+    size_t carve_dev(int S, bool need_f32) {
+        size_t off = 0;
+        auto carve = [&](size_t bytes) { uint8_t *p = dev + off; off += (bytes + 255) & ~(size_t)255; return p; };
+        rows.res_hc    = reinterpret_cast<float *>(carve((size_t)S * Q4_HC_DIM * sizeof(float)));
+        rows.block_out = reinterpret_cast<float *>(carve((size_t)S * Q4_N_EMBD * sizeof(float)));
+        rows.inject    = reinterpret_cast<float *>(carve((size_t)S * 16 * sizeof(float)));
+        rows.moe_xq8   = reinterpret_cast<MoeQ81Block *>(carve((size_t)S * (Q4_N_EMBD / 32) * sizeof(MoeQ81Block)));
+        if (need_f32) d_x_f32 = reinterpret_cast<float *>(carve((size_t)S * Q4_N_EMBD * sizeof(float)));
+        d_meta = carve(meta_bytes(S));
+        d_ring = carve((size_t)n_groups * GROUP * stride);
+        return off;
+    }
+    size_t carve_host(int S) {
+        size_t off = 0;
+        auto carve = [&](size_t bytes) { uint8_t *p = host + off; off += (bytes + 255) & ~(size_t)255; return p; };
+        h_emb     = reinterpret_cast<float *>(carve((size_t)S * Q4_N_EMBD * sizeof(float)));
+        h_ple     = reinterpret_cast<float *>(carve((size_t)S * Q4_PLE_DIM * sizeof(float)));
+        h_top_w   = reinterpret_cast<float *>(carve((size_t)S * Q4_K_USED * sizeof(float)));
+        h_top_idx = reinterpret_cast<int *>(carve((size_t)S * Q4_K_USED * sizeof(int)));
+        h_meta    = carve(meta_bytes(S));
+        h_ring    = carve((size_t)n_groups * GROUP * stride);
+        return off;
+    }
+    bool alloc(int S, bool need_f32) {
+        bool ok = cudaMalloc(&dev, carve_dev(S, need_f32)) == cudaSuccess &&
+                  cudaMallocHost(&host, carve_host(S)) == cudaSuccess;
+        ev_dma.resize(n_groups, nullptr);
+        ev_done.resize(n_groups, nullptr);
+        for (int g = 0; ok && g < n_groups; ++g) {
+            ok = cudaEventCreateWithFlags(&ev_dma[g], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&ev_done[g], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (!ok) { (void)cudaGetLastError(); return false; }
+        (void)carve_dev(S, need_f32);
+        (void)carve_host(S);
+        return true;
+    }
+    LmScratch() = default;
+    LmScratch(const LmScratch &) = delete;
+    LmScratch &operator=(const LmScratch &) = delete;
+    ~LmScratch() {
+        for (cudaEvent_t e : ev_dma) if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : ev_done) if (e) cudaEventDestroy(e);
+        cudaFree(dev);
+        if (host) cudaFreeHost(host);
+    }
+};
+
+// GPU-timeline phase timer (--prof): the time between two marks is charged to the later mark's phase.
+struct LmTimer {
+    enum Phase { START, PASS_A, GROUP, HIT, DMA_WAIT, MISS_GPU, HEAD, N_PHASES };
+    bool on = false;
+    double ms[N_PHASES]{};
+    std::vector<cudaEvent_t> pool;
+    std::vector<Phase> marks;
+    void mark(Phase p, cudaStream_t st) {
+        if (!on) return;
+        if (marks.size() == pool.size()) {
+            pool.push_back(nullptr);
+            cudaEventCreate(&pool.back());
+        }
+        cudaEventRecord(pool[marks.size()], st);
+        marks.push_back(p);
+    }
+    // Call once every mark has completed; the last one starts the next span.
+    void collect() {
+        if (marks.empty()) return;
+        for (size_t i = 1; i < marks.size(); ++i) {
+            float dt = 0.0f;
+            cudaEventElapsedTime(&dt, pool[i - 1], pool[i]);
+            ms[marks[i]] += dt;
+        }
+        std::swap(pool[0], pool[marks.size() - 1]);
+        marks.assign(1, START);
+    }
+    ~LmTimer() { for (cudaEvent_t e : pool) cudaEventDestroy(e); }
+};
+
+bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, int32_t *last_am) {
+    Impl &d = *impl_;
+    constexpr int GROUP = LmScratch::GROUP;
+    const int cap = std::min(d.cfg.pf_chunk, Q4_PF_MAX_CHUNK);
+    const int S_cfg = std::clamp(runtime::env_int(runtime::kEnvLmSuperChunk, 4096), 512, 8192);
+    // Absorb a short tail: a small extra super-chunk would stream most experts again.
+    auto chunk_at = [&](int off) { return (n - off <= S_cfg + S_cfg / 4) ? n - off : S_cfg; };
+    const int S_max = chunk_at(0);
+
+    LmTimer tm;
+    tm.on = d.cfg.prof;
+    std::vector<uint32_t> uses((size_t)Q4_TOTAL_LAYERS * Q4_N_EXPERTS, 0); // routed pairs per (layer, expert)
+    int n_chunks = 0, n_streamed = 0, n_resident = 0, ring_slots = 0;
+    const size_t free0 = vmm_query_free_vram();
+    size_t released = 0;
+    bool ok = false;
+    {
+        PfScratch scr;
+        LmScratch lm;
+        bool need_f32 = false;
+        for (int il = 0; il < Q4_N_LAYERS; ++il) {
+            const LayerExpDescGPU &ld = d.expg_hdr.layers[il];
+            lm.stride = std::max(lm.stride, (size_t)q4_align_up(ld.slot_bytes, 128));
+            need_f32 |= ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
+        }
+        lm.n_groups = std::clamp(runtime::env_int(runtime::kEnvLmRingSlots, 32), 2 * GROUP, 128) / GROUP;
+        ring_slots = lm.n_groups * GROUP;
+
+        // PfScratch takes ~430 KiB/token; keep 64 MiB free for the driver.
+        const size_t need = lm.carve_dev(S_max, need_f32) + (size_t)cap * (448ULL << 10) + (64ULL << 20);
+        if (free0 < need) released = d.cache.release_tail_bytes(need - free0, d.stream, d.copy_stream);
+        ok = scr.alloc(cap, d.cfg.max_ctx) && lm.alloc(S_max, need_f32);
+
+        const int max_batch_pairs = cap * Q4_K_USED; // PfScratch::d_moe_act rows
+        struct Batch { int task0, n_tasks, pair0, n_pairs, u_end; };
+        std::vector<Batch> batches;
+
+        for (int off = 0; ok && off < n; ++n_chunks) {
+            const int S = chunk_at(off);
+            const int pos = pos0 + off;
+            d.cache.wait_admits(d.stream);
+            for (int t = 0; t < S; ++t) d.tok_hist[pos + t] = tokens[off + t];
+
+            auto rows_at = [&](int t0) {
+                return PfRows{lm.rows.res_hc + (size_t)t0 * Q4_HC_DIM, lm.rows.block_out + (size_t)t0 * Q4_N_EMBD,
+                              lm.rows.inject + (size_t)t0 * 16, lm.rows.moe_xq8 + (size_t)t0 * (Q4_N_EMBD / 32)};
+            };
+            tm.mark(LmTimer::START, d.stream);
+            d.cpu_pool.parallel_for(S, [&](int t) {
+                host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off, d.dense_hdr.tok_embd_qtype,
+                                 Q4_N_EMBD, tokens[off + t], lm.h_emb + (size_t)t * Q4_N_EMBD);
+            });
+            for (int t0 = 0; t0 < S; t0 += cap) {
+                const int C = std::min(cap, S - t0);
+                cudaMemcpyAsync(scr.d_cur, lm.h_emb + (size_t)t0 * Q4_N_EMBD, (size_t)C * Q4_N_EMBD * sizeof(float),
+                                cudaMemcpyHostToDevice, d.stream);
+                dense_hc_init(scr.d_cur, rows_at(t0).res_hc, C, d.stream);
+            }
+
+            for (int il = 0; il < Q4_N_LAYERS; ++il) {
+                const LayerExpDescGPU &ld = d.expg_hdr.layers[il];
+                const bool f32_gu = ld.gate_qtype == QT_Q4_K || ld.gate_qtype == QT_Q5_K;
+
+                // Pass A, sub-chunks in order so this layer's KV/GDN/QSA/PLE state advances as in the chunked path.
+                for (int t0 = 0; t0 < S; t0 += cap) {
+                    const int C = std::min(cap, S - t0);
+                    const PfRows r = rows_at(t0);
+                    // Deferred combine of the previous layer: leaves d_xn of these rows for the mixer.
+                    if (il > 0) d.pf_combine(il - 1, scr, r, C);
+                    d.pf_mixer_router(il, scr, r, lm.h_ple + (size_t)t0 * Q4_PLE_DIM, pos + t0, C);
+                    cudaMemcpyAsync(lm.h_top_idx + (size_t)t0 * Q4_K_USED, scr.d_top_idx,
+                                    (size_t)C * Q4_K_USED * sizeof(int), cudaMemcpyDeviceToHost, d.stream);
+                    cudaMemcpyAsync(lm.h_top_w + (size_t)t0 * Q4_K_USED, scr.d_top_w,
+                                    (size_t)C * Q4_K_USED * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+                    if (f32_gu) {
+                        cudaMemcpyAsync(lm.d_x_f32 + (size_t)t0 * Q4_N_EMBD, scr.d_cur,
+                                        (size_t)C * Q4_N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice, d.stream);
+                    }
+                    if (t0 + C >= S) cudaEventRecord(scr.ev_router, d.stream);
+                    d.pf_shexp(il, scr, r, C);
+                }
+                if (il + 1 == Q4_PLE_LAYER) { // overlaps this layer's GPU work
+                    d.cpu_pool.parallel_for(S, [&](int t) {
+                        d.compute_ple_host(tokens[off + t], pos + t, lm.h_ple + (size_t)t * Q4_PLE_DIM);
+                    });
+                }
+                // Also proves that the previous layer's metadata upload and timer marks have completed.
+                cudaEventSynchronize(scr.ev_router);
+                tm.collect();
+                tm.mark(LmTimer::PASS_A, d.stream);
+
+                // Pass B: group all S*K pairs by expert.
+                const int n_pairs = S * Q4_K_USED;
+                if (d.cfg.record_profile) d.cache.record_routes(il, lm.h_top_idx, n_pairs);
+                int cnt[Q4_N_EXPERTS] = {}, slot[Q4_N_EXPERTS], fill[Q4_N_EXPERTS];
+                for (int i = 0; i < n_pairs; ++i) {
+                    const int ex = lm.h_top_idx[i];
+                    if (ex < 0 || ex >= Q4_N_EXPERTS) { d.verify_failed = true; break; } // GPU work failed
+                    slot[ex] = d.cache.lookup_slot(il, ex, d.cache_touch);
+                    cnt[ex]++;
+                }
+                if (d.verify_failed) break;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) uses[(size_t)il * Q4_N_EXPERTS + e] += cnt[e];
+
+                // Streamed experts this prompt uses more than a resident one take over its slot (copied from
+                // the ring, no extra PCIe), so decode starts with a cache warmed by the prompt.
+                int victim_of[Q4_N_EXPERTS], victims[Q4_N_EXPERTS], cand[Q4_N_EXPERTS], n_vic = 0, n_cand = 0;
+                bool evicted[Q4_N_EXPERTS] = {};
+                std::fill_n(victim_of, Q4_N_EXPERTS, -1);
+                if (d.cfg.admit_max > 0) {
+                    for (int e = 0; e < Q4_N_EXPERTS; ++e) {
+                        if (d.cache.resident(il, e)) victims[n_vic++] = e;
+                        else if (cnt[e]) cand[n_cand++] = e;
+                    }
+                    std::stable_sort(victims, victims + n_vic, [&](int a, int b) { return cnt[a] < cnt[b]; });
+                    std::stable_sort(cand, cand + n_cand, [&](int a, int b) { return cnt[a] > cnt[b]; });
+                    for (int i = 0; i < std::min(n_vic, n_cand) && cnt[cand[i]] > cnt[victims[i]]; ++i) {
+                        victim_of[cand[i]] = victims[i];
+                        evicted[victims[i]] = true;
+                    }
+                }
+
+                // Launch order (each part by id): hits about to lose their slot, other hits, misses.
+                int order[Q4_N_EXPERTS], n_uniq = 0;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] >= 0 && evicted[e]) order[n_uniq++] = e;
+                const int n_evict = n_uniq;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] >= 0 && !evicted[e]) order[n_uniq++] = e;
+                const int n_hit = n_uniq;
+                for (int e = 0; e < Q4_N_EXPERTS; ++e) if (cnt[e] && slot[e] < 0) order[n_uniq++] = e;
+                n_resident += n_hit;
+                n_streamed += n_uniq - n_hit;
+
+                const size_t max_tasks = LmScratch::max_tasks(S);
+                const size_t o_dn = Q4_N_EXPERTS * sizeof(uint8_t *), o_ex = 2 * o_dn;
+                const size_t o_toff = o_ex + max_tasks * sizeof(int), o_tnt = o_toff + max_tasks * sizeof(int);
+                const size_t o_tok = o_tnt + max_tasks * sizeof(int), o_w = o_tok + (size_t)n_pairs * sizeof(int);
+                auto *gu = reinterpret_cast<const uint8_t **>(lm.h_meta);
+                auto *dn = reinterpret_cast<const uint8_t **>(lm.h_meta + o_dn);
+                int *t_ex = reinterpret_cast<int *>(lm.h_meta + o_ex);
+                int *t_off = reinterpret_cast<int *>(lm.h_meta + o_toff);
+                int *t_nt = reinterpret_cast<int *>(lm.h_meta + o_tnt);
+                int *p_tok = reinterpret_cast<int *>(lm.h_meta + o_tok);
+                float *p_w = reinterpret_cast<float *>(lm.h_meta + o_w);
+
+                // A batch ends at a part or ring-group boundary or when d_moe_act is full.
+                batches.clear();
+                int n_tasks = 0, np = 0;
+                for (int u = 0; u < n_uniq; ++u) {
+                    const int e = order[u];
+                    gu[u] = (u < n_hit) ? d.cache.slot_gu(slot[e])
+                                        : lm.d_ring + (size_t)((u - n_hit) % ring_slots) * lm.stride;
+                    dn[u] = gu[u] + ld.gu_slot_bytes;
+                    fill[e] = np;
+                    if (u == 0 || u == n_evict || (u >= n_hit && (u - n_hit) % GROUP == 0)) batches.push_back({n_tasks, 0, np, 0, u});
+                    for (int p0 = 0; p0 < cnt[e]; p0 += Q4_PF_MOE_TILE) {
+                        const int nt = std::min(Q4_PF_MOE_TILE, cnt[e] - p0);
+                        if (batches.back().n_pairs + nt > max_batch_pairs) batches.push_back({n_tasks, 0, np, 0, u});
+                        Batch &b = batches.back();
+                        t_ex[n_tasks] = u;
+                        t_off[n_tasks] = np - b.pair0;
+                        t_nt[n_tasks++] = nt;
+                        np += nt;
+                        b.n_tasks++;
+                        b.n_pairs += nt;
+                        b.u_end = u + 1;
+                    }
+                }
+                for (int i = 0; i < n_pairs; ++i) {
+                    const int j = fill[lm.h_top_idx[i]]++;
+                    p_tok[j] = i / Q4_K_USED;
+                    p_w[j] = lm.h_top_w[i];
+                }
+                cudaMemcpyAsync(lm.d_meta, lm.h_meta, o_w + (size_t)n_pairs * sizeof(float),
+                                cudaMemcpyHostToDevice, d.stream);
+
+                auto dev = [&](size_t o) { return lm.d_meta + o; };
+                auto launch = [&](const Batch &b) {
+                    moe_launch_prefill_hits(ld, reinterpret_cast<const uint8_t *const *>(dev(0)),
+                                            reinterpret_cast<const uint8_t *const *>(dev(o_dn)),
+                                            reinterpret_cast<const int *>(dev(o_ex)) + b.task0,
+                                            reinterpret_cast<const int *>(dev(o_toff)) + b.task0,
+                                            reinterpret_cast<const int *>(dev(o_tnt)) + b.task0,
+                                            reinterpret_cast<const int *>(dev(o_tok)) + b.pair0,
+                                            reinterpret_cast<const float *>(dev(o_w)) + b.pair0,
+                                            lm.rows.moe_xq8, f32_gu ? lm.d_x_f32 : nullptr,
+                                            scr.d_moe_act, scr.d_moe_aq8, lm.rows.block_out,
+                                            n_uniq, b.n_tasks, b.n_pairs, S, d.stream);
+                };
+                auto first_after = [&](int u) { // first batch past experts [0, u)
+                    size_t b = 0;
+                    while (b < batches.size() && batches[b].u_end <= u) ++b;
+                    return b;
+                };
+                const size_t b_evict = first_after(n_evict), b_hit = first_after(n_hit);
+                const int n_groups_l = (n_uniq - n_hit + GROUP - 1) / GROUP;
+                size_t hb = 0, mb = b_hit;
+                tm.mark(LmTimer::GROUP, d.stream);
+                while (hb < (n_groups_l ? b_evict : b_hit)) launch(batches[hb++]);
+                tm.mark(LmTimer::HIT, d.stream);
+
+                for (int u0 = n_hit; u0 < n_uniq; u0 += GROUP) {
+                    const int cnt_g = std::min(GROUP, n_uniq - u0), k_g = (u0 - n_hit) / GROUP;
+                    const int s0 = (u0 - n_hit) % ring_slots, g = s0 / GROUP;
+                    // Spread the remaining hit batches over the miss groups so that uploads overlap them.
+                    const size_t h_to = b_evict + ((b_hit - b_evict) * (k_g + 1) + n_groups_l - 1) / n_groups_l;
+                    while (hb < h_to) launch(batches[hb++]);
+                    tm.mark(LmTimer::HIT, d.stream);
+                    uint8_t *h_grp = lm.h_ring + (size_t)s0 * lm.stride;
+                    cudaEventSynchronize(lm.ev_dma[g]);                 // host slots: last upload has left them
+                    d.cpu_pool.parallel_for(cnt_g, [&](int i) {
+                        memcpy(h_grp + (size_t)i * lm.stride, d.cache.host_blob(il, order[u0 + i]), ld.slot_bytes);
+                    });
+                    cudaStreamWaitEvent(d.copy_stream, lm.ev_done[g], 0);   // ring slots: last kernels are done
+                    cudaMemcpyAsync(lm.d_ring + (size_t)s0 * lm.stride, h_grp,
+                                    (size_t)(cnt_g - 1) * lm.stride + ld.slot_bytes,
+                                    cudaMemcpyHostToDevice, d.copy_stream);
+                    cudaEventRecord(lm.ev_dma[g], d.copy_stream);
+                    cudaStreamWaitEvent(d.stream, lm.ev_dma[g], 0);
+                    tm.mark(LmTimer::DMA_WAIT, d.stream);
+                    while (mb < batches.size() && batches[mb].u_end <= u0 + cnt_g) launch(batches[mb++]);
+                    for (int u = u0; u < u0 + cnt_g; ++u) {
+                        const int e = order[u];
+                        if (victim_of[e] < 0) continue;
+                        cudaMemcpyAsync(d.cache.replace(il, victim_of[e], e, cnt[e]), gu[u], ld.slot_bytes,
+                                        cudaMemcpyDeviceToDevice, d.stream);
+                    }
+                    cudaEventRecord(lm.ev_done[g], d.stream);
+                    tm.mark(LmTimer::MISS_GPU, d.stream);
+                }
+            }
+
+            if (d.verify_failed) {
+                cudaStreamSynchronize(d.copy_stream);
+                cudaStreamSynchronize(d.stream);
+                break;
+            }
+
+            // Last combine, head and MTP warm-up need the whole super-chunk to have left the last layer.
+            const bool is_last = off + S >= n;
+            for (int t0 = 0; t0 < S; t0 += cap) {
+                const int C = std::min(cap, S - t0);
+                const bool last_sub = is_last && t0 + C >= S;
+                const PfRows r = rows_at(t0);
+                d.pf_combine(Q4_N_LAYERS - 1, scr, r, C);
+                if (last_sub) *last_am = d.pf_head(scr, r, C);
+                const int T_mtp = (last_sub && !d.mtp_catchup_on) ? C - 1 : C;
+                if (d.cfg.use_mtp && T_mtp > 0) {
+                    d.pf_mtp_warm(scr, r, tokens + off + t0, n - off - t0, *last_am,
+                                  lm.h_emb + (size_t)t0 * Q4_N_EMBD, pos + t0, T_mtp);
+                }
+            }
+            tm.mark(LmTimer::HEAD, d.stream);
+            cudaStreamSynchronize(d.stream);
+            tm.collect();
+            tm.marks.clear();
+
+            if (d.cfg.use_lookup) d.suffix_drafter.append(tokens + off, (size_t)S);
+            for (int k = 0; k < (S + Q4_MAX_VERIFY_T - 1) / Q4_MAX_VERIFY_T; ++k) d.cache.finish_tick(d.copy_stream);
+            off += S;
+        }
+    }
+
+    // Workspace is freed: give the borrowed tail back to the cache and refill its slots.
+    const double t_reload = now_ms();
+    if (released > 0) {
+        d.cache.reclaim_tail_bytes(d.stream, d.copy_stream, free0);
+        d.cache.refill_empty_slots(d.copy_stream, uses.data());
+    }
+    if (!ok) {
+        fprintf(stderr, "[leanlab] LM-Prefill: workspace does not fit, using chunked prefill\n");
+        return false;
+    }
+    if (d.cfg.prof) {
+        fprintf(stderr, "[leanlab] LM-Prefill: passA=%.1fms group=%.1fms hit=%.1fms dma_wait=%.1fms miss_gpu=%.1fms "
+                        "head=%.1fms reload=%.1fms (S=%d chunks=%d streamed=%d res=%d ring=%d)\n",
+                tm.ms[LmTimer::PASS_A], tm.ms[LmTimer::GROUP], tm.ms[LmTimer::HIT], tm.ms[LmTimer::DMA_WAIT],
+                tm.ms[LmTimer::MISS_GPU], tm.ms[LmTimer::HEAD], now_ms() - t_reload,
+                S_max, n_chunks, n_streamed, n_resident, ring_slots);
+    }
+    d.check_cuda("prefill_layer_major");
+    return true;
+}
+
 int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     Impl &d = *impl_;
-    const LayerWeights &ML = d.layers[Q4_MTP_LAYER];
-    int hnorm_full = (ML.nextn_hnorm.in_dim == Q4_HC_DIM) ? 1 : 0;
     int32_t last_am = 0;
     if (n <= 0) return 0;
     d.verify_failed = false;
@@ -2701,6 +3275,12 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
         return legacy_prefill();
     }
 
+    // Below ~500 tokens most experts serve too few tokens to pay for their upload (measured break-even).
+    if (runtime::env_on(runtime::kEnvLmPrefill, false) && n > std::max(d.cfg.pf_chunk, 512) &&
+        prefill_layer_major(tokens, n, pos0, &last_am)) {
+        return last_am;
+    }
+
     PfScratch scr;
     int cap = std::min(d.cfg.pf_chunk, n);
     if (cap > Q4_PF_MAX_CHUNK) cap = Q4_PF_MAX_CHUNK;
@@ -2710,6 +3290,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     }
     if (cap == 0) return legacy_prefill();
 
+    const PfRows rows{scr.d_res_hc, scr.d_block_out, scr.d_inject, scr.d_moe_xq8};
     std::vector<int>   miss_ids_buf(static_cast<size_t>(cap) * Q4_K_USED, -1);
     std::vector<float> miss_w_buf(static_cast<size_t>(cap) * Q4_K_USED, 0.0f);
 
@@ -2746,102 +3327,8 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                                            scr.h_ple_emb + (size_t)t * Q4_PLE_DIM);
                     }
                 }
-                cudaMemcpyAsync(scr.d_cur, scr.h_ple_emb, (size_t)C * Q4_PLE_DIM * sizeof(float),
-                                cudaMemcpyHostToDevice, d.stream);
-                dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_PLE_DIM, C, d.stream);
-                // Aliases: qfull <- ple_key (C*8192), block_out <- ple_val (C*2048),
-                //          xn <- ple_gated (C*8192), hc_gate <- ple_norm_conv (C*8192).
-                dense_gemv_prefill(L.ple_key,   scr.d_cur, scr.d_xq8, scr.d_qfull, C, d.stream);
-                dense_gemv_prefill(L.ple_value, scr.d_cur, scr.d_xq8, scr.d_block_out, C, d.stream);
-                dense_ple_norm_gate_conv(scr.d_qfull, scr.d_block_out, scr.d_res_hc,
-                                         (const float *)L.ple_norm_k.dev,
-                                         (const float *)L.ple_norm_q.dev,
-                                         (const float *)L.ple_norm_c.dev,
-                                         L.ple_conv1d.dev, L.ple_conv1d.qtype,
-                                         scr.d_xn, scr.d_hc_gate,
-                                         d.d_ple_hist, scr.d_res_hc, C, d.stream);
             }
-
-            const bool prenorm_attn = d.cfg.use_hc_fuse && (il >= 2);
-            if (L.is_attn) {
-                if (prenorm_attn) {
-                    dense_hc_mix_prenorm_prefill(scr.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
-                                                 scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                                 scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-                } else {
-                    dense_hc_mix_prefill(scr.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
-                                         scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                         scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-                }
-                dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, d.stream);
-                dense_gemv_prefill(L.attn_q, scr.d_cur, scr.d_xq8, scr.d_qfull, C, d.stream);
-                dense_gemv_prefill(L.attn_k, scr.d_cur, scr.d_xq8, scr.d_kcur,  C, d.stream);
-                dense_gemv_prefill(L.attn_v, scr.d_cur, scr.d_xq8, scr.d_vcur,  C, d.stream);
-                attn_prep_rope_kv(scr.d_qfull, scr.d_kcur, scr.d_vcur,
-                                  (const float *)L.attn_q_norm.dev, (const float *)L.attn_k_norm.dev,
-                                  scr.d_q, scr.d_gate,
-                                  d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
-                                  d.cfg.kv_mode, pos0 + off, C, il, d.stream);
-                qsa_indexer_and_attn(L.attn_idx, scr.d_cur, L.ix_q_proj, L.ix_k_proj,
-                                     (const float *)L.ix_q_norm.dev, (const float *)L.ix_k_norm.dev,
-                                     d.ix_pooled_ptr(L.attn_idx), d.d_ix_raw_tail[L.attn_idx],
-                                     scr.d_ix_q, scr.d_ix_scores, scr.d_ix_ids,
-                                     d.vmm_k[L.attn_idx].ptr(), d.vmm_v[L.attn_idx].ptr(),
-                                     d.cfg.kv_mode, scr.d_q, scr.d_gate, scr.d_attn_pre,
-                                     pos0 + off, C, d.cfg.max_ctx, il, d.stream);
-                dense_quant_q8_1(scr.d_attn_pre, scr.d_xq8, Q4_N_HEADS * Q4_HEAD_DIM, C, d.stream);
-                dense_gemv_prefill(L.attn_output, scr.d_attn_pre, scr.d_xq8, scr.d_block_out, C, d.stream);
-                if (d.cfg.use_hc_fuse) {
-                    dense_hc_combine_norm(scr.d_res_hc, scr.d_block_out, scr.d_inject,
-                                          L.hc_ffn_norm, scr.d_xn, C, d.stream);
-                } else {
-                    dense_hc_combine(scr.d_res_hc, scr.d_block_out, scr.d_inject, C, d.stream);
-                }
-            } else {
-                if (prenorm_attn) {
-                    dense_hc_mix_prenorm_prefill(scr.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
-                                                 scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                                 scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-                } else {
-                    dense_hc_mix_prefill(scr.d_res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up,
-                                         scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                         scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-                }
-                dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, d.stream);
-                dense_gemv_prefill(L.attn_qkv_gate,  scr.d_cur, scr.d_xq8, scr.d_qkvz, C, d.stream);
-                dense_gemv_prefill(L.ssm_beta_alpha, scr.d_cur, scr.d_xq8, scr.d_ba,   C, d.stream);
-                // All C tokens are accepted during prefill: update persistent GDN state
-                // in place (tmp aliases live state; kernels read whole state before writing).
-                gdn_prefill_forward(L.gdn_idx, scr.d_qkvz, scr.d_ba,
-                                    (const float *)L.ssm_conv1d.dev,
-                                    (const float *)L.ssm_a.dev,
-                                    (const float *)L.ssm_dt_bias.dev,
-                                    (const float *)L.ssm_norm.dev,
-                                    d.d_conv_states[L.gdn_idx],
-                                    d.d_ssm_states[L.gdn_idx],
-                                    scr.d_qkv_conv, scr.d_out_v, C, d.stream);
-                dense_quant_q8_1(scr.d_out_v, scr.d_xq8, Q4_SSM_Z_DIM, C, d.stream);
-                dense_gemv_prefill(L.ssm_out, scr.d_out_v, scr.d_xq8, scr.d_block_out, C, d.stream);
-                if (d.cfg.use_hc_fuse) {
-                    dense_hc_combine_norm(scr.d_res_hc, scr.d_block_out, scr.d_inject,
-                                          L.hc_ffn_norm, scr.d_xn, C, d.stream);
-                } else {
-                    dense_hc_combine(scr.d_res_hc, scr.d_block_out, scr.d_inject, C, d.stream);
-                }
-            }
-
-            if (d.cfg.use_hc_fuse) {
-                dense_hc_mix_prenorm_prefill(scr.d_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
-                                             scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                             scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-            } else {
-                dense_hc_mix_prefill(scr.d_res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up,
-                                     scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                     scr.d_cur, scr.d_inject, 1, C, d.stream, scr.d_xq8);
-            }
-            dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, C, d.stream);
-            dense_gemv_prefill(L.ffn_gate_inp, scr.d_cur, scr.d_xq8, scr.d_r_logits, C, d.stream);
-            dense_router_topk(scr.d_r_logits, scr.d_top_idx, scr.d_top_w, C, d.stream);
+            d.pf_mixer_router(il, scr, rows, scr.h_ple_emb, pos0 + off, C);
             cudaMemcpyAsync(scr.h_top_idx, scr.d_top_idx, (size_t)C * Q4_K_USED * sizeof(int),
                             cudaMemcpyDeviceToHost, d.stream);
             cudaMemcpyAsync(scr.h_top_w, scr.d_top_w, (size_t)C * Q4_K_USED * sizeof(float),
@@ -2859,14 +3346,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
             cudaEventRecord(scr.ev_router, d.stream);
 
             // Shared expert + MoE activation quantization overlap host router wait.
-            dense_gemv_prefill(L.ffn_gate_shexp, scr.d_cur, scr.d_xq8, scr.d_sg, C, d.stream);
-            dense_gemv_prefill(L.ffn_up_shexp,   scr.d_cur, scr.d_xq8, scr.d_su, C, d.stream);
-            dense_swiglu_shexp_set(scr.d_sg, scr.d_su, scr.d_sg, Q4_INTER, C, d.stream);
-            dense_gemv_prefill(L.ffn_gate_inp_shexp, scr.d_cur, scr.d_xq8, scr.d_sdot, C, d.stream);
-            dense_quant_q8_1(scr.d_sg, scr.d_xq8, Q4_INTER, C, d.stream);
-            dense_gemv_prefill(L.ffn_down_shexp, scr.d_sg, scr.d_xq8, scr.d_sd, C, d.stream);
-            dense_shexp_set_block_out(scr.d_sd, scr.d_sdot, scr.d_block_out, C, d.stream);
-            moe_launch_quant_q8_1(scr.d_cur, scr.d_moe_xq8, Q4_N_EMBD, C, d.stream);
+            d.pf_shexp(il, scr, rows, C);
 
             cudaEventSynchronize(scr.ev_router);
 
@@ -3008,38 +3488,12 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                 }
             }
 
-            if (d.cfg.use_hc_fuse && il != 0) {
-                const DevTensor &next_wn = (il + 1 < Q4_N_LAYERS)
-                    ? d.layers[il + 1].hc_attn_norm : d.out_hc_norm;
-                dense_hc_combine_norm(scr.d_res_hc, scr.d_block_out, scr.d_inject,
-                                      next_wn, scr.d_xn, C, d.stream);
-            } else {
-                dense_hc_combine(scr.d_res_hc, scr.d_block_out, scr.d_inject, C, d.stream);
-            }
+            d.pf_combine(il, scr, rows, C);
         }
 
         // Final token argmax head (only on the last chunk's last row).
         if (is_last_chunk) {
-            if (d.cfg.use_hc_fuse) {
-                const float *xn_last = scr.d_xn + (size_t)(C - 1) * Q4_HC_DIM;
-                dense_hc_mix_prenorm_prefill(scr.d_res_hc, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
-                                             const_cast<float *>(xn_last), scr.d_lo_inj, scr.d_lo_packed,
-                                             scr.d_hc_gate, scr.d_cur, scr.d_inject,
-                                             0, 1, d.stream, scr.d_xq8);
-            } else {
-                const float *rh_last = scr.d_res_hc + (size_t)(C - 1) * Q4_HC_DIM;
-                dense_hc_mix_prefill(rh_last, d.out_hc_norm, d.out_hc_down, d.out_hc_up,
-                                     scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                     scr.d_cur, scr.d_inject, 0, 1, d.stream, scr.d_xq8);
-            }
-            dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, 1, d.stream);
-            dense_gemv_prefill(d.out_weight, scr.d_cur, scr.d_xq8, d.d_logits, 1, d.stream);
-            dense_argmax(d.d_logits, d.d_blk_val, d.d_blk_idx, d.d_best_tok, 1,
-                         Q4_VOCAB, d.stream);
-            cudaMemcpyAsync(d.h_argmax, d.d_best_tok, sizeof(int),
-                            cudaMemcpyDeviceToHost, d.stream);
-            cudaStreamSynchronize(d.stream);
-            last_am = d.h_argmax[0];
+            last_am = d.pf_head(scr, rows, C);
         }
 
         // MTP blk.40 warm-up over prompt positions off..off+T_mtp-1.
@@ -3047,37 +3501,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
             // The last prompt cell pairs with the first generated token (last_am, known by now).
             const int T_mtp = (is_last_chunk && !d.mtp_catchup_on) ? (C - 1) : C;
             if (T_mtp > 0) {
-                d.note_mtp_write(pos0 + off, T_mtp);
-                for (int t = 0; t < T_mtp; ++t) {
-                    const int32_t next_tok = (off + t + 1 < n) ? tokens[off + t + 1] : last_am;
-                    host_dequant_row(d.f_shard1.ptr + d.dense_hdr.tok_embd_gguf_off,
-                                     d.dense_hdr.tok_embd_qtype, Q4_N_EMBD, next_tok,
-                                     scr.h_emb + (size_t)t * Q4_N_EMBD);
-                }
-                cudaMemcpyAsync(scr.d_cur, scr.h_emb, (size_t)T_mtp * Q4_N_EMBD * sizeof(float),
-                                cudaMemcpyHostToDevice, d.stream);
-                dense_mtp_build_eh_batch(scr.d_cur, (const float *)ML.nextn_enorm.dev,
-                                         scr.d_res_hc,
-                                         (const float *)ML.nextn_hnorm.dev, hnorm_full,
-                                         scr.d_mtp_eh_in, T_mtp, d.stream);
-                dense_quant_q8_1(scr.d_mtp_eh_in, scr.d_mtp_xq8, 2 * Q4_N_EMBD,
-                                 T_mtp * Q4_HC, d.stream);
-                dense_gemv_prefill(ML.nextn_eh_proj, scr.d_mtp_eh_in, scr.d_mtp_xq8,
-                                   scr.d_mtp_res_hc, T_mtp * Q4_HC, d.stream);
-                dense_hc_mix_prefill(scr.d_mtp_res_hc, ML.hc_attn_norm, ML.hc_attn_down, ML.hc_attn_up,
-                                     scr.d_xn, scr.d_lo_inj, scr.d_lo_packed, scr.d_hc_gate,
-                                     scr.d_cur, scr.d_inject, 1, T_mtp, d.stream, scr.d_xq8);
-                dense_quant_q8_1(scr.d_cur, scr.d_xq8, Q4_N_EMBD, T_mtp, d.stream);
-                dense_gemv_prefill(ML.attn_k, scr.d_cur, scr.d_xq8, scr.d_kcur, T_mtp, d.stream);
-                dense_gemv_prefill(ML.attn_v, scr.d_cur, scr.d_xq8, scr.d_vcur, T_mtp, d.stream);
-                attn_prep_rope_kv_only(scr.d_kcur, scr.d_vcur,
-                                       (const float *)ML.attn_k_norm.dev,
-                                       d.vmm_k[ML.attn_idx].ptr(), d.vmm_v[ML.attn_idx].ptr(),
-                                       d.cfg.kv_mode, pos0 + off, T_mtp, Q4_MTP_LAYER, d.stream);
-                qsa_indexer_append_only(scr.d_cur, ML.ix_k_proj,
-                                        (const float *)ML.ix_k_norm.dev,
-                                        d.ix_pooled_ptr(ML.attn_idx), d.d_ix_raw_tail[ML.attn_idx],
-                                        scr.d_ix_scores, pos0 + off, T_mtp, d.stream);
+                d.pf_mtp_warm(scr, rows, tokens + off, n - off, last_am, scr.h_emb, pos0 + off, T_mtp);
             }
         }
 

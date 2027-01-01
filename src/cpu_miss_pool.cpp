@@ -2640,7 +2640,6 @@ struct CpuMissPool::Impl {
     std::atomic<uint64_t> job_gen{0};
     std::atomic<int> workers_done{0};
     std::atomic<bool> stop{false};
-    JobCtx *active_job = nullptr;
 
     // Heap-allocated 64B-aligned scratch buffers reused across calls
     alignas(64) block_q8_K x_q8k[kMaxMoEVerifyT * (kMaxMoEEmbd / kQK_K)]{};
@@ -2661,7 +2660,22 @@ struct CpuMissPool::Impl {
     int                     pf_exp_slot[kMaxMoEExperts]{};
     int                     pf_exp_fill[kMaxMoEExperts]{};
     PrefillJobCtx           pf_job{};
-    std::atomic<int>        job_kind{0};
+    std::atomic<int>        job_kind{0}; // JobKind
+
+    enum JobKind { kDecode = 0, kPrefill = 1, kFor = 2 };
+    const std::function<void(int)> *for_fn = nullptr;
+    int                     for_n = 0;
+    std::atomic<int>        for_next{0};
+
+    void run_job(int kind) {
+        if (kind == kDecode) {
+            run_job_worker(&job);
+        } else if (kind == kPrefill) {
+            run_prefill_worker(&pf_job);
+        } else {
+            for (int i; (i = for_next.fetch_add(1, std::memory_order_relaxed)) < for_n;) (*for_fn)(i);
+        }
+    }
 
     void start(int nt) {
         n_threads = std::max(1, std::min(kMaxThreads, nt));
@@ -2713,11 +2727,7 @@ struct CpuMissPool::Impl {
                     }
                     if (stop.load(std::memory_order_acquire) && cur == seen) break;
                     seen = cur;
-                    if (job_kind.load(std::memory_order_acquire) == 0) {
-                        run_job_worker(active_job);
-                    } else {
-                        run_prefill_worker(&pf_job);
-                    }
+                    run_job(job_kind.load(std::memory_order_acquire));
                     if (workers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads - 1) {
                         std::lock_guard<std::mutex> lk(mu);
                         cv_done.notify_one();
@@ -2727,22 +2737,19 @@ struct CpuMissPool::Impl {
         }
     }
 
-    void dispatch(bool prefill = false) {
-        job_kind.store(prefill ? 1 : 0, std::memory_order_release);
+    void dispatch(JobKind kind = kDecode) {
+        job_kind.store(kind, std::memory_order_release);
         if (n_threads == 1) {
-            if (prefill) run_prefill_worker(&pf_job);
-            else         run_job_worker(&job);
+            run_job(kind);
             return;
         }
-        active_job = &job;
         workers_done.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu);
             job_gen.fetch_add(1, std::memory_order_release);
             cv_work.notify_all();
         }
-        if (prefill) run_prefill_worker(&pf_job);
-        else         run_job_worker(&job);
+        run_job(kind);
         for (int s = 0; s < 4000; ++s) {
             if (workers_done.load(std::memory_order_acquire) == n_threads - 1) return;
             _mm_pause();
@@ -3011,9 +3018,17 @@ struct CpuMissPool::Impl {
             j.exp_ready[u].store(0, std::memory_order_relaxed);
         }
 
-        dispatch(true);
+        dispatch(kPrefill);
     }
 };
+
+void CpuMissPool::parallel_for(int n, const std::function<void(int)> &fn) {
+    if (!impl_ || n <= 0) return;
+    impl_->for_fn = &fn;
+    impl_->for_n = n;
+    impl_->for_next.store(0, std::memory_order_relaxed);
+    impl_->dispatch(Impl::kFor);
+}
 
 CpuMissPool::CpuMissPool() = default;
 

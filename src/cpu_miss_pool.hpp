@@ -2,6 +2,7 @@
 #include "core/runtime/model_spec.hpp"
 #include "pack_format.h"
 #include <cstdint>
+#include <functional>
 
 namespace leanlab {
 
@@ -61,6 +62,9 @@ public:
         const float *miss_w,     // [T * spec.top_k]
         float       *out_accum   // [T * spec.n_embd]
     );
+
+    // Run fn(0..n-1) spread over the worker threads; returns when all are done.
+    void parallel_for(int n, const std::function<void(int)> &fn);
 
 private:
     ExpertsCPUHeader hdr_{};

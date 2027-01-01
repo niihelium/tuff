@@ -738,6 +738,50 @@ size_t ExpertCache::reclaim_tail_bytes(void *compute_stream, void *copy_stream, 
     return gained;
 }
 
+uint8_t *ExpertCache::replace(int layer, int victim, int expert, uint32_t freq) {
+    int32_t *map = map_.data() + (size_t)layer * spec_.n_experts;
+    const int si = map[victim];
+    map[victim] = -1;
+    map[expert] = si;
+    Slot &s = slots_[si];
+    s.expert_id = expert;
+    s.freq = std::min<uint32_t>(freq, 65535);
+    s.last_tick = tick_;
+    s.prof_rank = prof_rank_[(size_t)layer * spec_.n_experts + expert];
+    return d_arena_ + s.offset;
+}
+
+void ExpertCache::refill_empty_slots(void *copy_stream, const uint32_t *use_counts) {
+    cudaStream_t st = static_cast<cudaStream_t>(copy_stream);
+    for (int l = 0; l < spec_.n_total_layers; ++l) {
+        const size_t base = (size_t)l * spec_.n_experts;
+        std::vector<int> absent;
+        for (int si : layer_slots_[l]) {
+            Slot &s = slots_[si];
+            if (s.expert_id >= 0) continue;
+            if (absent.empty()) { // first empty slot: worst-to-best order, taken from the back
+                for (int e = spec_.n_experts - 1; e >= 0; --e) if (map_[base + e] < 0) absent.push_back(e);
+                std::stable_sort(absent.begin(), absent.end(),
+                                 [&](int a, int b) {
+                                     const uint32_t ca = use_counts[base + a], cb = use_counts[base + b];
+                                     return ca != cb ? ca < cb : prof_rank_[base + a] > prof_rank_[base + b];
+                                 });
+            }
+            if (absent.empty()) break;
+            const int e = absent.back();
+            absent.pop_back();
+            s.layer = l;
+            s.expert_id = e;
+            s.freq = 4;
+            s.last_tick = tick_;
+            s.prof_rank = prof_rank_[base + e];
+            map_[base + e] = si;
+            cudaMemcpyAsync(d_arena_ + s.offset, host_blob(l, e), s.bytes, cudaMemcpyHostToDevice, st);
+        }
+    }
+    cudaStreamSynchronize(st);
+}
+
 void ExpertCache::wait_admits(void *compute_stream) {
     if (ev_admit_ && admit_event_recorded_) {
         cudaStream_t st = compute_stream ? (cudaStream_t)compute_stream : (cudaStream_t)0;
