@@ -125,6 +125,26 @@ class Ref:
         return fn, toks, probs
 
 
+def refuses_bad_packs(exe, pack, tuff, tmp):  # same size as the real pack, zero data: the index must be refused before any tensor is read
+    with open(pack, "rb") as f:
+        head = f.read(12)
+        index = f.read(int(np.frombuffer(head, np.uint32)[2]))
+    bad, ok = tmp + "/bad.pack", True
+    for old, new, want in ((b"cfg block 8\n", b"cfg block 8x\n", "cfg block"), (b"cfg block 8\n", b"cfg block 8 9\n", "unknown index line"),
+                           (b"cfg block 8\n", b"cfg block 8\ncfg causal 0\n", "causal"), (b" 11796480 8192\n", b" 11796480 8192 7\n", "unknown index line"),
+                           (b"t norm.weight f32 2048 1 ", b"t norm.weight f32 4294967296 4294967296 ", "bad shape"),
+                           (b" 11796480 8192\n", b" 999999999999 8192\n", "outside the file")):
+        assert index.count(old) == 1, old
+        with open(bad, "wb") as f:
+            f.write(head + index.replace(old, new)[:len(index)])
+            f.truncate(os.path.getsize(pack))
+        r = subprocess.run([exe, bad, tuff, tmp], capture_output=True, text=True)
+        good = r.returncode != 0 and want in r.stderr
+        ok &= good
+        print("bad pack (%s): %s" % (want, "refused" if good else "FAIL rc=%d %s" % (r.returncode, r.stderr[-200:])))
+    return ok
+
+
 def main():
     pack, tuff, vocab = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""
     with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +184,7 @@ def main():
             good = err < 2e-2 and gap < 5e-2
             ok &= good
             print("%-7s rows rel. error %.2e, first %d of 7 tokens equal, max prob gap %.1e: %s" % (case, err, n, gap, "ok" if good else "FAIL"))
+        ok &= refuses_bad_packs(exe, pack, tuff, tmp)
     sys.exit(0 if ok else 1)
 
 

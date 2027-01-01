@@ -200,7 +200,10 @@ void DraftPolicy::observe_commit_cost(double commit_ms) {
 void DraftPolicy::observe_block(int T, int accepted, double verify_ms, double commit_ms, double draft_ms) {
     observe_verify_cost(T, verify_ms);
     observe_commit_cost(commit_ms);
-    const double ms = verify_ms + commit_ms + draft_ms;
+    observe_block_round(accepted, verify_ms + commit_ms + draft_ms);
+}
+
+void DraftPolicy::observe_block_round(int accepted, double ms) {
     if (!(ms > 0.0) || !std::isfinite(ms)) return;
     const double a = block_ms_ > 0.0 ? kTokAlpha : 1.0;
     block_tok_ += a * (accepted + 1 - block_tok_);
@@ -212,12 +215,14 @@ void DraftPolicy::observe_lookup(int T,
                                  int match_len,
                                  double verify_ms,
                                  double commit_ms,
-                                 double total_ms) {
+                                 double total_ms,
+                                 double block_draft_ms) {
     T = std::clamp(T, 1, max_t_);
     const double vms = verify_ms > 0.0 ? verify_ms : (total_ms > 0.0 ? total_ms : 0.0);
     if (vms > 0.0) observe_verify_cost(T, vms);
 
     observe_commit_cost(commit_ms);
+    if (block_draft_ms > 0.0) observe_block_round(accepted, vms + commit_ms + block_draft_ms);
 
     if (T >= 2) {
         const int acc = std::clamp(accepted, 0, T - 1);

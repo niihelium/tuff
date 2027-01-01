@@ -33,7 +33,7 @@ struct EngineConfig {
     std::string draft_model;          // DFlash-2 pack (--draft-model or TUFF_DFLASH2): replaces the MTP drafter
     std::string draft_vocab;          // optional int32 ids the DFlash-2 head scores (default: the first mtp_vocab rows)
     float       draft_conf   = 0.35f; // draft while the product of selector probabilities stays at or above this
-    int         draft_depth  = DFlash2Drafter::kDrafts; // --spec with a DFlash-2 pack (1..7, 0 = no drafter)
+    int         draft_depth  = DFlash2Drafter::kDrafts; // --spec with a DFlash-2 pack (0 = no drafter; init rounds down to 1, 2, 3, 5 or 7)
     float       mtp_tau      = 0.25f;
     float       mtp_margin_tau = 2.5f; // Phase 1.5/1.7 proven sweet spot (pass 0 for pure adaptive DraftPolicy)
     bool        use_hc_fuse  = true;  // Phase 1.7: H9 fused hc_combine_norm + hc_mix_prenorm
@@ -134,6 +134,7 @@ public:
     uint64_t cache_hits() const;
     uint64_t cache_misses() const;
     bool mtp_pinned() const;
+    bool dflash_active() const; // the DFlash-2 drafter is loaded (--draft-model or TUFF_DFLASH2)
     std::string policy_summary() const;
     bool has_cuda_error() const;
     bool verify_failed() const; // last prefill/spec_step could not run a verify; cleared by reset()/prefill()

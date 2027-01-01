@@ -412,6 +412,7 @@ template <typename T> bool DFlash2Drafter::dev(T *&p, size_t n) {
 DFlash2Drafter::DFlash2Drafter() = default;
 
 DFlash2Drafter::~DFlash2Drafter() {
+    graph_.reset(); // its nodes point into the buffers below
     for (void *p : allocs_) cudaFree(p);
     for (void *p : host_allocs_) cudaFreeHost(p);
 }
@@ -419,9 +420,9 @@ DFlash2Drafter::~DFlash2Drafter() {
 bool DFlash2Drafter::load_pack(const char *path) {
     File file{fopen(path, "rb")};
     if (!file.f) return fail("cannot open %s", path);
-    fseeko(file.f, 0, SEEK_END);
-    const uint64_t file_size = (uint64_t)ftello(file.f);
-    rewind(file.f);
+    const off_t end = fseeko(file.f, 0, SEEK_END) == 0 ? ftello(file.f) : -1;
+    if (end < 0 || fseeko(file.f, 0, SEEK_SET) != 0) return fail("cannot read %s", path);
+    const uint64_t file_size = (uint64_t)end;
     uint32_t hdr[3] = {};
     if (fread(hdr, 4, 3, file.f) != 3 || memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) return fail("%s is not a DF2P v1 pack", path);
     if (hdr[2] > file_size - 12) return fail("the index is cut short");
@@ -436,10 +437,13 @@ bool DFlash2Drafter::load_pack(const char *path) {
         const std::string line = index.substr(i, j - i);
         char a[256], b[256];
         long long r, c, off, bytes;
-        if (sscanf(line.c_str(), "cfg %255s %255s", a, b) == 2) {
+        int used = -1; // set only if the whole line matched
+        auto whole = [&] { return used == (int)line.size(); };
+        if (sscanf(line.c_str(), "cfg %255s %255s%n", a, b, &used) == 2 && whole()) {
             if (!cfg.emplace(a, b).second) return fail("duplicate cfg %s", a);
-        } else if (sscanf(line.c_str(), "t %255s %255s %lld %lld %lld %lld", a, b, &r, &c, &off, &bytes) == 6) {
-            if (r < 1 || c < 1 || off < 0 || bytes < 1 || (uint64_t)off > data_size || (uint64_t)bytes > data_size - (uint64_t)off)
+        } else if (sscanf(line.c_str(), "t %255s %255s %lld %lld %lld %lld%n", a, b, &r, &c, &off, &bytes, &used) == 6 && whole()) {
+            if (r < 1 || c < 1 || r > INT32_MAX || c > INT32_MAX) return fail("tensor %s has a bad shape", a);
+            if (off < 0 || bytes < 1 || (uint64_t)off > data_size || (uint64_t)bytes > data_size - (uint64_t)off)
                 return fail("tensor %s lies outside the file", a);
             if (!tensors.emplace(a, Tensor{b, r, c, (uint64_t)off, (uint64_t)bytes}).second) return fail("duplicate tensor %s", a);
         } else if (line == "end") {
@@ -455,9 +459,11 @@ bool DFlash2Drafter::load_pack(const char *path) {
         {"vocab", VOCAB}};
     for (const auto &[k, v] : want) {
         const auto it = cfg.find(k);
-        if (it == cfg.end() || atof(it->second.c_str()) != v) return fail("cfg %s = %s is not supported", k, it == cfg.end() ? "(missing)" : it->second);
+        char *num_end = nullptr;
+        if (it == cfg.end() || strtod(it->second.c_str(), &num_end) != v || *num_end) return fail("cfg %s = %s is not supported", k, it == cfg.end() ? "(missing)" : it->second);
     }
     if (cfg["taps"] != "19,23,27,31,35") return fail("cfg taps = %s is not supported", cfg["taps"]);
+    // The released pack has no causal line; its config.json says is_causal.
     if (cfg.count("causal") && cfg["causal"] != "1") return fail("only causal block attention is supported");
     for (const auto &[k, v] : cfg)
         if (!want.count(k) && k != "taps" && k != "causal" && k != "source") return fail("unknown cfg %s", k);
@@ -550,11 +556,16 @@ bool DFlash2Drafter::load_pack(const char *path) {
 bool DFlash2Drafter::init(const char *pack, const DevTensor &head, const uint8_t *head_host, const char *vocab_file, int head_rows,
                           const float *mask_emb, float *d_logits, bool use_graph, cudaStream_t s) {
     if (head.in_dim != H || head.out_dim != VOCAB) return fail("the target head has another shape");
+    if (!head.dev || !mask_emb || !d_logits) return fail("the target head, mask embedding or logits buffer is missing");
     if (!load_pack(pack)) return false;
     use_graph_ = use_graph;
     d_logits_ = d_logits;
     head_ = head;
+    auto put = [](void *dst, const void *src, size_t n) {
+        return cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice) == cudaSuccess || fail("upload failed");
+    };
     if (vocab_file && vocab_file[0]) {
+        if (!head_host) return fail("the target head has no host copy to take the draft vocabulary from");
         File f{fopen(vocab_file, "rb")};
         if (!f.f) return fail("cannot open %s", vocab_file);
         std::vector<int32_t> ids(VOCAB + 1);
@@ -568,8 +579,7 @@ bool DFlash2Drafter::init(const char *pack, const DevTensor &head, const uint8_t
         }
         uint8_t *d_rows = nullptr;
         if (!dev(d_rows, rows.size()) || !dev(d_vocab_, ids.size())) return false;
-        cudaMemcpy(d_rows, rows.data(), rows.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_vocab_, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
+        if (!put(d_rows, rows.data(), rows.size()) || !put(d_vocab_, ids.data(), ids.size() * 4)) return false;
         head_.dev = d_rows;
         head_.out_dim = (int)ids.size();
     } else if (head_rows > 0 && head_rows < VOCAB) {
@@ -595,12 +605,11 @@ bool DFlash2Drafter::init(const char *pack, const DevTensor &head, const uint8_t
     if (!host(h_meta_, sizeof(Meta)) || !host(h_out_, sizeof(Out)) || !host(h_emb_, H * sizeof(float))) return false;
     double inv[64];
     for (int i = 0; i < 64; ++i) inv[i] = std::pow(THETA, -2.0 * i / HD) / (2.0 * M_PI);
-    cudaMemcpy(d_inv_, inv, sizeof(inv), cudaMemcpyHostToDevice);
     const float *gk[L];
     for (int l = 0; l < L; ++l) gk[l] = layers_[l].k_norm;
-    cudaMemcpy(d_gk, gk, sizeof(gk), cudaMemcpyHostToDevice);
+    if (!put(d_inv_, inv, sizeof(inv)) || !put(d_gk, gk, sizeof(gk))) return false;
     d_knorms_ = d_gk;
-    for (int r = 0; r < ND; ++r) cudaMemcpy(d_mask_ + r * H, mask_emb, H * sizeof(float), cudaMemcpyHostToDevice);
+    for (int r = 0; r < ND; ++r) if (!put(d_mask_ + r * H, mask_emb, H * sizeof(float))) return false;
 
     // Eager run first (lazy kernel setup), then capture.
     int32_t tok[ND];

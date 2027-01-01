@@ -1012,7 +1012,9 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         if (!strcmp(e, "0")) d.cfg.draft_model.clear();
         else if (d.cfg.draft_model.empty()) d.cfg.draft_model = e;
     }
-    if (d.cfg.draft_depth <= 0) d.cfg.draft_model.clear();
+    d.cfg.draft_depth = std::clamp(d.cfg.draft_depth, 0, DFlash2Drafter::kDrafts);
+    d.cfg.draft_conf = std::isfinite(d.cfg.draft_conf) ? std::clamp(d.cfg.draft_conf, 0.0f, 1.0f) : EngineConfig{}.draft_conf;
+    if (d.cfg.draft_depth == 0) d.cfg.draft_model.clear();
     const bool dflash = !d.cfg.draft_model.empty();
     if (dflash) {
         d.cfg.use_mtp = d.cfg.pin_mtp = false;
@@ -1032,9 +1034,13 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
         if (sz <= d.cfg.lookup_max_t) sizes_mask |= (1u << sz);
     }
-    if (d.cfg.spec_depth == 4) sizes_mask |= 1u << 5; // T=5 only for --spec 4; spec <= 3 keeps its window set
-    if (dflash) sizes_mask |= 1u << (d.cfg.draft_depth + 1); // not every width: sampled decoding keeps a second graph set in the VRAM reserve
+    if (d.cfg.spec_depth == 4 && !dflash) sizes_mask |= 1u << 5; // T=5 only for MTP --spec 4; spec <= 3 keeps its window set
     d.policy.set_sizes_mask(sizes_mask);
+    if (dflash) { // no T=5 or 7: sampled decoding keeps a second graph set in the VRAM reserve. T=12 is lookup's alone.
+        const int depth = d.policy.fit(d.cfg.draft_depth + 1) - 1;
+        if (depth != d.cfg.draft_depth) fprintf(stderr, "[leanlab] DFlash-2: %d drafts rounded down to %d (verify windows 1,2,3,4,6,8)\n", d.cfg.draft_depth, depth);
+        d.cfg.draft_depth = depth;
+    }
 
     std::string p_dense = cfg.pack_dir + "/dense.q4p";
     std::string p_expg  = cfg.pack_dir + "/experts_gpu.q4p";
@@ -1093,7 +1099,12 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (is_mtp(td[i])) cut0 = std::min(cut0, (size_t)td[i].offset);
         cut1 = d.dense_bytes;
         for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (!is_mtp(td[i]) && td[i].offset >= cut0) cut1 = std::min(cut1, (size_t)td[i].offset);
-        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) if (is_mtp(td[i]) && td[i].offset >= cut1) cut0 = cut1 = 0;
+        bool split = false; // an MTP tensor reaches past the cut, or another tensor reaches into it
+        for (uint32_t i = 0; i < d.dense_hdr.n_tensors; ++i) {
+            const size_t end = (size_t)td[i].offset + (size_t)td[i].size_bytes;
+            split |= is_mtp(td[i]) ? end > cut1 : td[i].offset < cut0 && end > cut0;
+        }
+        if (split) cut0 = cut1 = 0;
     }
     const size_t file_bytes = d.dense_bytes, cut = cut1 - cut0;
     d.dense_bytes -= cut;
@@ -1102,8 +1113,11 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
         return false;
     }
     const uint8_t *dense_src = d.f_dense.ptr + d.dense_hdr.data_offset;
-    if (cut0) cudaMemcpy(d.d_dense_slab, dense_src, cut0, cudaMemcpyHostToDevice);
-    cudaMemcpy(d.d_dense_slab + cut0, dense_src + cut1, file_bytes - cut1, cudaMemcpyHostToDevice);
+    if ((cut0 > 0 && cudaMemcpy(d.d_dense_slab, dense_src, cut0, cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (cut1 < file_bytes && cudaMemcpy(d.d_dense_slab + cut0, dense_src + cut1, file_bytes - cut1, cudaMemcpyHostToDevice) != cudaSuccess)) {
+        fprintf(stderr, "[leanlab] dense.q4p upload failed\n");
+        return false;
+    }
     fprintf(stderr, "[leanlab] dense.q4p loaded: %.1f MiB VRAM (native Q8_0 HC, %u tensors)\n",
             (double)d.dense_bytes / (1024.0 * 1024.0), d.dense_hdr.n_tensors);
 
@@ -2816,7 +2830,7 @@ int LeanLabEngine::spec_step(int32_t curr_token, int pos, int32_t *emitted_out, 
 
     const double vms = t1 - t0, cms = t2 - t1;
     if (was_lookup) {
-        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms, d.dflash ? prev_draft_ms : 0.0);
     } else if (d.dflash) {
         d.policy.observe_block(T, acc, vms, cms, prev_draft_ms);
     } else {
@@ -2936,7 +2950,7 @@ int LeanLabEngine::spec_step_sampled(int32_t curr_token, int pos, int32_t *emitt
 
     const double vms = t1 - t0, cms = t2 - t1;
     if (was_lookup) {
-        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms);
+        d.policy.observe_lookup(T, acc, was_match_len, vms, cms, vms + cms, d.dflash ? prev_draft_ms : 0.0);
     } else if (d.dflash) {
         d.policy.observe_block(T, acc, vms, cms, prev_draft_ms);
     } else {
@@ -3791,6 +3805,7 @@ int LeanLabEngine::cache_slots() const { return impl_->cache.total_slots(); }
 uint64_t LeanLabEngine::cache_hits() const { return impl_->cache.hits(); }
 uint64_t LeanLabEngine::cache_misses() const { return impl_->cache.misses(); }
 bool LeanLabEngine::mtp_pinned() const { return impl_->cache.mtp_pinned(); }
+bool LeanLabEngine::dflash_active() const { return impl_->dflash != nullptr; }
 std::string LeanLabEngine::policy_summary() const {
     return impl_->policy.summary() + " mtp_gap=" + std::to_string(impl_->mtp_gap_cells);
 }

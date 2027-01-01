@@ -69,7 +69,8 @@ public:
                         int match_len,
                         double verify_ms,
                         double commit_ms,
-                        double total_ms);
+                        double total_ms,
+                        double block_draft_ms = 0.0); // > 0: lookup replaced a block draft that was already paid for
 
     void observe_mtp(int T,
                      int drafted,
@@ -101,6 +102,7 @@ private:
     double mtp_expected_tokens(int T) const;
     double round_cost_ms(int T, int draft_steps) const;
     void observe_commit_cost(double ms);
+    void observe_block_round(int accepted, double ms);
 
     int max_t_ = Q4_MAX_VERIFY_T;
     double switch_margin_ = 0.02;
@@ -112,7 +114,7 @@ private:
     double commit_ms_ = 0.0;
     double commit_n_ = 0.0;
 
-    double block_tok_ = 0.0, block_ms_ = 0.0; // EWMA per block-drafted round
+    double block_tok_ = 0.0, block_ms_ = 0.0; // EWMA per round that paid for a block draft, also if lookup replaced it
 
     double draft_step_ms_ = 0.0;
     double draft_step_n_ = 0.0;
