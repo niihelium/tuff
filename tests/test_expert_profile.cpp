@@ -1,9 +1,11 @@
 // STRP profile round trip: record_routes -> save_profile -> byte check -> ExpertCache::init preload.
+// Then the layer-major prefill cache cycle: lend the tail, take it back, refill, replace a resident.
 // Uses synthetic experts and 64 MiB of VRAM; no model pack needed.
 // Build & run (from repo root, after building tuff; add -I/-L for your CUDA toolkit if needed):
 //   g++ -std=gnu++20 -O2 -Isrc tests/test_expert_profile.cpp build/libtuff_core.a -lcudart -lcuda -lpthread -o /tmp/test_expert_profile && /tmp/test_expert_profile
 #include "expert_cache.hpp"
 
+#include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -92,5 +94,40 @@ int main() {
         CHECK(n == (quota ? quota : 1));
     }
     remove(path);
+
+    // Lend 16 MiB, take it back: every slot must be resident again, most-used absent experts first,
+    // and each resident expert's device bytes must equal its host blob.
+    for (uint32_t k = 0; k < N; ++k) memcpy(&pack[(size_t)k * SLOT], &k, 4);
+    hdr.layers[Q4_MTP_LAYER] = {};
+    CacheSpec spec = qwen4_cache_spec();
+    spec.reserve_mib = 0;
+    CHECK(use.init(hdr, pack.data(), 64u << 20, nullptr, nullptr, false, spec));
+    const int full = use.total_slots();
+    CHECK(use.release_tail_bytes(16u << 20, nullptr, nullptr) == 16u << 20 && use.total_slots() < full);
+    const size_t free_b = vmm_query_free_vram();
+    CHECK(use.reclaim_tail_bytes(nullptr, nullptr, free_b - (16u << 20)) == 16u << 20 && use.total_slots() == full);
+    std::vector<uint32_t> uses((size_t)Q4_TOTAL_LAYERS * E, 0);
+    uses[5 * E + 250] = 7;
+    CHECK(!use.resident(5, 250));
+    CHECK(!use.refill_empty_slots(nullptr, nullptr));
+    CHECK(use.refill_empty_slots(nullptr, uses.data()));
+    CHECK(use.resident(5, 250) && use.resident(6, 0) && !use.resident(6, 255));
+    // Out of range, absent victim, expert already resident: refused without a change.
+    CHECK(!use.replace(-1, 0, 255, 9) && !use.replace(Q4_TOTAL_LAYERS, 0, 255, 9) && !use.replace(6, -1, 255, 9));
+    CHECK(!use.replace(6, 0, (int)E, 9) && !use.replace(6, 254, 255, 9) && !use.replace(6, 0, 1, 9) && !use.replace(6, 0, 0, 9));
+    CHECK(use.resident(6, 0) && use.resident(6, 1) && !use.resident(6, 255));
+    uint8_t *dst = use.replace(6, 0, 255, 9);
+    CHECK(dst);
+    CHECK(!use.resident(6, 0) && use.resident(6, 255));
+    CHECK(cudaMemcpy(dst, use.host_blob(6, 255), SLOT, cudaMemcpyHostToDevice) == cudaSuccess);
+    int n_res = 0;
+    for (uint32_t k = 0; k < N; ++k) {
+        if (!use.resident((int)(k / E), (int)(k % E))) continue;
+        uint32_t got = ~0u;
+        CHECK(cudaMemcpy(&got, use.lookup_gu((int)(k / E), (int)(k % E)), 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(got == k);
+        n_res++;
+    }
+    CHECK(n_res == full);
     printf("OK: %u pairs, %u hottest preloaded\n", N, slots);
 }

@@ -134,6 +134,8 @@ public:
 
 private:
     bool precapture_verify();
+    // Layer-major prefill; false (nothing run) if its workspace does not fit.
+    bool prefill_layer_major(const int32_t *tokens, int n, int pos0, int32_t *last_am);
     bool mtp_catchup(int pos0, const int32_t *next_tokens, int T);
     struct Impl;
     Impl *impl_ = nullptr;
