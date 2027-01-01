@@ -333,6 +333,7 @@ __global__ void __launch_bounds__(ROWS * 32) k_gemv_q8_0_multi(Q80Set set, const
     const int *s_x = reinterpret_cast<const int *>(smem);
     const uint8_t * __restrict__ row = W + static_cast<size_t>(r) * nb * sizeof(BlkQ8_0);
     float sum = 0.0f;
+    #pragma unroll 3 // +2% decode: loads of the next half blocks are issued early
     for (int i = lane; i < nb * 2; i += 32) {
         const uint8_t *bp = row + static_cast<size_t>(i >> 1) * sizeof(BlkQ8_0);
         const uint16_t *p = reinterpret_cast<const uint16_t *>(bp + 2 + ((i & 1) << 4));

@@ -71,11 +71,16 @@ __global__ void k_group_norm(const float *x, const float *gate, const float *w, 
     __shared__ float s_v[GROUP], s_sum[8], s_inv;
     const int tid = threadIdx.x, t = blockIdx.y, col = blockIdx.x * GROUP + tid;
     const size_t base = static_cast<size_t>(t) * n;
-    float v[N];
+    float v[N], wv[N], fa[N], fb[N], fc[N], fz[N]; // all loads are issued before the first wait
     #pragma unroll
     for (int j = 0; j < N; ++j) {
         const int i = col + TH * j;
         v[j] = gate ? x[base + i] * ops::silu(gate[base + i]) : x[base + i];
+        wv[j] = w[i];
+        fa[j] = f.a ? f.a[i] : 1.0f;
+        fb[j] = f.b ? f.b[i] : 0.0f;
+        fc[j] = f.z && f.c ? f.c[i] : 1.0f;
+        fz[j] = f.z ? f.z[base + i] : 0.0f;
     }
     #pragma unroll
     for (int j = 0; j < N; ++j) s_v[tid + TH * j] = v[j];
@@ -100,10 +105,10 @@ __global__ void k_group_norm(const float *x, const float *gate, const float *w, 
     #pragma unroll
     for (int j = 0; j < N; ++j) {
         const int i = col + TH * j;
-        float r = v[j] * inv * w[i];
-        if (f.a) r = f.a[i] * r;
-        if (f.b) r += f.b[i];
-        if (f.z) r += f.c ? f.c[i] * f.z[base + i] : f.z[base + i];
+        float r = v[j] * inv * wv[j];
+        if (f.a) r = fa[j] * r;
+        if (f.b) r += fb[j];
+        if (f.z) r += f.c ? fc[j] * fz[j] : fz[j]; // as in k_affine: the product is rounded, not fused
         y[base + i] = r;
         d_quant_out(out, r, t, i, n);
     }

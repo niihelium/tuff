@@ -75,7 +75,8 @@ struct Dory2Engine::Impl {
     KvQuant kvq = KvQuant::F16;
     KvMode mode = KvMode::PerLoop;
     float *part = nullptr, *saved_state = nullptr, *saved_hist = nullptr;
-    cudaStream_t s = nullptr;
+    cudaStream_t s = nullptr, side = nullptr; // side: short branches next to s
+    cudaEvent_t fork = nullptr, join = nullptr;
 
     Layer layer[D2_N_LAYERS];
     Cond cond[D2_N_LAYERS][D2_MAX_LOOPS + 1];
@@ -109,6 +110,9 @@ struct Dory2Engine::Impl {
         if (s) cudaStreamSynchronize(s);
         if (graph) cudaGraphExecDestroy(graph);
         for (void *p : owned) cudaFree(p);
+        if (fork) cudaEventDestroy(fork);
+        if (join) cudaEventDestroy(join);
+        if (side) cudaStreamDestroy(side);
         if (s) cudaStreamDestroy(s);
     }
 
@@ -241,7 +245,9 @@ struct Dory2Engine::Impl {
             if (td[i].offset + td[i].size_bytes > file.size - hdr->data_offset) return false;
             desc[std::string(td[i].name, strnlen(td[i].name, sizeof(td[i].name)))] = &td[i];
         }
-        if (cudaStreamCreate(&s) != cudaSuccess) return false;
+        if (cudaStreamCreate(&s) != cudaSuccess || cudaStreamCreate(&side) != cudaSuccess ||
+            cudaEventCreateWithFlags(&fork, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&join, cudaEventDisableTiming) != cudaSuccess) return false;
         if (!alloc(slab, hdr->gpu_bytes)) return false;
         if (cudaMemcpy(slab, file.ptr + hdr->data_offset, hdr->gpu_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
             return false;
@@ -367,8 +373,18 @@ struct Dory2Engine::Impl {
     // normed is the input of both mixers, announced by run_layer
     void gdp(const Layer &L, int inst, int T) {
         float *v = wide;
+        // The small FP32-input projections run next to the large ones instead of after them.
+        const bool split = L.a.qtype == QT_BF16 && L.b.qtype == QT_BF16;
+        if (split) {
+            cudaEventRecord(fork, s);
+            cudaStreamWaitEvent(side, fork, 0);
+            dense_gemv_prefill(L.a, normed, nullptr, ba, T, side);
+            dense_gemv_prefill(L.b, normed, nullptr, bb, T, side);
+            cudaEventRecord(join, side);
+        }
         mv({&L.v, &L.k, &L.q, &L.z}, {v, bk, bq, bz}, T);
-        mv({&L.a, &L.b}, {ba, bb}, T);
+        if (split) cudaStreamWaitEvent(s, join, 0);
+        else mv({&L.a, &L.b}, {ba, bb}, T);
         d2_gdp_mixer(v, bk, bq, static_cast<const float *>(L.conv.dev), conv_hist + (size_t)inst * 3 * D2_CONV_DIM,
                      conv, ba, bb, static_cast<const float *>(L.A_log.dev), static_cast<const float *>(L.dt_bias.dev),
                      gdp_state + (size_t)inst * D2_GDP_HV * D2_GDP_DK * D2_GDP_DV, gy, T, s);
