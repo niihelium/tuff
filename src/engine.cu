@@ -659,10 +659,9 @@ struct LeanLabEngine::Impl : runtime::StreamContext {
         const int rows = std::min(max_pos + 16, cfg.max_ctx); // 16 spare rows, within the reservation
         const size_t kv_k_row = q4_k_row_bytes(cfg.kv_mode);
         const size_t kv_v_row = q4_v_row_bytes(cfg.kv_mode);
-        const size_t ix_blk_bytes = (size_t)Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float);
         const size_t need_k = (size_t)rows * kv_k_row;
         const size_t need_v = (size_t)rows * kv_v_row;
-        const size_t need_ix = (size_t)((max_pos + 16 + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK) * ix_blk_bytes;
+        const size_t need_ix = q4_ix_pooled_bytes(max_pos + 16);
 
         // Fast path: check if all VMM arenas already cover need_k / need_v / need_ix (zero driver calls!).
         size_t missing_total = 0;
@@ -1144,7 +1143,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     for (int i = 0; i < Impl::N_ATTN; ++i) {
         d.vmm_k[i].reserve((size_t)cfg.max_ctx * kv_k_row);
         d.vmm_v[i].reserve((size_t)cfg.max_ctx * kv_v_row);
-        d.vmm_ix_pooled[i].reserve((size_t)(max_blks + 16) * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float));
+        d.vmm_ix_pooled[i].reserve(q4_ix_pooled_bytes(cfg.max_ctx + 16 * Q4_IDX_BLOCK));
         cudaMalloc(&d.d_ix_raw_tail[i], (size_t)Q4_IDX_TAIL_RING * Q4_IDX_DIM * sizeof(float));
     }
     const int init_pos = std::max(1, std::min(cfg.max_ctx, cfg.init_ctx > 0 ? cfg.init_ctx : 2048));
@@ -1421,7 +1420,7 @@ void LeanLabEngine::reset() {
     const int init_pos = std::max(1, std::min(d.cfg.max_ctx, d.cfg.init_ctx > 0 ? d.cfg.init_ctx : 2048));
     const size_t init_k = (size_t)(init_pos + 16) * q4_k_row_bytes(d.cfg.kv_mode);
     const size_t init_v = (size_t)(init_pos + 16) * q4_v_row_bytes(d.cfg.kv_mode);
-    const size_t init_ix = (size_t)((init_pos + 16 + Q4_IDX_BLOCK - 1) / Q4_IDX_BLOCK) * Q4_IDX_HEADS * Q4_IDX_DIM * sizeof(float);
+    const size_t init_ix = q4_ix_pooled_bytes(init_pos + 16);
     bool shrank_kv = false;
     for (int i = 0; i < Impl::N_ATTN; ++i) {
         const size_t prev_k = d.vmm_k[i].committed_bytes();

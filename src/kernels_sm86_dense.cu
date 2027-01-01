@@ -2422,6 +2422,22 @@ void k_gemm_f32_tile_t(
     }
 }
 
+// One FP32 weight row (shared-expert gate): one warp per token, same summation order as k_gemv_16_32_blk_t.
+__global__ __launch_bounds__(256)
+void k_dot_f32_pf(const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ Y, int in_dim, int T) {
+    const int tok = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (tok >= T) return;
+    const float4 *w = reinterpret_cast<const float4 *>(W);
+    const float4 *x = reinterpret_cast<const float4 *>(X + static_cast<size_t>(tok) * in_dim);
+    float sum = 0.0f;
+    for (int i = lane; i < in_dim >> 2; i += 32) {
+        const float4 a = w[i], b = x[i];
+        sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    sum = d_warp_sum(sum);
+    if (lane == 0) Y[tok] = sum;
+}
+
 template <int NT, int ROWS, bool IS_BF16>
 __global__ __launch_bounds__(ROWS * 32, 2)
 void k_gemv_16_32_blk_t(
@@ -2656,6 +2672,10 @@ void dense_gemv_prefill(
             } else {
                 k_gemm_q8_0_q8_1_mma_t<4, 2, 4><<<dim3(gx, (W.out_dim + 63) / 64), 256, 0, s>>>(w, d_q8, d_y, W.in_dim, W.out_dim, T);
             }
+            return;
+        }
+        if (W.qtype == QT_F32 && W.out_dim == 1) {
+            k_dot_f32_pf<<<(T + 7) / 8, 256, 0, s>>>(reinterpret_cast<const float *>(W.dev), d_x, d_y, W.in_dim, T);
             return;
         }
         // The FP32 tile needs several token tiles to beat the row kernels below.
