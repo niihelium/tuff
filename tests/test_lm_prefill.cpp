@@ -6,6 +6,8 @@
 //   g++ -std=gnu++20 -O2 -Isrc tests/test_lm_prefill.cpp build/libtuff_core.a -lcudart -lcuda -lpthread -o /tmp/test_lm_prefill && /tmp/test_lm_prefill PACK_DIR SHARD1_GGUF PLE_GGUF PROMPTS
 // PROMPTS has one "name|id,id,..." line per prompt. A 2,100-token prompt made from them is always added: with S=1024
 // its chunks are 1024 and 1076, so the joined tail is the longest one.
+// Also run with PF_CHUNK=2 and a prompt of more than 512 tokens: a MoE batch then holds fewer pairs than one tile, and
+// the engine reports an error if a task does not fit. The 2,100-token prompt is skipped there to keep it quick.
 #include "engine.hpp"
 #include <algorithm>
 #include <chrono>
@@ -46,7 +48,7 @@ int main(int argc, char **argv) {
         tail += c;
         k += c == ',';
     }
-    lines.push_back(tail);
+    if (cfg.pf_chunk >= 4) lines.push_back(tail);
     bool pass = true;
     for (const std::string &line : lines) {
         std::vector<int32_t> prompt;

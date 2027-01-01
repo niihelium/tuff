@@ -3630,6 +3630,7 @@ __global__ void moe_gu_mma_pf_kernel(const uint8_t *const *__restrict__ gu_ptrs,
     const int off = task_off[task], nt = task_nt[task];
     const uint8_t *base = gu_ptrs[task_ex[task]];
     if (!base || nt <= 0) return;
+    if (nt > Q4_PF_MMA_TILE) __trap(); // would overrun the stage; clamping would silently drop tokens
     const int r = blockIdx.x * 64 + (tid >> 5) * 8 + (lane >> 2);
     const int ng = (nt + 7) >> 3;
 
@@ -3686,13 +3687,14 @@ __global__ void moe_dn_mma_pf_kernel(const uint8_t *const *__restrict__ dn_ptrs,
     const int tid = threadIdx.x, lane = tid & 31, s = lane & 3;
     const int wr = (tid >> 5) & 3, part = tid >> 7;
     const int row = blockIdx.x * 64 + wr * 16 + (lane >> 2);
-    __shared__ PfActStage<kDnQ8Row> stage[NP];
+    extern __shared__ PfActStage<kDnQ8Row> stage[]; // [NP], kPfDnSmem bytes: above the 48 KiB static limit
     PfActStage<kDnQ8Row> &st = stage[part];
 
     for (int ti = part; ti < n_tasks + part; ti += NP) {
         const bool live = ti < n_tasks;
         const uint8_t *base = live ? dn_ptrs[task_ex[ti]] : nullptr;
         const int off = live ? task_off[ti] : 0, nt = base ? task_nt[ti] : 0;
+        if (nt > Q4_PF_MMA_TILE) __trap();
         const int ng = (nt + 7) >> 3;
         for (int j = tid & 127; j < nt * st.PARTS; j += 4 * kWarp) {
             const int t = j / st.PARTS;
@@ -3739,6 +3741,24 @@ static bool pf_gu_mma_ok(uint32_t qt) {
     return qt == QT_Q3_K || qt == QT_Q2_K || qt == QT_IQ3_S || qt == QT_IQ4_XS || qt == QT_Q4_K || qt == QT_Q5_K;
 }
 static bool pf_dn_mma_ok(uint32_t qt) { return qt == QT_Q3_K || qt == QT_Q2_K || qt == QT_Q4_K; }
+
+static constexpr int kPfDnSmem = kPfDnParts * static_cast<int>(sizeof(PfActStage<kDnQ8Row>));
+
+static bool pf_dn_ensure_smem() {
+    static int ok = -1;
+    if (ok < 0) {
+        auto set = [](auto kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfDnSmem) == cudaSuccess;
+        };
+        ok = set(moe_dn_mma_pf_kernel<QT_Q3_K, kPfDnParts>) && set(moe_dn_mma_pf_kernel<QT_Q2_K, kPfDnParts>) &&
+             set(moe_dn_mma_pf_kernel<QT_Q4_K, kPfDnParts>);
+        if (!ok) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "[leanlab] no %d B of shared memory per block: using the old prefill MoE kernels\n", kPfDnSmem);
+        }
+    }
+    return ok != 0;
+}
 
 } // namespace
 
@@ -3898,7 +3918,7 @@ void moe_launch_grouped_hits_devn(
 
 int moe_prefill_tile(const LayerExpDescGPU &desc) {
     return pf_gu_mma_ok(desc.gate_qtype) && pf_dn_mma_ok(desc.down_qtype) &&
-           runtime::env_on(runtime::kEnvPfMoeBigtile, true) ? Q4_PF_MMA_TILE : Q4_PF_MOE_TILE;
+           runtime::env_on(runtime::kEnvPfMoeBigtile, true) && pf_dn_ensure_smem() ? Q4_PF_MMA_TILE : Q4_PF_MOE_TILE;
 }
 
 void moe_launch_prefill_hits(
@@ -3936,7 +3956,7 @@ void moe_launch_prefill_hits(
                 d_gu_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_x_q8, d_act, go);
         };
         auto dn = [&](auto kernel) {
-            kernel<<<Q4_N_EMBD / 64, kPfDnParts * 4 * kWarp, 0, stream>>>(
+            kernel<<<Q4_N_EMBD / 64, kPfDnParts * 4 * kWarp, kPfDnSmem, stream>>>(
                 d_dn_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_pair_w, d_act_q8, d_block_out, dno, n_tasks);
         };
         switch (desc.gate_qtype) {

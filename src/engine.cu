@@ -3112,6 +3112,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                 // A batch ends at a part or ring-group boundary or when d_moe_act is full.
                 batches.clear();
                 const int tile = moe_prefill_tile(ld);
+                const int step = std::min(tile, max_batch_pairs); // one task must fit a batch (pf_chunk < 4)
                 int n_tasks = 0, np = 0;
                 for (int u = 0; u < n_uniq; ++u) {
                     const int e = order[u];
@@ -3120,8 +3121,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     dn[u] = gu[u] + ld.gu_slot_bytes;
                     fill[e] = np;
                     if (u == 0 || u == n_evict || (u >= n_hit && (u - n_hit) % GROUP == 0)) batches.push_back({n_tasks, 0, np, 0, u});
-                    for (int p0 = 0; p0 < cnt[e]; p0 += tile) {
-                        const int nt = std::min(tile, cnt[e] - p0);
+                    for (int p0 = 0; p0 < cnt[e]; p0 += step) {
+                        const int nt = std::min(step, cnt[e] - p0);
                         if (batches.back().n_pairs + nt > max_batch_pairs) batches.push_back({n_tasks, 0, np, 0, u});
                         Batch &b = batches.back();
                         t_ex[n_tasks] = u;
@@ -3131,7 +3132,12 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                         b.n_tasks++;
                         b.n_pairs += nt;
                         b.u_end = u + 1;
+                        if (b.n_pairs > max_batch_pairs) d.verify_failed = true;
                     }
+                }
+                if (d.verify_failed) { // launching would write past d_moe_act
+                    fprintf(stderr, "[leanlab] LM-Prefill: MoE batch exceeds %d pairs\n", max_batch_pairs);
+                    break;
                 }
                 for (int i = 0; i < n_pairs; ++i) {
                     const int j = fill[lm.h_top_idx[i]]++;
