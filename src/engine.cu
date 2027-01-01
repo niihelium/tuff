@@ -3301,7 +3301,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
     }
 
     // Below ~500 tokens most experts serve too few tokens to pay for their upload (measured break-even).
-    if (runtime::env_on(runtime::kEnvLmPrefill, false) && n > std::max(d.cfg.pf_chunk, 512) &&
+    if (runtime::env_on(runtime::kEnvLmPrefill, true) && n > std::max(d.cfg.pf_chunk, 512) &&
         prefill_layer_major(tokens, n, pos0, &last_am)) {
         return last_am;
     }
