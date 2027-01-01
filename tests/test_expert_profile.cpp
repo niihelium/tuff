@@ -70,6 +70,27 @@ int main() {
     CHECK(slots > 0 && slots < N);
     for (uint32_t r = 0; r < N; ++r)
         CHECK((use.lookup_slot(pairs[2 * r], pairs[2 * r + 1], false) >= 0) == (r < slots));
+    // A profile of another geometry is ignored: slots fall back to experts 0..k of every layer.
+    h[3] = 128;
+    memcpy(raw.data(), h, 24);
+    CHECK((fp = fopen(path, "wb")) && fwrite(raw.data(), 1, 81944, fp) == 81944 && fclose(fp) == 0);
+    CHECK(use.init(hdr, pack.data(), 64u << 20, path, nullptr, false));
+    for (uint32_t l = 0; l < L; ++l) CHECK(use.lookup_slot((int)l, 0, false) >= 0);
+    remove(path);
+
+    // TUFF_MTP_SLOT_QUOTA reserves slots for the unpinned MTP layer next to a trunk-only profile.
+    hdr.layers[Q4_MTP_LAYER].slot_bytes = SLOT;
+    hdr.layers[Q4_MTP_LAYER].file_offset = 0;
+    CHECK(rec.init(hdr, pack.data(), 64u << 20, nullptr, nullptr, false));
+    rec.record_routes(0, ok, 1);
+    CHECK(rec.save_profile(path));
+    for (int quota : {0, 32}) {
+        setenv("TUFF_MTP_SLOT_QUOTA", quota ? "32" : "0", 1);
+        CHECK(use.init(hdr, pack.data(), 64u << 20, path, nullptr, false));
+        int n = 0;
+        for (uint32_t e = 0; e < E; ++e) n += use.lookup_slot(Q4_MTP_LAYER, (int)e, false) >= 0;
+        CHECK(n == (quota ? quota : 1));
+    }
     remove(path);
     printf("OK: %u pairs, %u hottest preloaded\n", N, slots);
 }

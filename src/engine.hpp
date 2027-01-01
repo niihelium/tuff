@@ -3,6 +3,8 @@
 #include "hooks.h"
 #include "kernels_gdn_qsa.cuh"
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -40,6 +42,25 @@ struct EngineConfig {
     bool        prof         = false;
     bool        ple_ram      = false;
 };
+
+// Without an explicit --profile, prefer the profile recorded for this pack.
+inline void use_pack_profile(EngineConfig &cfg) {
+    const std::string path = cfg.pack_dir + "/expert-profile.bin";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return;
+    cfg.profile_path = path;
+    fprintf(stderr, "[leanlab] Using pack profile %s\n", path.c_str());
+}
+
+// --spec N, limited to the MTP window.
+inline void set_spec_depth(EngineConfig &cfg, int depth) {
+    cfg.spec_depth = depth < 0 ? 0 : (depth > Q4_MTP_MAX_T - 1 ? Q4_MTP_MAX_T - 1 : depth);
+    if (cfg.spec_depth != depth) fprintf(stderr, "[leanlab] --spec %d clamped to %d\n", depth, cfg.spec_depth);
+    cfg.use_mtp = cfg.spec_depth > 0;
+}
+
+// A verify window (plus drafting slack) still fits below max_ctx at `pos`.
+inline bool has_ctx_room(const EngineConfig &cfg, int pos) { return pos + Q4_MAX_VERIFY_T + 2 < cfg.max_ctx; }
 
 struct StepStats {
     int    tokens_emitted = 0;
@@ -85,6 +106,7 @@ public:
                   int32_t *draft_out, int max_depth, float *p1_out = nullptr);
 
     // Full decode step: uses MTP speculative verify (1..spec_depth+1 tokens emitted, 100% greedy lossless).
+    // Returns 0 (nothing emitted, verify_failed() set) if the verify failed; reset() before decoding again.
     int spec_step(int32_t curr_token, int pos, int32_t *emitted_out, StepStats *st = nullptr);
 
     // Lossless speculative decoding with host sampling callback.  The callback receives
@@ -107,9 +129,12 @@ public:
     bool mtp_pinned() const;
     std::string policy_summary() const;
     bool has_cuda_error() const;
+    bool verify_failed() const; // last prefill/spec_step could not run a verify; cleared by reset()/prefill()
     std::string last_cuda_error() const;
 
 private:
+    bool precapture_verify();
+    bool mtp_catchup(int pos0, const int32_t *next_tokens, int T);
     struct Impl;
     Impl *impl_ = nullptr;
 };

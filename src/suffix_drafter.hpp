@@ -30,7 +30,7 @@ public:
 
     // As propose(), matching the virtual suffix `hist_ || extra[0..n_extra-1]`
     // while restricting candidate match ends and continuations strictly to
-    // `hist_`. Does not mutate history or cursor state.
+    // `hist_`. Records the cursor like propose() (observe() needs it); history is untouched.
     int propose_after(const int32_t *extra,
                       int n_extra,
                       int max_k,
@@ -38,7 +38,7 @@ public:
                       int *match_len_out = nullptr);
 
     // Update sequential cursor confirmation from the outcome of the last
-    // propose() call. Safe to call either before or after append().
+    // propose()/propose_after() call. Safe to call either before or after append().
     void observe(int proposed, int accepted);
 
     int last_match() const { return last_match_; }

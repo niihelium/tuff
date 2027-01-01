@@ -13,6 +13,7 @@ extern "C" {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -113,6 +114,12 @@ bool send_sse_event(int fd, const std::string &json_payload) {
     return send_all(fd, msg.data(), msg.size());
 }
 
+// Peer closed or reset the connection (a half-close counts as an abort, as in nginx).
+bool client_gone(int fd) {
+    pollfd p{fd, POLLRDHUP, 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+}
+
 struct HttpReq {
     std::string method;
     std::string path;
@@ -154,7 +161,7 @@ bool read_http_req(int fd, HttpReq &req) {
     req.body = buf.substr(body_start);
     while (req.body.size() < content_len) {
         ssize_t n = ::recv(fd, tmp, std::min(sizeof(tmp), content_len - req.body.size()), 0);
-        if (n <= 0) break;
+        if (n <= 0) return false;
         req.body.append(tmp, (size_t)n);
     }
     if (req.body.size() > content_len) req.body.resize(content_len);
@@ -267,14 +274,22 @@ struct GenResult {
     int completion_tokens = 0;
     int draft_n = 0;
     int draft_acc = 0;
+    leanlab::StepStats steps;
     double pf_ms = 0.0;
     double dec_ms = 0.0;
     bool cuda_error = false;
     std::string error_msg;
+    bool bad_request = false; // error_msg is the client's fault
 };
 
+void send_gen_error(int fd, const GenResult &r) {
+    if (r.bad_request) send_http(fd, 400, "Bad Request", "application/json", openai_error_json(r.error_msg, "invalid_request_error"));
+    else send_http(fd, 500, "Internal Server Error", "application/json", openai_error_json(r.error_msg));
+}
+
 template <typename TokenCb>
-GenResult run_generation(ServerState &st,
+GenResult run_generation(int fd,
+                         ServerState &st,
                          const std::vector<int32_t> &prompt,
                          int max_tokens,
                          const q35_sampling &sampling,
@@ -284,10 +299,12 @@ GenResult run_generation(ServerState &st,
     res.prompt_tokens = (int)prompt.size();
     if (prompt.empty()) {
         res.error_msg = "empty prompt";
+        res.bad_request = true;
         return res;
     }
     if ((int)prompt.size() + 2 >= st.cfg.max_ctx) {
         res.error_msg = "prompt exceeds max_ctx";
+        res.bad_request = true;
         return res;
     }
     int max_gen = std::max(1, std::min(max_tokens, std::min(st.max_gen_cap, st.cfg.max_ctx - (int)prompt.size() - 2)));
@@ -312,6 +329,11 @@ GenResult run_generation(ServerState &st,
     if (st.eng.has_cuda_error()) {
         res.cuda_error = true;
         res.error_msg = st.eng.last_cuda_error();
+        st.cached_tokens.clear();
+        return res;
+    }
+    if (st.eng.verify_failed()) {
+        res.error_msg = "prefill failed";
         st.cached_tokens.clear();
         return res;
     }
@@ -351,7 +373,10 @@ GenResult run_generation(ServerState &st,
                 stopped = true;
                 return false;
             }
-            on_chunk(piece);
+            if (!on_chunk(piece)) { // client stopped reading
+                stopped = true;
+                return false;
+            }
         }
         return true;
     };
@@ -363,11 +388,16 @@ GenResult run_generation(ServerState &st,
             st.eng.clear_pending();
             return res;
         }
-        while (res.completion_tokens < max_gen && pos + leanlab::Q4_MAX_VERIFY_T + 2 < st.cfg.max_ctx && !g_stop.load()) {
-            int k = st.eng.spec_step(curr, pos, emitted_buf, nullptr);
+        while (res.completion_tokens < max_gen && leanlab::has_ctx_room(st.cfg, pos) && !g_stop.load() && !client_gone(fd)) {
+            int k = st.eng.spec_step(curr, pos, emitted_buf, &res.steps);
             if (st.eng.has_cuda_error()) {
                 res.cuda_error = true;
                 res.error_msg = st.eng.last_cuda_error();
+                st.cached_tokens.clear();
+                return res;
+            }
+            if (k <= 0) {
+                res.error_msg = "spec_step failed";
                 st.cached_tokens.clear();
                 return res;
             }
@@ -388,7 +418,7 @@ GenResult run_generation(ServerState &st,
             st.eng.clear_pending();
             return res;
         }
-        while (res.completion_tokens < max_gen && pos + leanlab::Q4_MAX_VERIFY_T + 2 < st.cfg.max_ctx && !g_stop.load()) {
+        while (res.completion_tokens < max_gen && leanlab::has_ctx_room(st.cfg, pos) && !g_stop.load() && !client_gone(fd)) {
             // Accepted draft tokens are appended to hist inside the callback as they are
             // accepted so penalties see the exact preceding tokens within this verify step.
             auto sample_cb = [&](int step_idx, float *logits_row, int32_t draft_tok, int *accepted_out) -> int32_t {
@@ -399,8 +429,7 @@ GenResult run_generation(ServerState &st,
                 if (accepted_out && *accepted_out) hist.push_back(tok);
                 return tok;
             };
-            leanlab::StepStats stp{};
-            int k = st.eng.spec_step_sampled(curr, pos, emitted_buf, st.logits_buf.data(), sample_cb, &stp);
+            int k = st.eng.spec_step_sampled(curr, pos, emitted_buf, st.logits_buf.data(), sample_cb, &res.steps);
             if (st.eng.has_cuda_error()) {
                 res.cuda_error = true;
                 res.error_msg = st.eng.last_cuda_error();
@@ -414,8 +443,8 @@ GenResult run_generation(ServerState &st,
                 st.eng.clear_pending();
                 return res;
             }
-            res.draft_n += stp.drafted;
-            res.draft_acc += stp.accepted;
+            res.draft_n = res.steps.drafted;
+            res.draft_acc = res.steps.accepted;
             // spec_step_sampled committed curr followed by emitted_buf[0 .. k-2].
             committed.push_back(curr);
             for (int i = 0; i < k - 1; ++i) committed.push_back(emitted_buf[i]);
@@ -436,13 +465,18 @@ GenResult run_generation(ServerState &st,
             st.eng.clear_pending();
             return res;
         }
-        while (res.completion_tokens < max_gen && pos + 2 < st.cfg.max_ctx && !g_stop.load()) {
+        while (res.completion_tokens < max_gen && pos + 2 < st.cfg.max_ctx && !g_stop.load() && !client_gone(fd)) {
             int32_t am = 0;
-            st.eng.forward_verify(&curr, 1, pos, &am, st.logits_buf.data(), nullptr);
-            st.eng.commit_verify(1, pos, &curr);
+            const bool ok = st.eng.forward_verify(&curr, 1, pos, &am, st.logits_buf.data(), nullptr);
+            if (ok) st.eng.commit_verify(1, pos, &curr);
             if (st.eng.has_cuda_error()) {
                 res.cuda_error = true;
                 res.error_msg = st.eng.last_cuda_error();
+                st.cached_tokens.clear();
+                return res;
+            }
+            if (!ok) {
+                res.error_msg = "forward_verify failed";
                 st.cached_tokens.clear();
                 return res;
             }
@@ -464,6 +498,13 @@ GenResult run_generation(ServerState &st,
         st.cached_tokens.clear();
     }
     st.eng.clear_pending();
+    if (st.cfg.prof) {
+        const auto &s = res.steps;
+        fprintf(stderr, "[tuff-server] prof: pf=%.1f ms dec=%.1f ms tok=%d | verify=%.1f commit=%.1f draft=%.1f router_wait=%.1f cpu_miss=%.1f ms | hit=%.1f%% acc=%d/%d | %s\n",
+                res.pf_ms, res.dec_ms, res.completion_tokens, s.ms_verify, s.ms_commit, s.ms_draft, s.ms_router_wait,
+                s.ms_cpu_miss, st.eng.cache_hit_rate(), s.accepted, s.drafted, st.eng.policy_summary().c_str());
+        st.eng.reset_stats();
+    }
     return res;
 }
 
@@ -616,14 +657,14 @@ void handle_client(int fd, ServerState &st) {
             // Stream raw tokens directly only when no tools are requested; with tools, emit parsed tool_calls cleanly at end.
             const bool buffer_for_tools = (tools && tools->type == QJ_ARR && tools->n > 0);
             send_role_once();
-            GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [&](const char *piece) {
-                if (buffer_for_tools) return;
+            GenResult r = run_generation(fd, st, prompt, max_tokens, sampling, stops, [&](const char *piece) {
+                if (buffer_for_tools) return true;
                 std::string chunk = "{\"id\":" + json_quote(req_id) +
                     ",\"object\":\"chat.completion.chunk\",\"model\":" + json_quote(st.model_id) +
                     ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(piece) + "},\"finish_reason\":null}]}";
-                send_sse_event(fd, chunk);
+                return send_sse_event(fd, chunk);
             });
-            if (r.cuda_error) {
+            if (!r.error_msg.empty()) {
                 send_sse_event(fd, openai_error_json(r.error_msg));
                 send_all(fd, "data: [DONE]\n\n", 14);
                 qj_free(root);
@@ -676,10 +717,10 @@ void handle_client(int fd, ServerState &st) {
             return;
         }
 
-        GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [](const char *){});
-        if (r.cuda_error) {
+        GenResult r = run_generation(fd, st, prompt, max_tokens, sampling, stops, [](const char *) { return true; });
+        if (!r.error_msg.empty()) {
             qj_free(root);
-            send_http(fd, 500, "Internal Server Error", "application/json", openai_error_json(r.error_msg));
+            send_gen_error(fd, r);
             return;
         }
         q35_out parsed{};
@@ -733,13 +774,13 @@ void handle_client(int fd, ServerState &st) {
         std::string req_id = "cmpl-" + std::to_string((long long)std::time(nullptr)) + "-" + std::to_string(st.req_counter + 1);
         if (stream) {
             send_sse_headers(fd);
-            GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [&](const char *piece) {
+            GenResult r = run_generation(fd, st, prompt, max_tokens, sampling, stops, [&](const char *piece) {
                 std::string chunk = "{\"id\":" + json_quote(req_id) +
                     ",\"object\":\"text_completion\",\"model\":" + json_quote(st.model_id) +
                     ",\"choices\":[{\"index\":0,\"text\":" + json_quote(piece) + ",\"finish_reason\":null}]}";
-                send_sse_event(fd, chunk);
+                return send_sse_event(fd, chunk);
             });
-            if (r.cuda_error) {
+            if (!r.error_msg.empty()) {
                 send_sse_event(fd, openai_error_json(r.error_msg));
                 send_all(fd, "data: [DONE]\n\n", 14);
                 qj_free(root);
@@ -754,10 +795,10 @@ void handle_client(int fd, ServerState &st) {
             qj_free(root);
             return;
         }
-        GenResult r = run_generation(st, prompt, max_tokens, sampling, stops, [](const char *){});
-        if (r.cuda_error) {
+        GenResult r = run_generation(fd, st, prompt, max_tokens, sampling, stops, [](const char *) { return true; });
+        if (!r.error_msg.empty()) {
             qj_free(root);
-            send_http(fd, 500, "Internal Server Error", "application/json", openai_error_json(r.error_msg));
+            send_gen_error(fd, r);
             return;
         }
         std::string body = "{\"id\":" + json_quote(req_id) +
@@ -791,6 +832,9 @@ int main(int argc, char **argv) {
 
     std::string host = "127.0.0.1";
     int port = 8080;
+    bool profile_given = false;
+    std::string record_path;
+    int warmup = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -799,7 +843,10 @@ int main(int argc, char **argv) {
                    "  --pack <dir>               q4p pack dir (default: %s)\n"
                    "  --shard1 <gguf>            shard 1 GGUF (tokenizer + token_embd)\n"
                    "  --ple-gguf <gguf>          ngram PLE GGUF\n"
-                   "  --profile <bin>            expert profile (STRP)\n"
+                   "  --profile <bin>            expert profile (STRP; default: <pack>/expert-profile.bin if present)\n"
+                   "  --record-profile <bin>     save a STRP profile of the routed experts on shutdown\n"
+                   "  --warmup <n>               decode n tokens before listening (default: 0)\n"
+                   "  --prof                     print per-request phase timings to stderr\n"
                    "  --host <addr>              bind address (default: 127.0.0.1)\n"
                    "  --port <n>                 listen port (default: 8080)\n"
                    "  -c, --ctx-size, --max-seq  max elastic context (default: 32768)\n"
@@ -813,6 +860,7 @@ int main(int argc, char **argv) {
                    "  --mtp-vocab <n>            draft head vocab cap (default: 96000)\n"
                    "  --mtp-margin <f>           margin threshold (default: 2.5)\n"
                    "  --pin-mtp                  pin all 256 blk.40 experts in VRAM\n"
+                   "  --no-pin-mtp               keep blk.40 in the shared cache (default)\n"
                    "  --reserve-mib <n>          VRAM reserve MiB (default: 256)\n"
                    "  --threads <n>              CPU miss pool threads (default: 8)\n"
                    "  --temp <f>                 default request temp when omitted (default: 0 greedy)\n"
@@ -830,7 +878,10 @@ int main(int argc, char **argv) {
         else if (a == "--pack" && i + 1 < argc) st.cfg.pack_dir = argv[++i];
         else if (a == "--shard1" && i + 1 < argc) st.cfg.shard1_gguf = argv[++i];
         else if (a == "--ple-gguf" && i + 1 < argc) st.cfg.ple_gguf = argv[++i];
-        else if (a == "--profile" && i + 1 < argc) st.cfg.profile_path = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) { st.cfg.profile_path = argv[++i]; profile_given = true; }
+        else if (a == "--record-profile" && i + 1 < argc) { record_path = argv[++i]; st.cfg.record_profile = true; }
+        else if (a == "--warmup" && i + 1 < argc) warmup = atoi(argv[++i]);
+        else if (a == "--prof") st.cfg.prof = true;
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
         else if ((a == "-c" || a == "--ctx-size" || a == "--max-seq") && i + 1 < argc) st.cfg.max_ctx = atoi(argv[++i]);
@@ -840,13 +891,14 @@ int main(int argc, char **argv) {
             std::string kv = argv[++i];
             st.cfg.kv_mode = (kv == "k8v4" || kv == "q4_0") ? leanlab::KV_K8V4 : leanlab::KV_INT8;
         }
-        else if (a == "--spec" && i + 1 < argc) { st.cfg.spec_depth = atoi(argv[++i]); st.cfg.use_mtp = (st.cfg.spec_depth > 0); }
+        else if (a == "--spec" && i + 1 < argc) leanlab::set_spec_depth(st.cfg, atoi(argv[++i]));
         else if (a == "--no-mtp") st.cfg.use_mtp = false;
         else if (a == "--no-lookup") st.cfg.use_lookup = false;
         else if (a == "--lookup-max-t" && i + 1 < argc) st.cfg.lookup_max_t = atoi(argv[++i]);
         else if (a == "--mtp-vocab" && i + 1 < argc) st.cfg.mtp_vocab = atoi(argv[++i]);
         else if (a == "--mtp-margin" && i + 1 < argc) st.cfg.mtp_margin_tau = (float)atof(argv[++i]);
         else if (a == "--pin-mtp") st.cfg.pin_mtp = true;
+        else if (a == "--no-pin-mtp") st.cfg.pin_mtp = false;
         else if (a == "--reserve-mib" && i + 1 < argc) st.cfg.reserve_mib = atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) st.cfg.n_threads = atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) { st.default_temp_set = true; st.default_temp = (float)atof(argv[++i]); }
@@ -863,6 +915,8 @@ int main(int argc, char **argv) {
         else if (a == "--model" && i + 1 < argc) ++i;
         else if (a == "--reasoning-format" && i + 1 < argc) ++i;
     }
+
+    if (!profile_given) leanlab::use_pack_profile(st.cfg);
 
     st.default_kwargs = qj_parse(st.default_kwargs_json.data(), st.default_kwargs_json.size());
 
@@ -885,6 +939,25 @@ int main(int argc, char **argv) {
     if (!st.eng.init(st.cfg)) {
         fprintf(stderr, "[tuff-server] Engine init failed\n");
         return 1;
+    }
+
+    if (warmup > 0) {
+        const int32_t ids[] = {7734, 264, 4101, 12654, 709, 310, 12204, 76938, 4947, 5199, 7638, 13};
+        int pos = (int)std::size(ids), out[leanlab::Q4_MAX_VERIFY_T];
+        int32_t cur = leanlab::has_ctx_room(st.cfg, pos) ? st.eng.prefill(ids, pos, 0) : 0;
+        for (int n = 0; n < warmup && leanlab::has_ctx_room(st.cfg, pos);) {
+            const int k = st.eng.spec_step(cur, pos, out, nullptr);
+            if (k <= 0) break;
+            cur = out[k - 1];
+            pos += k;
+            n += k;
+        }
+        if (st.eng.has_cuda_error() || st.eng.verify_failed()) {
+            fprintf(stderr, "[tuff-server] Warmup failed: %s\n", st.eng.last_cuda_error().c_str());
+            return 1;
+        }
+        st.eng.reset();
+        st.eng.reset_stats();
     }
 
     std::signal(SIGINT, on_signal);
@@ -920,11 +993,19 @@ int main(int argc, char **argv) {
         if (cfd < 0) continue;
         int nd = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+        // One client at a time: a stalled peer must not hold the server forever.
+        timeval io_tv{30, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
         handle_client(cfd, st);
         ::close(cfd);
     }
 
     ::close(sfd);
+    if (!record_path.empty()) {
+        if (!st.eng.save_profile(record_path.c_str())) return 1;
+        fprintf(stderr, "[tuff-server] Saved expert profile %s\n", record_path.c_str());
+    }
     fprintf(stderr, "[tuff-server] stopped cleanly\n");
     return 0;
 }

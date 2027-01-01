@@ -338,22 +338,7 @@ int SuffixDrafter::propose_after(const int32_t *extra,
     if (match_len_out != nullptr) *match_len_out = 0;
     if (out == nullptr || max_k <= 0) return 0;
     if (n_extra <= 0 || extra == nullptr) {
-        const bool prev_has = has_cursor_;
-        const bool prev_conf = cursor_confirmed_;
-        const size_t prev_end = last_hit_end_;
-        const size_t prev_cur = last_hit_cur_;
-        const size_t prev_cend = confirmed_end_;
-        const size_t prev_ccur = confirmed_cur_;
-        const int prev_match = last_match_;
-        const int k = propose(max_k, out, match_len_out);
-        has_cursor_ = prev_has;
-        cursor_confirmed_ = prev_conf;
-        last_hit_end_ = prev_end;
-        last_hit_cur_ = prev_cur;
-        confirmed_end_ = prev_cend;
-        confirmed_cur_ = prev_ccur;
-        last_match_ = prev_match;
-        return k;
+        return propose(max_k, out, match_len_out);
     }
 
     const size_t n_hist = hist_.size();
@@ -451,7 +436,18 @@ int SuffixDrafter::propose_after(const int32_t *extra,
     }
 
     if (best_len < min_match_) return 0;
+    last_match_ = best_len;
     if (match_len_out != nullptr) *match_len_out = best_len;
+
+    // `cur` is the index extra's last token gets once the caller appends it.
+    last_hit_end_ = best_end;
+    last_hit_cur_ = cur;
+    has_cursor_ = true;
+    if (best_len >= kConfirmMinLen) {
+        confirmed_end_ = best_end;
+        confirmed_cur_ = cur;
+        cursor_confirmed_ = true;
+    }
 
     int k = 0;
     for (size_t q = best_end + 1; q < n_hist && k < max_k; ++q) {

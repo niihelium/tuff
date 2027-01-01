@@ -20,7 +20,7 @@ static void check(uint32_t qt, int n, const uint8_t *rows, const char *what) {
         for (int t = 0; t < nt; ++t) tok[t] = nt - 1 - t;
         for (auto &b : y) {
             b.d = std::uniform_real_distribution<float>(1e-4f, 0.1f)(rng);
-            for (auto &q : b.qs) q = static_cast<int8_t>(rng());
+            for (auto &q : b.qs) q = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127); // q8_K never emits -128
             for (int j = 0; j < kQK_K / 16; ++j) {
                 int sum = 0;
                 for (int k = 0; k < 16; ++k) sum += b.qs[j * 16 + k];
