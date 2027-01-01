@@ -3111,6 +3111,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
 
                 // A batch ends at a part or ring-group boundary or when d_moe_act is full.
                 batches.clear();
+                const int tile = moe_prefill_tile(ld);
                 int n_tasks = 0, np = 0;
                 for (int u = 0; u < n_uniq; ++u) {
                     const int e = order[u];
@@ -3119,8 +3120,8 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                     dn[u] = gu[u] + ld.gu_slot_bytes;
                     fill[e] = np;
                     if (u == 0 || u == n_evict || (u >= n_hit && (u - n_hit) % GROUP == 0)) batches.push_back({n_tasks, 0, np, 0, u});
-                    for (int p0 = 0; p0 < cnt[e]; p0 += Q4_PF_MOE_TILE) {
-                        const int nt = std::min(Q4_PF_MOE_TILE, cnt[e] - p0);
+                    for (int p0 = 0; p0 < cnt[e]; p0 += tile) {
+                        const int nt = std::min(tile, cnt[e] - p0);
                         if (batches.back().n_pairs + nt > max_batch_pairs) batches.push_back({n_tasks, 0, np, 0, u});
                         Batch &b = batches.back();
                         t_ex[n_tasks] = u;
@@ -3151,7 +3152,7 @@ bool LeanLabEngine::prefill_layer_major(const int32_t *tokens, int n, int pos0, 
                                             reinterpret_cast<const float *>(dev(o_w)) + b.pair0,
                                             lm.rows.moe_xq8, f32_gu ? lm.d_x_f32 : nullptr,
                                             scr.d_moe_act, scr.d_moe_aq8, lm.rows.block_out,
-                                            n_uniq, b.n_tasks, b.n_pairs, S, d.stream);
+                                            n_uniq, b.n_tasks, b.n_pairs, S, tile, d.stream);
                 };
                 auto first_after = [&](int u) { // first batch past experts [0, u)
                     size_t b = 0;
@@ -3425,13 +3426,14 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                         scr.h_pair_w[idx] = scr.h_top_w[rb + k];
                     }
                 }
+                const int tile = moe_prefill_tile(d.expg_hdr.layers[il]);
                 int n_tasks = 0;
                 for (int u = 0; u < n_hit_uniq; ++u) {
                     const int nt = scr.h_hit_nt[u];
-                    for (int p0 = 0; p0 < nt; p0 += Q4_PF_MOE_TILE) {
+                    for (int p0 = 0; p0 < nt; p0 += tile) {
                         scr.h_task_ex[n_tasks] = u;
                         scr.h_task_off[n_tasks] = scr.h_hit_off[u] + p0;
-                        scr.h_task_nt[n_tasks] = std::min(Q4_PF_MOE_TILE, nt - p0);
+                        scr.h_task_nt[n_tasks] = std::min(tile, nt - p0);
                         n_tasks++;
                     }
                 }
@@ -3457,7 +3459,7 @@ int32_t LeanLabEngine::prefill(const int32_t *tokens, int n, int pos0) {
                                         scr.d_moe_xq8, scr.d_cur,
                                         scr.d_moe_act, scr.d_moe_aq8,
                                         scr.d_block_out,
-                                        n_hit_uniq, n_tasks, n_hit_pairs, C, d.stream);
+                                        n_hit_uniq, n_tasks, n_hit_pairs, C, tile, d.stream);
                 (void)n_hit_uniq;
                 (void)n_hit_pairs;
             }

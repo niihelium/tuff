@@ -62,12 +62,16 @@ void moe_launch_grouped_hits_devn(
 
 // -----------------------------------------------------------------------------
 // Chunked-prefill grouped MoE path (C tokens, expert-major over compact pair lists).
-// Each active expert is visited ONCE per tile of <= Q4_PF_MOE_TILE assigned tokens.
+// Each active expert is visited ONCE per tile of <= moe_prefill_tile() assigned tokens.
 // Metadata arrays are built on host grouped by hit expert:
 //   task_ex[task] -> index in gu_ptrs/dn_ptrs; task_off/task_nt -> slice of pair list.
 //   act/act_q8 are laid out by pair index (n_pairs rows), block_out is [C, Q4_N_EMBD] ADDED INTO.
 // -----------------------------------------------------------------------------
 inline constexpr int Q4_PF_MOE_TILE = 8;
+inline constexpr int Q4_PF_MMA_TILE = 32; // tensor-core kernels (TUFF_PF_MOE_BIGTILE)
+
+// Tile size to cut tasks with for this layer; pass it on to moe_launch_prefill_hits.
+int moe_prefill_tile(const LayerExpDescGPU &desc);
 
 void moe_launch_prefill_hits(
     const LayerExpDescGPU &desc,
@@ -87,6 +91,7 @@ void moe_launch_prefill_hits(
     int n_tasks,
     int n_pairs,
     int C,
+    int tile,                          // moe_prefill_tile(desc)
     cudaStream_t stream
 );
 

@@ -1,4 +1,5 @@
 #include "kernels_sm86_moe.cuh"
+#include "core/ops/mma.cuh"
 #include "core/ops/moe_sm86.cuh"
 #include "core/runtime/env_flags.hpp"
 #include "iq_device_tables.cuh"
@@ -3450,6 +3451,295 @@ __global__ void moe_dn_q4k_q8_pf_kernel(const uint8_t *const *__restrict__ dn_pt
     }
 }
 
+// ============================================================================
+// Tensor-core prefill kernels (TUFF_PF_MOE_BIGTILE): int8 mma, tiles of 32 tokens per expert.
+// One warp computes 16 weight rows for all tokens of the tile, one 32-element block at a time.
+// ============================================================================
+static constexpr int kPfDnParts = 4;
+static constexpr int kMmaCols = Q4_PF_MMA_TILE / 8; // mma column groups per tile
+
+template <int QT> static constexpr int kMmaHalves = (QT == QT_Q3_K || QT == QT_Q2_K) ? 2 : 1; // scales per 32 elements
+template <int QT> static constexpr bool kMmaMins = QT == QT_Q2_K || QT == QT_Q4_K || QT == QT_Q5_K;
+
+struct PfWeightOff { uint32_t qs, hm, sc, d, stride; }; // as in LayerExpDescGPU; stride: row bytes of Q4_K/Q5_K
+
+// Decoder for one 256-element superblock of one row, seen by one lane: words s and s + 4 of each 32-element block.
+template <int QT>
+struct PfRowSb {
+    static constexpr int H = kMmaHalves<QT>;
+    const uint8_t *qs, *hm, *sg;
+    uint4 hdr;
+    uint32_t q3[2][2], h3[2];
+    float d, dmin;
+
+    __device__ __forceinline__ void load(const uint8_t *base, const PfWeightOff &o, uint32_t n_rows, int n_sb,
+                                         int row, int sb, int s) {
+        const size_t blk = static_cast<size_t>(row) * n_sb + sb;
+        if constexpr (QT == QT_Q4_K || QT == QT_Q5_K) {
+            const uint8_t *b = base + o.qs + static_cast<size_t>(row) * o.stride + sb * (QT == QT_Q5_K ? 176 : 144);
+            hdr = ld_v4_u32(reinterpret_cast<const uint4 *>(b));
+            const float2 dd = half2_bits_to_float2(hdr.x);
+            d = dd.x; dmin = dd.y;
+            qs = b + (QT == QT_Q5_K ? 48 : 16) + s * 4;
+            if constexpr (QT == QT_Q5_K) {
+                h3[0] = reinterpret_cast<const uint32_t *>(b + 16)[s];
+                h3[1] = reinterpret_cast<const uint32_t *>(b + 16)[s + 4];
+            }
+        } else if constexpr (QT == QT_Q3_K || QT == QT_Q2_K) {
+            const uint32_t *q = reinterpret_cast<const uint32_t *>(base + o.qs) + blk * 16 + s;
+            q3[0][0] = q[0]; q3[0][1] = q[4]; q3[1][0] = q[8]; q3[1][1] = q[12];
+            hdr = ld_v4_u32(reinterpret_cast<const uint4 *>(base + o.sc) + blk);
+            if constexpr (QT == QT_Q3_K) {
+                const uint32_t *h = reinterpret_cast<const uint32_t *>(base + o.hm) + blk * 8 + s;
+                h3[0] = h[0]; h3[1] = h[4];
+                d = __half2float(reinterpret_cast<const half *>(base + o.d)[blk]);
+            } else {
+                const float2 dd = __half22float2(reinterpret_cast<const half2 *>(base + o.d)[blk]);
+                d = dd.x; dmin = dd.y;
+            }
+        } else { // IQ3_S, IQ4_XS
+            const uint2 sc = reinterpret_cast<const uint2 *>(base + o.sc)[blk];
+            hdr.x = sc.x; hdr.y = sc.y;
+            d = __half2float(reinterpret_cast<const half *>(base + o.d)[blk]);
+            if constexpr (QT == QT_IQ3_S) {
+                qs = base + o.qs + blk * 64 + s;
+                const uint2 h = reinterpret_cast<const uint2 *>(base + o.hm)[blk];
+                h3[0] = h.x; h3[1] = h.y;
+                sg = base + iq_signs_off(o.hm, n_rows, n_sb) + blk * 32 + (s >> 1);
+            } else {
+                qs = base + o.qs + blk * 128 + s * 4;
+            }
+        }
+    }
+
+    // Block k (0..7) of the superblock: a[0] = word s, a[1] = word s + 4; scale and min per half block.
+    __device__ __forceinline__ void block(int k, int s, const uint32_t *s_iq3s, uint32_t (&a)[2],
+                                          float (&sc)[H], float (&mn)[H]) const {
+        if constexpr (QT == QT_Q4_K || QT == QT_Q5_K) {
+            const uint32_t *q = reinterpret_cast<const uint32_t *>(qs + (k >> 1) * 32);
+            const int sh = (k & 1) * 4;
+            a[0] = (q[0] >> sh) & 0x0F0F0F0Fu;
+            a[1] = (q[4] >> sh) & 0x0F0F0F0Fu;
+            if constexpr (QT == QT_Q5_K) {
+                a[0] |= ((h3[0] >> k) & 0x01010101u) << 4;
+                a[1] |= ((h3[1] >> k) & 0x01010101u) << 4;
+            }
+            int isc, imn;
+            q45k_get_scale_min(k, hdr.y, hdr.z, hdr.w, isc, imn);
+            sc[0] = d * static_cast<float>(isc);
+            mn[0] = dmin * static_cast<float>(imn);
+        } else if constexpr (QT == QT_Q3_K || QT == QT_Q2_K) {
+            const uint32_t w = (k < 2) ? hdr.x : (k < 4) ? hdr.y : (k < 6) ? hdr.z : hdr.w;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint32_t b = (w >> ((k & 1) * 16 + i * 8)) & 0xFFu;
+                a[i] = (q3[k >> 2][i] >> (2 * (k & 3))) & 0x03030303u;
+                if constexpr (QT == QT_Q3_K) {
+                    a[i] |= ((~h3[i] >> k) & 0x01010101u) * 0xFCu;
+                    sc[i] = d * static_cast<float>(static_cast<int8_t>(b));
+                } else {
+                    sc[i] = d * static_cast<float>(b & 0x0Fu);
+                    mn[i] = dmin * static_cast<float>(b >> 4);
+                }
+            }
+        } else {
+            sc[0] = d * static_cast<float>(static_cast<int8_t>(((k < 4 ? hdr.x : hdr.y) >> (8 * (k & 3))) & 0xFFu));
+            if constexpr (QT == QT_IQ3_S) {
+                const uint8_t qh = static_cast<uint8_t>((k < 4 ? h3[0] : h3[1]) >> (8 * (k & 3)));
+                a[0] = iq3s_code_word(s_iq3s, qs[k * 8], qh, s, sg[k * 4]);
+                a[1] = iq3s_code_word(s_iq3s, qs[k * 8 + 4], qh, s + 4, sg[k * 4 + 2]);
+            } else {
+                const uint32_t q = *reinterpret_cast<const uint32_t *>(qs + k * 16);
+                a[0] = iq4_nibble_word<0>(q);
+                a[1] = iq4_nibble_word<1>(q);
+            }
+        }
+    }
+};
+
+// Staged activations of one tile: KB blocks x 32 tokens, words in mma B-fragment order.
+template <int KB>
+struct PfActStage {
+    static constexpr int PARTS = KB * sizeof(MoeQ81Block) / 8; // uint2 per token
+    uint32_t q[KB * kMmaCols * 2 * kWarp]; // [block][column group][half][lane]
+    float d[KB * Q4_PF_MMA_TILE];
+
+    // Stores uint2 number `part` of token t. Loading whole words in address order keeps the reads coalesced.
+    __device__ __forceinline__ void put(const MoeQ81Block *tok_blocks, int part, int t) {
+        const uint2 v = reinterpret_cast<const uint2 *>(tok_blocks)[part];
+        const int k = part / 5, w = part % 5; // {d, s} or two words of qs
+        if (w == 0) { d[k * Q4_PF_MMA_TILE + t] = __uint_as_float(v.x); return; }
+        const int seg = (w - 1) * 2;
+        uint32_t *dst = q + ((k * kMmaCols + (t >> 3)) * 2 + (seg >> 2)) * kWarp + (t & 7) * 4 + (seg & 3);
+        dst[0] = v.x; dst[1] = v.y;
+    }
+};
+static_assert(sizeof(MoeQ81Block) == 40, "PfActStage::put layout");
+
+// acc[g] += rows {r0, r1} x tokens {8g + 2s, 8g + 2s + 1} over block k of the superblock (kst in the stage).
+template <int QT, int KB>
+__device__ __forceinline__ void pf_mma_block(const PfRowSb<QT> (&rows)[2], const PfActStage<KB> &st,
+                                             const uint32_t *s_iq3s, int k, int kst, int lane, int ng,
+                                             float (&acc)[kMmaCols][4]) {
+    constexpr int H = kMmaHalves<QT>;
+    const int s = lane & 3;
+    uint32_t a[2][2];
+    float sc[2][H], mn[2][H];
+    rows[0].block(k, s, s_iq3s, a[0], sc[0], mn[0]);
+    rows[1].block(k, s, s_iq3s, a[1], sc[1], mn[1]);
+#pragma unroll
+    for (int g = 0; g < kMmaCols; ++g) {
+        if (g >= ng) break;
+        const uint32_t *b = st.q + (kst * kMmaCols + g) * 2 * kWarp + lane;
+        const int t = kst * Q4_PF_MMA_TILE + g * 8 + 2 * s;
+        const float2 xd = *reinterpret_cast<const float2 *>(st.d + t);
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            int c[4];
+            if constexpr (H == 2) ops::mma_m16n8k16_biased(c, a[0][h], a[1][h], b[h * kWarp]);
+            else ops::mma_m16n8k32_biased(c, a[0][0], a[1][0], a[0][1], a[1][1], b[0], b[kWarp]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[g][i] += (sc[i >> 1][h] * ((i & 1) ? xd.y : xd.x)) * ops::mma_f32(c[i]);
+            if constexpr (kMmaMins<QT>) {
+                constexpr uint32_t one = 0x01010101u; // an all-ones row gives the block sums of the tokens
+                int cs[4];
+                if constexpr (H == 2) ops::mma_m16n8k16_biased(cs, one, one, b[h * kWarp]);
+                else ops::mma_m16n8k32_biased(cs, one, one, one, one, b[0], b[kWarp]);
+                const float xs[2] = {xd.x * ops::mma_f32(cs[0]), xd.y * ops::mma_f32(cs[1])};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[g][i] -= mn[i >> 1][h] * xs[i & 1];
+            }
+        }
+    }
+}
+
+// Gate and up of one expert for one tile, then SwiGLU. grid = (Q4_INTER / 64, n_tasks), 8 warps x 8 row pairs.
+// A rows 0..7 are gate rows and 8..15 the matching up rows, so each lane holds both factors of its products.
+template <int QT>
+__launch_bounds__(8 * kWarp, kMmaMins<QT> ? 2 : 3) // 3 would cap registers at 80 and spill the mins
+__global__ void moe_gu_mma_pf_kernel(const uint8_t *const *__restrict__ gu_ptrs,
+                                     const int *__restrict__ task_ex,
+                                     const int *__restrict__ task_off,
+                                     const int *__restrict__ task_nt,
+                                     const int *__restrict__ pair_tok,
+                                     const MoeQ81Block *__restrict__ x_q8,
+                                     float *__restrict__ act_out,
+                                     PfWeightOff o) {
+    const int tid = threadIdx.x, lane = tid & 31, s = lane & 3;
+    const int task = blockIdx.y;
+    const int off = task_off[task], nt = task_nt[task];
+    const uint8_t *base = gu_ptrs[task_ex[task]];
+    if (!base || nt <= 0) return;
+    const int r = blockIdx.x * 64 + (tid >> 5) * 8 + (lane >> 2);
+    const int ng = (nt + 7) >> 3;
+
+    __shared__ PfActStage<8> st;
+    __shared__ uint32_t s_iq3s[QT == QT_IQ3_S ? 512 : 1];
+    if constexpr (QT == QT_IQ3_S) iq3s_load_shared<8 * kWarp>(s_iq3s, tid);
+
+    float acc[kMmaCols][4];
+#pragma unroll
+    for (int g = 0; g < kMmaCols; ++g)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g][i] = 0.0f;
+
+#pragma unroll 1
+    for (int sb = 0; sb < kGuQ3Blk; ++sb) {
+        for (int j = tid; j < nt * st.PARTS; j += 8 * kWarp) {
+            const int t = j / st.PARTS;
+            st.put(x_q8 + static_cast<size_t>(pair_tok[off + t]) * kGuQ8Row + sb * 8, j % st.PARTS, t);
+        }
+        PfRowSb<QT> rows[2];
+        rows[0].load(base, o, 2u * Q4_INTER, kGuQ3Blk, 2 * r, sb, s);
+        rows[1].load(base, o, 2u * Q4_INTER, kGuQ3Blk, 2 * r + 1, sb, s);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) pf_mma_block<QT, 8>(rows, st, s_iq3s, k, k, lane, ng, acc);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < kMmaCols; ++g) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int t = g * 8 + 2 * s + i;
+            if (t < nt) {
+                const float x = acc[g][i]; // silu; the plain division would need a stack frame for its slow path
+                act_out[static_cast<size_t>(off + t) * Q4_INTER + r] = __fdividef(x, 1.0f + __expf(-x)) * acc[g][2 + i];
+            }
+        }
+    }
+}
+
+// Down projection. grid = Q4_N_EMBD / 64; 4 warps x 16 rows for each of NP tasks that run side by side to hide load
+// latency. Every CTA adds its tasks to block_out in task order, so the result is deterministic without atomics.
+template <int QT, int NP>
+__launch_bounds__(NP * 4 * kWarp, 1)
+__global__ void moe_dn_mma_pf_kernel(const uint8_t *const *__restrict__ dn_ptrs,
+                                     const int *__restrict__ task_ex,
+                                     const int *__restrict__ task_off,
+                                     const int *__restrict__ task_nt,
+                                     const int *__restrict__ pair_tok,
+                                     const float *__restrict__ pair_w,
+                                     const MoeQ81Block *__restrict__ act_q8,
+                                     float *block_out,
+                                     PfWeightOff o, int n_tasks) {
+    const int tid = threadIdx.x, lane = tid & 31, s = lane & 3;
+    const int wr = (tid >> 5) & 3, part = tid >> 7;
+    const int row = blockIdx.x * 64 + wr * 16 + (lane >> 2);
+    __shared__ PfActStage<kDnQ8Row> stage[NP];
+    PfActStage<kDnQ8Row> &st = stage[part];
+
+    for (int ti = part; ti < n_tasks + part; ti += NP) {
+        const bool live = ti < n_tasks;
+        const uint8_t *base = live ? dn_ptrs[task_ex[ti]] : nullptr;
+        const int off = live ? task_off[ti] : 0, nt = base ? task_nt[ti] : 0;
+        const int ng = (nt + 7) >> 3;
+        for (int j = tid & 127; j < nt * st.PARTS; j += 4 * kWarp) {
+            const int t = j / st.PARTS;
+            st.put(act_q8 + static_cast<size_t>(off + t) * kDnQ8Row, j % st.PARTS, t);
+        }
+        float acc[kMmaCols][4];
+#pragma unroll
+        for (int g = 0; g < kMmaCols; ++g)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[g][i] = 0.0f;
+        __syncthreads();
+        if (nt > 0) {
+#pragma unroll 1
+            for (int sb = 0; sb < kDnQ3Blk; ++sb) {
+                PfRowSb<QT> rows[2];
+                rows[0].load(base, o, Q4_N_EMBD, kDnQ3Blk, row, sb, s);
+                rows[1].load(base, o, Q4_N_EMBD, kDnQ3Blk, row + 8, sb, s);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) pf_mma_block<QT, kDnQ8Row>(rows, st, nullptr, k, sb * 8 + k, lane, ng, acc);
+            }
+        }
+#pragma unroll 1
+        for (int turn = 0; turn < NP; ++turn) {
+            __syncthreads();
+            if (turn != part) continue;
+#pragma unroll
+            for (int g = 0; g < kMmaCols; ++g) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int t = g * 8 + 2 * s + i;
+                    if (t >= nt) continue;
+                    float *y = block_out + static_cast<size_t>(pair_tok[off + t]) * Q4_N_EMBD + row;
+                    const float w = pair_w[off + t];
+                    y[0] += w * acc[g][i];
+                    y[8] += w * acc[g][2 + i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+static bool pf_gu_mma_ok(uint32_t qt) {
+    return qt == QT_Q3_K || qt == QT_Q2_K || qt == QT_IQ3_S || qt == QT_IQ4_XS || qt == QT_Q4_K || qt == QT_Q5_K;
+}
+static bool pf_dn_mma_ok(uint32_t qt) { return qt == QT_Q3_K || qt == QT_Q2_K || qt == QT_Q4_K; }
+
 } // namespace
 
 void moe_launch_quant_q8_1(
@@ -3606,6 +3896,11 @@ void moe_launch_grouped_hits_devn(
     abort();
 }
 
+int moe_prefill_tile(const LayerExpDescGPU &desc) {
+    return pf_gu_mma_ok(desc.gate_qtype) && pf_dn_mma_ok(desc.down_qtype) &&
+           runtime::env_on(runtime::kEnvPfMoeBigtile, true) ? Q4_PF_MMA_TILE : Q4_PF_MOE_TILE;
+}
+
 void moe_launch_prefill_hits(
     const LayerExpDescGPU &desc,
     const uint8_t *const *d_gu_ptrs,
@@ -3624,12 +3919,44 @@ void moe_launch_prefill_hits(
     int n_tasks,
     int n_pairs,
     int C,
+    int tile,
     cudaStream_t stream) {
     if (!d_gu_ptrs || !d_dn_ptrs || !d_task_ex || !d_task_off || !d_task_nt ||
         !d_pair_tok || !d_pair_w || !d_x_q8 || !d_act || !d_act_q8 || !d_block_out) return;
     if (n_uniq <= 0 || n_tasks <= 0 || n_pairs <= 0 || C <= 0) return;
     constexpr int TT = Q4_PF_MOE_TILE;
     dim3 block(kWarp, kWarps);
+    dim3 grid_q((kDnQ8Row + kWarps - 1) / kWarps, n_pairs);
+    if (tile == Q4_PF_MMA_TILE) {
+        auto stride = [](uint32_t qt, int n) { return static_cast<uint32_t>(q4_align_up(q4_ggml_row_bytes(qt, n), 16)); };
+        const PfWeightOff go{desc.gu_qs_off, desc.gu_hm_off, desc.gu_sc_off, desc.gu_d_off, stride(desc.gate_qtype, Q4_N_EMBD)};
+        const PfWeightOff dno{desc.dn_qs_off, desc.dn_hm_off, desc.dn_sc_off, desc.dn_d_off, stride(desc.down_qtype, Q4_INTER)};
+        auto gu = [&](auto kernel) {
+            kernel<<<dim3(Q4_INTER / 64, n_tasks), 8 * kWarp, 0, stream>>>(
+                d_gu_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_x_q8, d_act, go);
+        };
+        auto dn = [&](auto kernel) {
+            kernel<<<Q4_N_EMBD / 64, kPfDnParts * 4 * kWarp, 0, stream>>>(
+                d_dn_ptrs, d_task_ex, d_task_off, d_task_nt, d_pair_tok, d_pair_w, d_act_q8, d_block_out, dno, n_tasks);
+        };
+        switch (desc.gate_qtype) {
+            case QT_Q3_K:   gu(moe_gu_mma_pf_kernel<QT_Q3_K>); break;
+            case QT_Q2_K:   gu(moe_gu_mma_pf_kernel<QT_Q2_K>); break;
+            case QT_IQ3_S:  gu(moe_gu_mma_pf_kernel<QT_IQ3_S>); break;
+            case QT_IQ4_XS: gu(moe_gu_mma_pf_kernel<QT_IQ4_XS>); break;
+            case QT_Q4_K:   gu(moe_gu_mma_pf_kernel<QT_Q4_K>); break;
+            case QT_Q5_K:   gu(moe_gu_mma_pf_kernel<QT_Q5_K>); break;
+            default: pf_unsupported_qtype("gate/up", desc.gate_qtype);
+        }
+        quant_act_q8_1_pair_kernel<<<grid_q, block, 0, stream>>>(d_act, d_act_q8, n_pairs);
+        switch (desc.down_qtype) {
+            case QT_Q3_K: dn(moe_dn_mma_pf_kernel<QT_Q3_K, kPfDnParts>); break;
+            case QT_Q2_K: dn(moe_dn_mma_pf_kernel<QT_Q2_K, kPfDnParts>); break;
+            case QT_Q4_K: dn(moe_dn_mma_pf_kernel<QT_Q4_K, kPfDnParts>); break;
+            default: pf_unsupported_qtype("down", desc.down_qtype);
+        }
+        return;
+    }
     dim3 grid_gu((Q4_INTER + kWarps - 1) / kWarps, n_tasks);
     switch (desc.gate_qtype) {
         case QT_Q3_K:
@@ -3682,7 +4009,6 @@ void moe_launch_prefill_hits(
             pf_unsupported_qtype("gate/up", desc.gate_qtype);
     }
 
-    dim3 grid_q((kDnQ8Row + kWarps - 1) / kWarps, n_pairs);
     quant_act_q8_1_pair_kernel<<<grid_q, block, 0, stream>>>(d_act, d_act_q8, n_pairs);
 
     dim3 grid_dn((Q4_N_EMBD + kWarps * 4 - 1) / (kWarps * 4));
