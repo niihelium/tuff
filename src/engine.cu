@@ -759,7 +759,7 @@ bool LeanLabEngine::init(const EngineConfig &cfg) {
     if (d.cfg.pf_chunk > Q4_PF_MAX_CHUNK) d.cfg.pf_chunk = Q4_PF_MAX_CHUNK;
     d.last_cuda_err = cudaSuccess;
     d.policy.reset_stats();
-    d.mtp_catchup_on = d.cfg.use_mtp && runtime::env_on(runtime::kEnvMtpCatchup, false);
+    d.mtp_catchup_on = d.cfg.use_mtp && runtime::env_on(runtime::kEnvMtpCatchup, true);
     uint32_t sizes_mask = 0u;
     for (int sz : {1, 2, 3, 4, 6, 8, 12}) {
         if (sz <= d.cfg.lookup_max_t) sizes_mask |= (1u << sz);

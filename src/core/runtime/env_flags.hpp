@@ -24,7 +24,7 @@ inline constexpr const char *kEnvIter1Nosync = "TUFF_ITER1_NOSYNC"; // default O
 inline constexpr const char *kEnvIter2DnQ4k = "TUFF_ITER2_DN_Q4K"; // default ON (Q4_K down, Q8_1 act: vector loads, chunks of 8 for T>4)
 inline constexpr const char *kEnvIter3CpuQ4k = "TUFF_ITER3_CPU_Q4K"; // default ON (CPU Q4_K: nt=1 down path, unsplit T<=8, unpack-once prefill tile; off if TUFF_ZEN3_Q45K=0)
 inline constexpr const char *kEnvIter4Q6k = "TUFF_ITER4_Q6K"; // default ON (Q6_K head, Q8_1 act, T=2..8: int4 smem layout, one weight pass)
-inline constexpr const char *kEnvMtpCatchup = "TUFF_MTP_CATCHUP"; // default OFF (rewrite MTP K/V of accepted cells from verified hidden states)
+inline constexpr const char *kEnvMtpCatchup = "TUFF_MTP_CATCHUP"; // default ON (+4.3 pp acc, +1.8% agg DEC 4/4 pairs, T=1 exact; cross-window greedy shifts as with --spec)
 inline constexpr const char *kEnvPrecapture = "TUFF_PRECAPTURE"; // default ON (capture verify graphs at init)
 inline constexpr const char *kEnvMtpSlotQuota = "TUFF_MTP_SLOT_QUOTA"; // default 0 (min cache slots for the unpinned MTP layer, Opt 9 only)
 
