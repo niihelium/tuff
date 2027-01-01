@@ -73,7 +73,13 @@ Previous Strata comparisons used the stale `0.1.99` (`v0.2.47`) binary and pre-I
 | 4.4 | **Hugepage-backed anonymous CPU expert buffer** | Claude #6 | `0–10%` of CPU-miss time | S / Low (~16.6 GB RAM) | Only if Priority 2 `smaps` confirms `MADV_HUGEPAGE` no-ops on `ntfs3`. |
 | 4.5 | **Strata `sm_86` graph branches (`SIDE_MIXER=2`) + HC/dense fusion** | dsh #6 (Claude lower: `0–3%`) | `+2–8%` short-ctx decode (more long-ctx) | M–L / Low–Med | Fork GDN `beta_alpha` beside `attn_qkv_gate` and QSA indexer beside Q/K/V; fuse HC up + gate-reduce, fold GDN output `q8_1` quant; evaluate `Q8_V70` / `sh9` act staging. |
 | 4.6 | **`QSA_ROWS` register-resident block scorer** (`H89`) — **done, `TUFF_QSA_ROWS=1` by default** | dsh §2(c) | Kernel only, simulated `128K` context: `T=4` `194 → 60 us`, `T=512` `23.9 → 4.4 ms`; `~0%` at `4K`. Long-context end to end not measured | M / bit-exact | Also tiles prefill queries by 8. Parity: `tests/test_prefill_kernels.cu`. |
-| 4.7 | **DFlash-2 block drafter** | Both | **`+6.4%` mean / `+8.3–9.2%` code** (measured in Strata v0.2.48) | L / Med–High | **Cleared lowered gate** (above `+10%` was too strict for single-digit decode gains). Local pack fits (`taps 19,23,27,31,35`); reuse resident `Q6_K` head, apply `draft-conf 0.35` window cap so `T=8` misses don't overwhelm 8 GB. |
+| 4.7 | **DFlash-2 block drafter** — **done, opt-in via `--draft-model`** | Both | `cpp20_ring_buffer +14.2%`, `fib +8.2%`, `4,554-tok --no-lookup +28.5%`; 11-dom `80.0` vs MTP `83.8` | L / Med–High | Merged behind `--draft-model` (`dsh APPROVE`); MTP remains default. Draft-only `2.05–2.38 ms`, zero spills. |
+
+### Backlog from `Strata v0.2.49` (`f9e0deb6b`)
+- `8bdf26f57` — `Q8_0→FP16` pair dequant kernel on `sm_70+` (`STRATA_DQ_FAST`).
+- `ad19a3964` — `vhead_bitplane` wider stage-2 grid + `Q6_K` 4-bit draft head planes (`DFlash-2`).
+- `64b74b56d` — Conversation cache side-request parking without evicting long chats (feed directly into Phase 1 Conversation Park).
+- `babcfccb8` — Remeasure miss share and wake adaptive tier when experts leave VRAM later.
 
 ---
 
