@@ -4,6 +4,8 @@
 #include "core/quant/block_layouts.cuh"
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace leanlab {
 namespace {
@@ -505,14 +507,26 @@ void d2_embed(const void *d_table, uint32_t qtype, const int32_t *d_ids, float *
 }
 void d2_group_norm(const float *x, const float *gate, const float *w, float *y, int n, int group, int T,
                    cudaStream_t s, const D2Affine &f, const D2QuantOut &out) {
+    if (group != H && group != D2_NORM_GROUP_DIM) {
+        fprintf(stderr, "[dory2] unsupported group_norm group=%d\n", group);
+        std::abort();
+    }
     const dim3 grid(n / group, T);
     if (group == H) k_group_norm<H><<<grid, kNormThreads<H>, 0, s>>>(x, gate, w, y, n, f, out);
     else k_group_norm<D2_NORM_GROUP_DIM><<<grid, kNormThreads<D2_NORM_GROUP_DIM>, 0, s>>>(x, gate, w, y, n, f, out);
 }
 void d2_affine(float *y, const float *x, const D2Affine &f, int n, int T, cudaStream_t s, const D2QuantOut &out) {
+    if ((out.q8 || out.q || out.a) && (n & 31)) {
+        fprintf(stderr, "[dory2] d2_affine fused quant requires n %% 32 == 0 (got %d)\n", n);
+        std::abort();
+    }
     k_affine<<<dim3((n + 255) / 256, T), 256, 0, s>>>(y, x, f, n, out);
 }
 void d2_relu_sq(float *x, int n, int T, cudaStream_t s, const D2QuantOut &out) {
+    if ((out.q8 || out.q || out.a) && (n & 31)) {
+        fprintf(stderr, "[dory2] d2_relu_sq fused quant requires n %% 32 == 0 (got %d)\n", n);
+        std::abort();
+    }
     k_relu_sq<<<dim3((n + 255) / 256, T), 256, 0, s>>>(x, n, out);
 }
 void d2_state_update(float *state, const float *xr, const float *p, const float *bias, const float *g,

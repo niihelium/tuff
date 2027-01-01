@@ -108,6 +108,7 @@ struct Dory2Engine::Impl {
 
     ~Impl() {
         if (s) cudaStreamSynchronize(s);
+        if (side) cudaStreamSynchronize(side);
         if (graph) cudaGraphExecDestroy(graph);
         for (void *p : owned) cudaFree(p);
         if (fork) cudaEventDestroy(fork);
@@ -375,16 +376,21 @@ struct Dory2Engine::Impl {
         float *v = wide;
         // The small FP32-input projections run next to the large ones instead of after them.
         const bool split = L.a.qtype == QT_BF16 && L.b.qtype == QT_BF16;
+        bool side_ok = false;
         if (split) {
-            cudaEventRecord(fork, s);
-            cudaStreamWaitEvent(side, fork, 0);
-            dense_gemv_prefill(L.a, normed, nullptr, ba, T, side);
-            dense_gemv_prefill(L.b, normed, nullptr, bb, T, side);
-            cudaEventRecord(join, side);
+            if (cudaEventRecord(fork, s) == cudaSuccess && cudaStreamWaitEvent(side, fork, 0) == cudaSuccess) {
+                dense_gemv_prefill(L.a, normed, nullptr, ba, T, side);
+                dense_gemv_prefill(L.b, normed, nullptr, bb, T, side);
+                side_ok = (cudaEventRecord(join, side) == cudaSuccess);
+                if (!side_ok) cudaStreamSynchronize(side);
+            }
         }
         mv({&L.v, &L.k, &L.q, &L.z}, {v, bk, bq, bz}, T);
-        if (split) cudaStreamWaitEvent(s, join, 0);
-        else mv({&L.a, &L.b}, {ba, bb}, T);
+        if (side_ok) {
+            if (cudaStreamWaitEvent(s, join, 0) != cudaSuccess) cudaStreamSynchronize(side);
+        } else {
+            mv({&L.a, &L.b}, {ba, bb}, T);
+        }
         d2_gdp_mixer(v, bk, bq, static_cast<const float *>(L.conv.dev), conv_hist + (size_t)inst * 3 * D2_CONV_DIM,
                      conv, ba, bb, static_cast<const float *>(L.A_log.dev), static_cast<const float *>(L.dt_bias.dev),
                      gdp_state + (size_t)inst * D2_GDP_HV * D2_GDP_DK * D2_GDP_DV, gy, T, s);

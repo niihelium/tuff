@@ -255,8 +255,24 @@ __global__ void __launch_bounds__(GEMM_THREADS, F == 6 ? 1 : 2) k_gemm(const uin
             const size_t at = block(row0 + r, k);
             size_t src;
             if constexpr (F == 6) {
-                src = ((at + (c < 5 ? 64 * p : c < 8 ? 128 + 32 * p : 192 + 8 * p)) & ~static_cast<size_t>(15)) +
-                      16 * (c < 5 ? c : c < 8 ? c - 5 : c - 8);
+                if (c < 8) {
+                    src = ((at + (c < 5 ? 64 * p : 128 + 32 * p)) & ~static_cast<size_t>(15)) +
+                          16 * (c < 5 ? c : c - 5);
+                    ops::cp_async16(s_w[p] + r * RS<F> + 4 * c, W + src);
+                } else {
+                    // Q6_K blocks are 210 bytes (2-byte aligned); only bytes up to at+209 are valid.
+                    // Copy the scales+d slice with bounded 16-bit loads so the last block never reads OOB.
+                    const size_t base = ((at + 192 + 8 * p) & ~static_cast<size_t>(15)) + 16 * (c - 8);
+                    uint16_t *dst16 = reinterpret_cast<uint16_t *>(s_w[p] + r * RS<F> + 4 * c);
+                    #pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        const size_t sb = base + 2 * h;
+                        dst16[h] = (sb + 2 <= at + BLK<6>)
+                                       ? *reinterpret_cast<const uint16_t *>(W + sb)
+                                       : static_cast<uint16_t>(0);
+                    }
+                }
+                continue;
             } else {
                 constexpr int high = F == 5 ? 2 : 0;
                 src = at + 16 + 16 * (c < high ? c : c + 4 * p);
